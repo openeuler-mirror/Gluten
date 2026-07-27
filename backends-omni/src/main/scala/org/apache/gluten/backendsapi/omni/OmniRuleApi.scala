@@ -29,7 +29,7 @@ import org.apache.gluten.extension.columnar.transition.{InsertTransitions, Remov
 import org.apache.gluten.extension.columnar.validator.{Validator, Validators}
 import org.apache.gluten.extension.injector.{Injector, SparkInjector}
 import org.apache.gluten.extension.injector.GlutenInjector.{LegacyInjector, RasInjector}
-import org.apache.gluten.extension.{OmniHLLRewriteRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
+import org.apache.gluten.extension.{OmniAggregateRepeatedExpressionRewriteRule, OmniHLLRewriteRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
 import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject}
 import org.apache.gluten.extension.{AdaptiveHashAggregateRule, FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, MixedStorageFallbackGuard, OmniMixedStoragePrepRule, OmniRewriteCollectFuncRule, OmniRewriteJoin, PushDownFilterToOmniScan, RewriteAQEShuffleRead}
 import org.apache.gluten.sql.shims.SparkShimLoader
@@ -58,6 +58,7 @@ object OmniRuleApi {
     injector.injectPlannerStrategy(_ => ShuffleJoinStrategy)
     injector.injectOptimizerRule(OmniRewriteCollectFuncRule.apply)
     injector.injectOptimizerRule(OmniHLLRewriteRule.apply)
+    injector.injectOptimizerRule(OmniAggregateRepeatedExpressionRewriteRule.apply)
 //    injector.injectOptimizerRule(CollapseGetJsonObjectExpressionRule.apply)
 //    injector.injectPostHocResolutionRule(ArrowConvertorRule.apply)
     injector.injectOptimizerRule(ReorderJoinEnhances.apply)
