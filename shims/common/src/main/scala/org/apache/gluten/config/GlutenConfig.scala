@@ -544,6 +544,8 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def omniColumnarMaxRowCount: Int = conf.getConf(COLUMNAR_OMNI_MAX_ROW_COUNT)
 
+  def omniColumnarMaxBatchRowCount: Int = conf.getConf(COLUMNAR_MAX_BATCH_ROW_COUNT)
+
   def omniColumnarMergedBatchThreshold: Int = conf.getConf(COLUMNAR_OMNI_MERGED_BATCH_THRESHOLD)
 
   def enableColumnarAQEShuffle: Boolean = conf.getConf(COLUMNAR_OMNI_AQE_SHUFFLE_MERGE)
@@ -842,6 +844,7 @@ object GlutenConfig {
       COLUMNAR_OMNI_ROW_SHUFFLE_COLUMNS_THRESHOLD.key,
       COLUMNAR_OMNI_MAX_BATCH_SIZE_IN_BYTES.key,
       COLUMNAR_OMNI_MAX_ROW_COUNT.key,
+      COLUMNAR_MAX_BATCH_ROW_COUNT.key,
       COLUMNAR_MAX_BATCH_SIZE.key,
       HASHAGG_NORMALIZED_KEY_ENABLED.key,
       COLUMNAR_OMNI_MERGED_BATCH_THRESHOLD.key,
@@ -2640,7 +2643,12 @@ object GlutenConfig {
     .internal()
     .intConf
     .createWithDefault(2097152)
-  
+
+  val COLUMNAR_MAX_BATCH_ROW_COUNT = buildConf("spark.gluten.sql.columnar.maxBatchRowCount")
+    .internal()
+    .intConf
+    .createWithDefault(0)
+
   val COLUMNAR_OMNI_MAX_ROW_COUNT = buildConf("spark.gluten.sql.columnar.backend.omni.maxRowCount")
     .internal()
     .intConf

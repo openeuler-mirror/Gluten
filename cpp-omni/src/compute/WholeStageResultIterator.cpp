@@ -285,6 +285,8 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
         configs[config::QueryConfig::kSveHashAggEnabled] = BoolToString(omniCfg_->Get<bool>(kSveHashAggEnabled, true));
         configs[config::QueryConfig::KMaxBatchSize] = std::to_string(
             omniCfg_->Get<uint64_t>(kSparkBatchSize, 4096));
+        configs[config::QueryConfig::KMaxBatchRowCount] = std::to_string(
+            omniCfg_->Get<uint64_t>(kSparkMaxBatchRowCount, 0));
         configs[config::QueryConfig::kHdfsReadMode] = std::to_string(
             omniCfg_->Get<int32_t>(kHdfsReadMode, 0));
         configs[config::QueryConfig::KEnableMixedStorage] = BoolToString(
