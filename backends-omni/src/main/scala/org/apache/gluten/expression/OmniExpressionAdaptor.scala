@@ -247,6 +247,28 @@ object OmniExpressionAdaptor extends Logging {
           .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(mod.left, exprsIndexMap))
           .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(mod.right, exprsIndexMap))
 
+      case bitwiseAnd: BitwiseAnd =>
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", bitwiseAnd.dataType)
+          .put("function_name", "bitwise_and")
+          .put(
+            "arguments",
+            new JsonArray()
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseAnd.left, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseAnd.right, exprsIndexMap)))
+
+      case bitwiseOr: BitwiseOr =>
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", bitwiseOr.dataType)
+          .put("function_name", "bitwise_or")
+          .put(
+            "arguments",
+            new JsonArray()
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseOr.left, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseOr.right, exprsIndexMap)))
+
       case greaterThan: GreaterThan =>
         new JsonObject()
           .put("exprType", "BINARY")
