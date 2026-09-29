@@ -354,12 +354,21 @@ public class OrcPushFilterBuilder {
     }
 
     private Pair<String, OrcPredicateDataType> getOrcPredicateDataType(String attribute, StructType inputSchema) {
+        // ORC permits a top-level field name to contain '.', for example `logHead.neId`.
+        // Resolve the complete field name before interpreting '.' as a nested Struct path.
+        for (StructField field : inputSchema.fields()) {
+            if (field.name().equals(attribute)) {
+                return Pair.of(attribute, getType(field));
+            }
+        }
         if (attribute.contains(".")) {
-            String[] args = attribute.split("\\.");
+            String[] args = attribute.split("\\.", 2);
             StructField field = inputSchema.apply(args[0]);
             if (field.dataType() instanceof StructType) {
                 StructType struct = (StructType) field.dataType();
-                return getOrcPredicateDataType(args[1], struct);
+                Pair<String, OrcPredicateDataType> result =
+                        getOrcPredicateDataType(args[1], struct);
+                return Pair.of(attribute, result.getValue());
             } else {
                 throw new UnsupportedOperationException("Unsupported orc push down filter data type: "
                         + field.dataType().getClass().getSimpleName());
