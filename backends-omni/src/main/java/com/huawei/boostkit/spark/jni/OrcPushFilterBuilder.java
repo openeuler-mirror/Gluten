@@ -361,21 +361,46 @@ public class OrcPushFilterBuilder {
                 return Pair.of(attribute, getType(field));
             }
         }
+        String unquotedAttribute = unquoteTopLevelIdentifier(attribute);
+        if (!unquotedAttribute.equals(attribute)) {
+            for (StructField field : inputSchema.fields()) {
+                if (field.name().equals(unquotedAttribute)) {
+                    return Pair.of(unquotedAttribute, getType(field));
+                }
+            }
+        }
         if (attribute.contains(".")) {
             String[] args = attribute.split("\\.", 2);
-            StructField field = inputSchema.apply(args[0]);
+            String parentName = unquoteIdentifier(args[0]);
+            String childName = unquoteIdentifier(args[1]);
+            StructField field = inputSchema.apply(parentName);
             if (field.dataType() instanceof StructType) {
                 StructType struct = (StructType) field.dataType();
                 Pair<String, OrcPredicateDataType> result =
-                        getOrcPredicateDataType(args[1], struct);
-                return Pair.of(attribute, result.getValue());
+                        getOrcPredicateDataType(childName, struct);
+                return Pair.of(parentName + "." + result.getKey(), result.getValue());
             } else {
                 throw new UnsupportedOperationException("Unsupported orc push down filter data type: "
                         + field.dataType().getClass().getSimpleName());
             }
         }
-        StructField field = inputSchema.apply(attribute);
-        return Pair.of(attribute, getType(field));
+        StructField field = inputSchema.apply(unquotedAttribute);
+        return Pair.of(unquotedAttribute, getType(field));
+    }
+
+    private String unquoteTopLevelIdentifier(String attribute) {
+        if (attribute.length() >= 2 && attribute.startsWith("`") && attribute.endsWith("`")
+                && !attribute.contains("`.`")) {
+            return unquoteIdentifier(attribute);
+        }
+        return attribute;
+    }
+
+    private String unquoteIdentifier(String identifier) {
+        if (identifier.length() >= 2 && identifier.startsWith("`") && identifier.endsWith("`")) {
+            return identifier.substring(1, identifier.length() - 1).replace("``", "`");
+        }
+        return identifier;
     }
 
     private OrcPredicateDataType getType(StructField field) {
