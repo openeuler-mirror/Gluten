@@ -479,6 +479,28 @@ private object OmniRowToColumnConverter {
           }
         }
         buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, stringVector)
+      case _: StructType | _: MapType | _: ArrayType =>
+        // Complex leaf elements cannot be appended one by one. Flatten the
+        // inner arrays into ArrayElementGetter rows and let their converter
+        // build the leaf vector in one pass (for example Array<Array<Struct>>).
+        val leafRows = new ListBuffer[SpecializedGetters]()
+        for (row <- rows) {
+          val arrayData = if (row == null) null else row.getArray(column)
+          if (arrayData != null) {
+            for (i <- 0 until arrayData.numElements) {
+              val inner = arrayData.getArray(i)
+              if (inner != null) {
+                for (j <- 0 until inner.numElements) {
+                  leafRows += new ArrayElementGetter(inner, j)
+                }
+              }
+            }
+          }
+        }
+        val leafConverter = getConverterForType(innerArrayType.elementType, innerArrayType.containsNull)
+        val leafVector = leafConverter.add(leafRows.toSeq, 0, totalLeaf)
+          .asInstanceOf[OmniColumnVector]
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, leafVector)
       case _ =>
         throw new UnsupportedOperationException(
           s"buildNestedArrayElementVector only supports Array<Array<Boolean/Byte/Short/Int/Long/Float/Double/String/Date/Timestamp>>, got ${innerArrayType.elementType}")
