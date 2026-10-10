@@ -59,6 +59,8 @@ DataTypePtr GetScalarType(const ::substrait::Expression::Literal &literal)
             return Date32Type();
         case ::substrait::Expression_Literal::LiteralTypeCase::kTimestamp:
             return TimestampType();
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyList:
+            return std::make_shared<type::ArrayType>(SubstraitParser::ParseType(literal.empty_list().type()));
         case ::substrait::Expression_Literal::LiteralTypeCase::kList: {
             const auto &list = literal.list();
             if (list.values().empty()) {
@@ -491,6 +493,11 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             }
             expr->isNull = true;
             return expr;
+        }
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyList: {
+            auto elementType = SubstraitParser::ParseType(substraitLit.empty_list().type());
+            auto arrayType = std::make_shared<type::ArrayType>(elementType);
+            return new LiteralExpr(0, arrayType);
         }
         case ::substrait::Expression_Literal::LiteralTypeCase::kList: {
             const auto &listVal = substraitLit.list();
