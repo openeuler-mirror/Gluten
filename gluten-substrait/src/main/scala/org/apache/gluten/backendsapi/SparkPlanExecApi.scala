@@ -403,6 +403,15 @@ trait SparkPlanExecApi {
       child: SparkPlan,
       evalType: Int): SparkPlan
 
+  /**
+   * Resolve a struct field against the input schema before creating its transformer. The default
+   * ordinal is lazy so that a backend override can replace the legacy binding entirely.
+   */
+  def resolveStructFieldOrdinal(
+      structField: GetStructField,
+      input: AttributeSeq,
+      defaultOrdinal: => Int): Int = defaultOrdinal
+
   def genGetStructFieldTransformer(
       substraitExprName: String,
       childTransformer: ExpressionTransformer,
