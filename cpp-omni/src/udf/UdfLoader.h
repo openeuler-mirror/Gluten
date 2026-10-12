@@ -58,11 +58,17 @@ public:
 
     std::unordered_set<std::shared_ptr<UdfSignature>> getRegisteredUdfSignatures();
 
-    void registerUdf() const;
+    void registerUdf();
+
+    std::unordered_set<std::string> getRegisteredUdafNames();
 
     std::unordered_set<std::string> getRegisteredUdfNames();
 
     static bool isRegisteredUdf(const std::string &name);
+
+    static bool isRegisteredUdaf(const std::string &name);
+
+    static std::string getRegisteredUdafIntermediateType(const std::string &name);
 
 private:
     void loadUdfLibrariesInternal(const std::vector<std::string> &libPaths);
@@ -71,14 +77,15 @@ private:
 
     std::string toSubstraitTypeStr(int32_t numArgs, const char **args);
 
-    fbhive::HiveTypeParser parser_{};
+    omniruntime::type::fbhive::HiveTypeParser parser_{};
 
     std::unordered_map<std::string, void *> handles_;
     google::protobuf::Arena arena_{};
 
-    OmniToSubstraitTypeConvertor convertor_{};
+    omniruntime::OmniToSubstraitTypeConvertor convertor_{};
 
     std::unordered_set<std::shared_ptr<UdfSignature>> signatures_;
-    std::unordered_set<std::string> names_;
+    std::unordered_set<std::string> udafNames_;
+    std::unordered_set<std::string> udfNames_;
 };
 } // namespace gluten
