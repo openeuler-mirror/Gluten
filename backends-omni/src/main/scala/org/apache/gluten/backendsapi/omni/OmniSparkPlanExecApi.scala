@@ -61,6 +61,7 @@ import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.hive.{OmniHiveUDFTransformer, OmniScalaUDFTransformer}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.expression.UserDefinedAggregateFunction
 
 class OmniSparkPlanExecApi extends SparkPlanExecApi {
 
@@ -78,7 +79,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       Sig[OmniCollectList](ExpressionNames.COLLECT_LIST),
       Sig[Skewness](ExpressionNames.SKEWNESS),
       Sig[Kurtosis](ExpressionNames.KURTOSIS),
-      Sig[ApproximatePercentile](ExpressionNames.APPROX_PERCENTILE)
+      Sig[ApproximatePercentile](ExpressionNames.APPROX_PERCENTILE),
+      Sig[UserDefinedAggregateFunction](ExpressionNames.UDAF_PLACEHOLDER)
     ) ++ SparkShimLoader.getSparkShims.bloomFilterExpressionMappings() ++
       SparkShimLoader.getSparkShims.aggregateExpressionMappings
   }
