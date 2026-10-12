@@ -403,13 +403,16 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           m)
       case getStructField: GetStructField =>
         try {
-          val bindRef =
-            bindGetStructField(getStructField, attributeSeq)
+          val ordinal =
+            BackendsApiManager.getSparkPlanExecApiInstance.resolveStructFieldOrdinal(
+              getStructField,
+              attributeSeq,
+              bindGetStructField(getStructField, attributeSeq).ordinal)
           // Different backends may have different result.
           BackendsApiManager.getSparkPlanExecApiInstance.genGetStructFieldTransformer(
             substraitExprName,
             replaceWithExpressionTransformer0(getStructField.child, attributeSeq, expressionsMap),
-            bindRef.ordinal,
+            ordinal,
             getStructField)
         } catch {
           case e: IllegalStateException =>

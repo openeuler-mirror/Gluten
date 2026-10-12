@@ -46,6 +46,7 @@ import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
 import org.apache.gluten.exception.GlutenNotSupportException
 import org.apache.gluten.expression.ExpressionConverter.replaceWithExpressionTransformer
+import org.apache.gluten.expression.OmniStructFieldBinding
 import org.apache.gluten.expression.aggregate.{OmniCollectList, OmniCollectSet, OmniCountDistinct}
 import org.apache.gluten.extension.PushDownFilterToOmniScan
 import org.apache.spark.sql.hive.OmniHiveTableScanExecTransformer
@@ -200,6 +201,13 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
           throw new GlutenNotSupportException(s"Not supported: $expr.")
       }
     case _ => None
+  }
+
+  override def resolveStructFieldOrdinal(
+      structField: GetStructField,
+      input: AttributeSeq,
+      defaultOrdinal: => Int): Int = {
+    OmniStructFieldBinding.resolveOrdinal(structField, input)
   }
 
   /** Generate an ExpressionTransformer to transform GetStructFiled expression. */
