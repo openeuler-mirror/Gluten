@@ -1577,6 +1577,29 @@ object GlutenConfig {
       .intConf
       .createWithDefault(1)
 
+  val COLUMNAR_VELOX_OPTIMIZER_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.velox.optimizer.enabled")
+      .internal()
+      .doc("Enable the Velox E-Graph expression optimizer.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COLUMNAR_VELOX_OPTIMIZER_DUMP_CHANGES =
+    buildConf("spark.gluten.sql.columnar.backend.velox.optimizer.dump_changes")
+      .internal()
+      .doc("Log expression trees before and after changes made by the Velox E-Graph optimizer.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val COLUMNAR_VELOX_OPTIMIZER_SWITCH_TO_IN_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.velox.optimizer.switch_to_in_enabled")
+      .internal()
+      .doc(
+        "Enable the Velox E-Graph optimizer rule that rewrites equality CASE chains " +
+          "to IN expressions.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COLUMNAR_VELOX_SPILL_STRATEGY =
     buildConf("spark.gluten.sql.columnar.backend.velox.spillStrategy")
       .internal()
