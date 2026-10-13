@@ -45,6 +45,14 @@ abstract class HashAggregateExecBaseTransformer(
   extends BaseAggregateExec
   with UnaryTransformSupport {
 
+  private var sortAggregation = false
+
+  def setSortAggregation(value: Boolean): Unit = {
+    sortAggregation = value
+  }
+
+  def isSortAggregation: Boolean = sortAggregation
+
   override lazy val allAttributes: AttributeSeq =
     child.output ++ aggregateBufferAttributes ++ aggregateAttributes ++
       aggregateExpressions.flatMap(_.aggregateFunction.inputAggBufferAttributes)
@@ -203,6 +211,8 @@ object HashAggregateExecBaseTransformer {
         agg.child
       )
     transformer.withMixedOutputEnabled(MixedStorageTags.getMixedOutput(agg))
+    transformer.setSortAggregation(agg.isInstanceOf[SortAggregateExec])
+    transformer
   }
 }
 

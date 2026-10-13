@@ -427,7 +427,8 @@ abstract class HashAggregateExecTransformer(
     val allowFlushStr = if (allowFlush) "1" else "0"
     val mixedInputStr = if (mixedInputExpected) "1" else "0"
     val mixedOutputStr = if (mixedOutputEnabled) "1" else "0"
-    val str = s"allowFlush=$allowFlushStr\nmixedInput=$mixedInputStr\nmixedOutput=$mixedOutputStr\n"
+    val sortedAggStr = if (isSortAggregation) "1" else "0"
+    val str = s"allowFlush=$allowFlushStr\nmixedInput=$mixedInputStr\nmixedOutput=$mixedOutputStr\nisSorted=$sortedAggStr\n"
     val optimization =
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         StringValue.newBuilder.setValue(str).build)
@@ -484,7 +485,9 @@ case class OmniAdaptiveHashAggregateExecTransformer(
     s"OmniAdaptive${super.verboseString(maxFields)}"
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExecTransformer = {
-    copy(child = newChild)
+    val newAggregate = copy(child = newChild)
+    newAggregate.setSortAggregation(isSortAggregation)
+    newAggregate
   }
 }
 
@@ -533,6 +536,8 @@ case class OmniHashAggregateExecTransformer(
     s"Omni${super.verboseString(maxFields)}"
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExecTransformer = {
-    copy(child = newChild)
+    val newAggregate = copy(child = newChild)
+    newAggregate.setSortAggregation(isSortAggregation)
+    newAggregate
   }
 }

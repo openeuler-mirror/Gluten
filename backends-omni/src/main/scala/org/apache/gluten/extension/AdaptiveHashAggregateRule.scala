@@ -52,6 +52,10 @@ case class AdaptiveHashAggregateRule(session: SparkSession) extends Rule[SparkPl
     func: OmniHashAggregateExecTransformer => SparkPlan): SparkPlan = {
     def transformDown: SparkPlan => SparkPlan = {
       case agg: OmniHashAggregateExecTransformer
+        if agg.isSortAggregation =>
+        // SortAggregate requires its child ordering. Do not replace it with adaptive hash aggregation.
+        agg
+      case agg: OmniHashAggregateExecTransformer
         if !isIntermediateAgg(agg) =>
         // Not an intermediate agg. Skip.
         agg
