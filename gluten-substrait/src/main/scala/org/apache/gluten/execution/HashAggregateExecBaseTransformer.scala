@@ -44,6 +44,14 @@ abstract class HashAggregateExecBaseTransformer(
   extends BaseAggregateExec
   with UnaryTransformSupport {
 
+  private var sortAggregation = false
+
+  def setSortAggregation(value: Boolean): Unit = {
+    sortAggregation = value
+  }
+
+  def isSortAggregation: Boolean = sortAggregation
+
   override lazy val allAttributes: AttributeSeq =
     child.output ++ aggregateBufferAttributes ++ aggregateAttributes ++
       aggregateExpressions.flatMap(_.aggregateFunction.inputAggBufferAttributes)
@@ -185,7 +193,7 @@ object HashAggregateExecBaseTransformer {
   }
 
   def from(agg: BaseAggregateExec): HashAggregateExecBaseTransformer = {
-    BackendsApiManager.getSparkPlanExecApiInstance
+    val transformer = BackendsApiManager.getSparkPlanExecApiInstance
       .genHashAggregateExecTransformer(
         agg.requiredChildDistributionExpressions,
         agg.groupingExpressions,
@@ -195,6 +203,8 @@ object HashAggregateExecBaseTransformer {
         agg.resultExpressions,
         agg.child
       )
+    transformer.setSortAggregation(agg.isInstanceOf[SortAggregateExec])
+    transformer
   }
 }
 
