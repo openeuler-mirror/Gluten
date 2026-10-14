@@ -504,6 +504,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"cast", {FUNCTION_OMNI_EXPR_TYPE, "CAST"}},
     {"abs", {FUNCTION_OMNI_EXPR_TYPE, "abs"}},
     {"array", {FUNCTION_OMNI_EXPR_TYPE, "array"}},
+    {"get_struct_field", {FUNCTION_OMNI_EXPR_TYPE, "get_struct_field"}},
     {"get_array_item", {FUNCTION_OMNI_EXPR_TYPE, "get_array_item"}},
     {"round", {FUNCTION_OMNI_EXPR_TYPE, "round"}},
     {"rlike", {FUNCTION_OMNI_EXPR_TYPE, "RLike"}},
