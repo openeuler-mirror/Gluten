@@ -89,7 +89,7 @@ bool ValidatePattern(const std::string &pattern, std::string &error)
     LogValidateMsg(Format("Validation failed at file:{}, line:{}, function:{}, reason:{}", ExtractFileName(__FILE__),  \
         __LINE__, __FUNCTION__, reason))
 
-const std::unordered_set<std::string> kBlackList = {"get_struct_field"};
+const std::unordered_set<std::string> kBlackList = {};
 
 bool NeedCheckInputTypeForWindowAgg(op::FunctionType functionType)
 {

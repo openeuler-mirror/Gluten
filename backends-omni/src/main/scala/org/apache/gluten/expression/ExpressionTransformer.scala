@@ -62,8 +62,21 @@ case class OmniGetStructFieldTransformer(
           node.getTypeNode.asInstanceOf[StructNode].getFieldTypes.get(ordinal)
         ExpressionBuilder.makeNullLiteral(nodeType)
       case _ =>
-        throw new GlutenNotSupportException(
-          s"Unsupported child expression of GetStructField: $original.")
+        // Keep the direct SelectionNode path above.  For computed struct values
+        // (for example element_at(array<struct>, ...) and lambda variables),
+        // use the native get_struct_field function instead of falling back.
+        val functionMap = args.asInstanceOf[java.util.HashMap[String, java.lang.Long]]
+        val functionName = ConverterUtils.makeFuncName(
+          substraitExprName,
+          Seq(original.child.dataType, IntegerType))
+        val functionId = ExpressionBuilder.newScalarFunction(functionMap, functionName)
+        val childNodes = Seq(
+          childNode,
+          ExpressionBuilder.makeIntLiteral(ordinal)).asJava
+        ExpressionBuilder.makeScalarFunction(
+          functionId,
+          childNodes,
+          ConverterUtils.getTypeNode(original.dataType, original.nullable))
     }
   }
 }
