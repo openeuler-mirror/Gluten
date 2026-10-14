@@ -31,7 +31,7 @@ import org.apache.gluten.extension.injector.{Injector, SparkInjector}
 import org.apache.gluten.extension.injector.GlutenInjector.{LegacyInjector, RasInjector}
 import org.apache.gluten.extension.{OmniAggregateRepeatedExpressionRewriteRule, OmniHLLRewriteRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
 import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject}
-import org.apache.gluten.extension.{AdaptiveHashAggregateRule, FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, MixedStorageFallbackGuard, OmniMixedStoragePrepRule, OmniRewriteCollectFuncRule, OmniRewriteJoin, PushDownFilterToOmniScan, RewriteAQEShuffleRead}
+import org.apache.gluten.extension.{AdaptiveHashAggregateRule, DisplaySqlInfoInUIParser, FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, MixedStorageFallbackGuard, OmniMixedStoragePrepRule, OmniRewriteCollectFuncRule, OmniRewriteJoin, PushDownFilterToOmniScan, RewriteAQEShuffleRead}
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.execution.{ColumnarCollapseTransformStages, GlutenAutoAdjustStageResourceProfile, GlutenFallbackReporter}
 import org.apache.gluten.extension.OmniCascadingJoinRule
@@ -65,6 +65,9 @@ object OmniRuleApi {
     injector.injectOptimizerRule(RewriteSelfJoinInInPredicate.apply)
     injector.injectOptimizerRule(CombineJoinedAggregates.apply)
     injector.injectOptimizerRule(MergeSubqueryFilters.apply)
+    injector.injectParser { case (session, delegate) =>
+      DisplaySqlInfoInUIParser.wrap(session, delegate)
+    }
   }
 
   private def injectLegacy(injector: LegacyInjector): Unit = {

@@ -101,6 +101,12 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def enableColumnarBroadcastJoin: Boolean = conf.getConf(COLUMNAR_BROADCAST_JOIN_ENABLED)
 
+  def uiPlanJobDescriptionEnabled: Boolean = conf.getConf(UI_PLAN_JOB_DESCRIPTION_ENABLED)
+
+  def uiPlanJobDescriptionMaxLength: Int = conf.getConf(UI_PLAN_JOB_DESCRIPTION_MAX_LENGTH)
+
+  def sqlLogEnabled: Boolean = conf.getConf(SQL_LOG_ENABLED)
+
   def enableColumnarSample: Boolean = conf.getConf(COLUMNAR_SAMPLE_ENABLED)
 
   def enableColumnarArrowUDF: Boolean = conf.getConf(COLUMNAR_ARROW_UDF_ENABLED)
@@ -1259,6 +1265,33 @@ object GlutenConfig {
     buildConf("spark.gluten.sql.columnar.broadcastJoin")
       .internal()
       .doc("Enable or disable columnar broadcastJoin.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val UI_PLAN_JOB_DESCRIPTION_ENABLED =
+    buildConf("spark.gluten.sql.ui.planJobDescription")
+      .internal()
+      .doc(
+        "When true, the SQL text of each statement is set as the Spark job description on " +
+          "parse, so the Spark UI (SQL page and Jobs page) shows the SQL of the query instead " +
+          "of a call site. Mirrors OmniMVExtensionSqlParser#parsePlan, which does the same for " +
+          "SQL-interface submissions.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val UI_PLAN_JOB_DESCRIPTION_MAX_LENGTH =
+    buildConf("spark.gluten.sql.ui.planJobDescription.maxLength")
+      .internal()
+      .doc("Max length of the SQL text set as the Spark job description.")
+      .intConf
+      .createWithDefault(10000)
+
+  val SQL_LOG_ENABLED =
+    buildConf("spark.gluten.sql.log.enable")
+      .internal()
+      .doc(
+        "When true, the SQL text of each statement is logged at parse time. Mirrors the " +
+          "spark.sql.omnimv.log.enable flag of OmniMVExtensionSqlParser.")
       .booleanConf
       .createWithDefault(true)
 
