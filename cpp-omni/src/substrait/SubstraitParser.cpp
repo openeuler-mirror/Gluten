@@ -649,6 +649,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"atan2", {FUNCTION_OMNI_EXPR_TYPE, "atan2"}},
     {"cos", {FUNCTION_OMNI_EXPR_TYPE, "cos"}},
     {"cosh", {FUNCTION_OMNI_EXPR_TYPE, "cosh"}},
+    {"sin", {FUNCTION_OMNI_EXPR_TYPE, "sin"}},
     {"bit_and", {FUNCTION_OMNI_EXPR_TYPE, "bit_and"}},
     {"bit_or", {FUNCTION_OMNI_EXPR_TYPE, "bit_or"}},
     {"bit_xor", {FUNCTION_OMNI_EXPR_TYPE, "bit_xor"}},
