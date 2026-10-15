@@ -509,6 +509,13 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             DataTypePtr arrayType = std::make_shared<type::ArrayType>(elemType);
             return new FuncExpr("array", args, arrayType);
         }
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyList: {
+            // Empty list literals carry their element type in the literal
+            // itself because there are no child values to infer it from.
+            ::substrait::Type arrayType;
+            arrayType.mutable_list()->CopyFrom(substraitLit.empty_list());
+            return new LiteralExpr(0, SubstraitParser::ParseType(arrayType));
+        }
         case ::substrait::Expression_Literal::LiteralTypeCase::kStruct: {
             const auto &structVal = substraitLit.struct_();
             std::vector<Expr *> args;
@@ -557,6 +564,13 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             auto valuesArray = new FuncExpr("array", values, std::move(valueArrayType));
             DataTypePtr mapType = std::make_shared<type::MapType>(keyType, valueType);
             return new FuncExpr("map_from_arrays", {keysArray, valuesArray}, std::move(mapType));
+        }
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyMap: {
+            // As with empty lists, preserve the key and value types encoded by
+            // the Substrait literal when constructing the native map type.
+            ::substrait::Type mapType;
+            mapType.mutable_map()->CopyFrom(substraitLit.empty_map());
+            return new LiteralExpr(0, SubstraitParser::ParseType(mapType));
         }
         default:
             throw omniruntime::exception::OmniException(SUBSTRAIT_PARSE_ERROR,
