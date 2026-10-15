@@ -62,6 +62,12 @@ trait BasicScanExecTransformer extends LeafTransformSupport with BaseDataSource 
   /** Returns the file format properties. */
   def getProperties: Map[String, String] = Map.empty
 
+  /**
+   * Candidates for file capability checks during planning. Implementations must not evaluate
+   * subqueries or cache runtime partition selection here.
+   */
+  protected def getPartitionsForValidation: Seq[InputPartition]
+
   /** Returns the split infos that will be processed by the underlying native engine. */
   def getSplitInfos(): Seq[SplitInfo] = {
     getSplitInfosFromPartitions(getPartitions)
@@ -94,15 +100,26 @@ trait BasicScanExecTransformer extends LeafTransformSupport with BaseDataSource 
       case _ =>
     }
 
+    val properties = getProperties
     val validationResult = BackendsApiManager.getSettings
       .validateScanExec(
         fileFormat,
         fields,
         getRootFilePaths,
-        getProperties,
+        properties,
         Some(serializableHadoopConf))
     if (!validationResult.ok()) {
       return validationResult
+    }
+
+    val partitionValidationResult = BackendsApiManager.getSettings
+      .validateScanInputPartitions(
+        fileFormat,
+        getPartitionsForValidation,
+        properties,
+        Some(serializableHadoopConf))
+    if (!partitionValidationResult.ok()) {
+      return partitionValidationResult
     }
 
     val substraitContext = new SubstraitContext

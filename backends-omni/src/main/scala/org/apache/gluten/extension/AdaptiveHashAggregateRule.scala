@@ -38,8 +38,6 @@ case class AdaptiveHashAggregateRule(session: SparkSession) extends Rule[SparkPl
                   agg.initialInputBufferOffset,
                   agg.resultExpressions,
                   agg.child,
-                  agg.mixedInputExpected,
-                  agg.mixedOutputEnabled
                 )
             }
           )

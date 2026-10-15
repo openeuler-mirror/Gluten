@@ -21,34 +21,27 @@ import org.apache.spark.sql.internal.SQLConf
 import org.scalatest.funsuite.AnyFunSuite
 
 class OmniSpillMemoryFractionSuite extends AnyFunSuite {
-  private val entries = Seq(
-    GlutenConfig.COLUMNAR_OMNI_SPILL_MEMORY_FRACTION,
-    GlutenConfig.COLUMNAR_SPILL_MEMORY_FRACTION)
+  private val entry = GlutenConfig.COLUMNAR_OMNI_SPILL_MEMORY_FRACTION
 
   test("spill memory fractions default to 0.9") {
     val conf = new GlutenConfig(new SQLConf)
     assert(conf.omniColumnarSpillMemoryFraction == 0.9)
-    assert(conf.columnarSpillMemoryFraction == 0.9)
   }
 
   test("spill memory fractions preserve fractional values") {
-    entries.foreach { entry =>
-      Seq(0.123456789, 1e-12, 1.0).foreach { fraction =>
-        val conf = new SQLConf
-        conf.setConfString(entry.key, fraction.toString)
-        assert(conf.getConf(entry) == fraction)
-      }
+    Seq(0.123456789, 1e-12, 1.0).foreach { fraction =>
+      val conf = new SQLConf
+      conf.setConfString(entry.key, fraction.toString)
+      assert(conf.getConf(entry) == fraction)
     }
   }
 
   test("spill memory fractions reject percentages and invalid ratios") {
-    entries.foreach { entry =>
-      Seq("90", "0", "-0.1", "NaN", "Infinity", "0.9 junk").foreach { value =>
-        val conf = new SQLConf
-        intercept[IllegalArgumentException] {
-          conf.setConfString(entry.key, value)
-          conf.getConf(entry)
-        }
+    Seq("90", "0", "-0.1", "NaN", "Infinity", "0.9 junk").foreach { value =>
+      val conf = new SQLConf
+      intercept[IllegalArgumentException] {
+        conf.setConfString(entry.key, value)
+        conf.getConf(entry)
       }
     }
   }

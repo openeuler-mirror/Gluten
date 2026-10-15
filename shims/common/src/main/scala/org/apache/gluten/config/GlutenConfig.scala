@@ -20,7 +20,6 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.network.util.{ByteUnit, JavaUtils}
 import org.apache.spark.sql.internal.SQLConf
 import com.google.common.collect.ImmutableList
-import org.apache.gluten.config.GlutenConfig.{COLUMNAR_ADAPTIVE_JOIN_ENABLED, COLUMNAR_ADAPTIVE_JOIN_PREFER_SORT_MERGE_JOIN, COLUMNAR_ADAPTIVE_JOIN_SHUFFLE_HASH_JOIN_FACTOR}
 import org.apache.hadoop.security.UserGroupInformation
 
 import java.util
@@ -51,6 +50,8 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def enableColumnarHiveTableScanNestedColumnPruning: Boolean =
     conf.getConf(COLUMNAR_HIVETABLESCAN_NESTED_COLUMN_PRUNING_ENABLED)
+
+  def viewScanFallbackEnabled: Boolean = conf.getConf(VIEW_SCAN_FALLBACK_ENABLED)
 
   def enableVanillaVectorizedReaders: Boolean = conf.getConf(VANILLA_VECTORIZED_READERS_ENABLED)
 
@@ -83,11 +84,6 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def enableColumnarSortMergeJoin: Boolean = conf.getConf(COLUMNAR_SORTMERGEJOIN_ENABLED)
 
-  def adaptiveJoinEnabled: Boolean = conf.getConf(COLUMNAR_ADAPTIVE_JOIN_ENABLED)
-
-  def adaptiveJoinPreferSortMergeJoin: Boolean =
-    conf.getConf(COLUMNAR_ADAPTIVE_JOIN_PREFER_SORT_MERGE_JOIN)
-
   def adaptiveJoinShuffleHashJoinFactor: Int =
     conf.getConf(COLUMNAR_ADAPTIVE_JOIN_SHUFFLE_HASH_JOIN_FACTOR)
 
@@ -102,9 +98,7 @@ class GlutenConfig(conf: SQLConf) extends Logging {
   def enableColumnarBroadcastJoin: Boolean = conf.getConf(COLUMNAR_BROADCAST_JOIN_ENABLED)
 
   def uiPlanJobDescriptionEnabled: Boolean = conf.getConf(UI_PLAN_JOB_DESCRIPTION_ENABLED)
-
   def uiPlanJobDescriptionMaxLength: Int = conf.getConf(UI_PLAN_JOB_DESCRIPTION_MAX_LENGTH)
-
   def sqlLogEnabled: Boolean = conf.getConf(SQL_LOG_ENABLED)
 
   def enableColumnarSample: Boolean = conf.getConf(COLUMNAR_SAMPLE_ENABLED)
@@ -142,8 +136,17 @@ class GlutenConfig(conf: SQLConf) extends Logging {
   def scanFileSchemeValidationEnabled: Boolean =
     conf.getConf(VELOX_SCAN_FILE_SCHEME_VALIDATION_ENABLED)
 
+  def scanFallbackTables: Set[String] =
+    GlutenConfig.parseTableList(conf.getConf(COLUMNAR_SCAN_FALLBACK_TABLES))
+
+  def hiveTableScanFallbackTables: Set[String] =
+    GlutenConfig.parseTableList(conf.getConf(COLUMNAR_OMNI_HIVE_TABLE_SCAN_FALLBACK_TABLES))
+
   def enabledVecPredicateFilter: Boolean =
     conf.getConf(COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER)
+
+  def enableOmniText: Boolean =
+    conf.getConf(COLUMNAR_OMNI_TEXT_ENABLED)
 
   // Whether to use GlutenShuffleManager (experimental).
   def isUseGlutenShuffleManager: Boolean =
@@ -541,8 +544,6 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def enableOmniRowShuffle: Boolean = conf.getConf(ENABLE_OMNI_ROW_SHUFFLE)
 
-  def enableOmniCascadingJoin: Boolean = conf.getConf(ENABLE_OMNI_CASCADING_JOIN)
-
   def omniRowShuffleColumnsThreshold: Int =
     conf.getConf(COLUMNAR_OMNI_ROW_SHUFFLE_COLUMNS_THRESHOLD)
   
@@ -580,8 +581,6 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def columnarSpillWriteBufferSize: Long = conf.getConf(COLUMNAR_SPILL_WRITE_BUFFER_SIZE)
 
-  def columnarSpillMemoryFraction: Double = conf.getConf(COLUMNAR_SPILL_MEMORY_FRACTION)
-
   def columnarSpillDirDiskReserveSize: Long = conf.getConf(COLUMNAR_SPILL_DIR_DISK_RESERVE_SIZE)
 
   def columnarSpillEnableCompress: Boolean = conf.getConf(COLUMNAR_SPILL_ENABLE_COMPRESS)
@@ -590,11 +589,19 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def columnarSortSpillRowThreshold: Int = conf.getConf(COLUMNAR_SORT_SPILL_ROW_THRESHOLD)
 
+  def omniExcludeScanExecFromCollapsedStage: Boolean = conf.getConf(COLUMNAR_OMNI_EXCLUDE_SCAN)
+
   def omniColumnarEnableDelayCartesianProduct: Boolean = conf.getConf(COLUMNAR_OMNI_ENABLE_DELAY_CARTESIAN_PRODUCT)
 
   def columnarPreferShuffledHashJoin: Boolean = conf.getConf(COLUMNAR_OMNI_PREFER_SHUFFLED_HASH_JOIN)
 
   def shuffleHashJoinThreshold: Long = conf.getConf(COLUMNAR_SHUFFLE_HASH_JOIN_THRESHOLD)
+
+  def enableMixedStorage: Boolean = conf.getConf(ENABLE_MIXED_STORAGE)
+
+  def mixedStorageMinKeys: Int = conf.getConf(MIXED_STORAGE_MIN_KEYS)
+
+  def enableOmniCascadingJoin: Boolean = conf.getConf(ENABLE_OMNI_CASCADING_JOIN)
 
   def omniColumnarCatalogCacheSize: Int = conf.getConf(COLUMNAR_OMNI_CATALOG_CACHE_SIZE)
 
@@ -614,10 +621,6 @@ class GlutenConfig(conf: SQLConf) extends Logging {
     conf.getConf(AUTO_ADJUST_STAGE_RESOURCES_FALLEN_NODE_RATIO_THRESHOLD)
 
   def getHdfsReadMode: Int = conf.getConf(HDFS_READ_MODE)
-
-  def enableMixedStorage: Boolean = conf.getConf(ENABLE_MIXED_STORAGE)
-
-  def mixedStorageMinKeys: Int = conf.getConf(MIXED_STORAGE_MIN_KEYS)
 }
 
 object GlutenConfig {
@@ -846,13 +849,11 @@ object GlutenConfig {
       ENABLE_JOIN_REORDER_ENHANCE.key,
       ENABLE_SHUFFLE_BATCH_MERGE.key,
       ENABLE_OMNI_ROW_SHUFFLE.key,
-      ENABLE_OMNI_CASCADING_JOIN.key,
       COLUMNAR_OMNI_ROW_SHUFFLE_COLUMNS_THRESHOLD.key,
       COLUMNAR_OMNI_MAX_BATCH_SIZE_IN_BYTES.key,
       COLUMNAR_OMNI_MAX_ROW_COUNT.key,
       COLUMNAR_MAX_BATCH_ROW_COUNT.key,
       COLUMNAR_MAX_BATCH_SIZE.key,
-      HASHAGG_NORMALIZED_KEY_ENABLED.key,
       COLUMNAR_OMNI_MERGED_BATCH_THRESHOLD.key,
       COLUMNAR_OMNI_AQE_SHUFFLE_MERGE.key)
     nativeConfMap.putAll(conf.filter(e => keys.contains(e._1)).asJava)
@@ -1077,6 +1078,13 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
+  val VIEW_SCAN_FALLBACK_ENABLED =
+    buildConf("spark.gluten.sql.columnar.view.scan.fallback.enabled")
+      .internal()
+      .doc("When true, scan operators expanded from Spark SQL views fall back to vanilla Spark.")
+      .booleanConf
+      .createWithDefault(true)
+
   val VANILLA_VECTORIZED_READERS_ENABLED =
     buildStaticConf("spark.gluten.sql.columnar.enableVanillaVectorizedReaders")
       .internal()
@@ -1201,44 +1209,48 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
+  val COLUMNAR_ADAPTIVE_JOIN_SHUFFLE_HASH_JOIN_FACTOR =
+    buildConf("spark.gluten.sql.columnar.adaptiveJoin.shuffleHashJoinFactor")
+      .internal()
+      .intConf
+      .createWithDefault(3)
+
+  val COLUMNAR_SHUFFLE_HASH_JOIN_THRESHOLD =
+    buildConf("spark.gluten.sql.columnar.shuffleHashJoinThreshold")
+      .internal()
+      .longConf
+      .createWithDefault(1024L * 1024L * 1024L)
+
+  val ENABLE_MIXED_STORAGE =
+    buildConf("spark.gluten.sql.columnar.backend.omni.mixedStorage.enabled")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
+  val MIXED_STORAGE_MIN_KEYS =
+    buildConf("spark.gluten.sql.columnar.backend.omni.mixedStorage.minKeys")
+      .internal()
+      .intConf
+      .createWithDefault(6)
+
+  val COLUMNAR_OMNI_SPILL_MEMORY_FRACTION =
+    buildConf("spark.gluten.sql.columnar.backend.omni.memFraction")
+      .internal()
+      .doubleConf
+      .createWithDefault(0.9)
+
+  val ENABLE_OMNI_CASCADING_JOIN =
+    buildConf("spark.gluten.sql.columnar.backend.omni.cascadingJoin.enabled")
+      .internal()
+      .booleanConf
+      .createWithDefault(false)
+
   val COLUMNAR_UNION_ENABLED =
     buildConf("spark.gluten.sql.columnar.union")
       .internal()
       .doc("Enable or disable columnar union.")
       .booleanConf
       .createWithDefault(true)
-
-  val COLUMNAR_ADAPTIVE_JOIN_ENABLED =
-    buildConf("spark.gluten.sql.columnar.adaptiveJoin.enabled")
-      .doc("Enable CBO-based adaptive join strategy selection similar to Spark. " +
-        "When enabled, Gluten will choose SMJ or SHJ based on CBO statistics, " +
-        "using similar logic to Spark's getShuffleHashJoinBuildSide.")
-      .booleanConf
-      .createWithDefault(false)
-
-  val COLUMNAR_ADAPTIVE_JOIN_PREFER_SORT_MERGE_JOIN =
-    buildConf("spark.gluten.sql.columnar.adaptiveJoin.preferSortMergeJoin")
-      .doc("Similar to spark.sql.join.preferSortMergeJoin. When false and adaptiveJoin.enabled " +
-        "is true, Gluten will consider using ShuffledHashJoin when one side is small enough. " +
-        "When true, prefer SortMergeJoin unless there is a SHUFFLE_HASH hint.")
-      .booleanConf
-      .createWithDefault(false)
-
-  val COLUMNAR_ADAPTIVE_JOIN_SHUFFLE_HASH_JOIN_FACTOR =
-    buildConf("spark.gluten.sql.columnar.adaptiveJoin.shuffleHashJoinFactor")
-      .doc("Similar to spark.sql.shuffleHashJoinFactor. The build side size multiplied by " +
-        "this factor must be smaller than the other side to use ShuffledHashJoin. " +
-        "Default 3, meaning build side should be at least 3x smaller.")
-      .intConf
-      .createWithDefault(3)
-
-  val COLUMNAR_SHUFFLE_HASH_JOIN_THRESHOLD =
-    buildConf("spark.gluten.sql.columnar.shuffleHashJoinThreshold")
-      .doc("The maximum partition size threshold (in bytes) for using ShuffledHashJoin in AQE. " +
-        "If the max partition size is less than this threshold, AQE may convert SortMergeJoin to ShuffledHashJoin. " +
-        "Default value is 1073741824 bytes (1GB).")
-      .longConf
-      .createWithDefault(1024L * 1024L * 1024L)
 
   val NATIVE_UNION_ENABLED =
     buildConf("spark.gluten.sql.native.union")
@@ -1268,32 +1280,14 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
-  val UI_PLAN_JOB_DESCRIPTION_ENABLED =
-    buildConf("spark.gluten.sql.ui.planJobDescription")
-      .internal()
-      .doc(
-        "When true, the SQL text of each statement is set as the Spark job description on " +
-          "parse, so the Spark UI (SQL page and Jobs page) shows the SQL of the query instead " +
-          "of a call site. Mirrors OmniMVExtensionSqlParser#parsePlan, which does the same for " +
-          "SQL-interface submissions.")
-      .booleanConf
-      .createWithDefault(true)
+  val UI_PLAN_JOB_DESCRIPTION_ENABLED = buildConf("spark.gluten.sql.ui.planJobDescription")
+    .internal().booleanConf.createWithDefault(true)
 
-  val UI_PLAN_JOB_DESCRIPTION_MAX_LENGTH =
-    buildConf("spark.gluten.sql.ui.planJobDescription.maxLength")
-      .internal()
-      .doc("Max length of the SQL text set as the Spark job description.")
-      .intConf
-      .createWithDefault(10000)
+  val UI_PLAN_JOB_DESCRIPTION_MAX_LENGTH = buildConf("spark.gluten.sql.ui.planJobDescription.maxLength")
+    .internal().intConf.createWithDefault(10000)
 
-  val SQL_LOG_ENABLED =
-    buildConf("spark.gluten.sql.log.enable")
-      .internal()
-      .doc(
-        "When true, the SQL text of each statement is logged at parse time. Mirrors the " +
-          "spark.sql.omnimv.log.enable flag of OmniMVExtensionSqlParser.")
-      .booleanConf
-      .createWithDefault(true)
+  val SQL_LOG_ENABLED = buildConf("spark.gluten.sql.log.enable")
+    .internal().booleanConf.createWithDefault(true)
 
   val COLUMNAR_ARROW_UDF_ENABLED =
     buildConf("spark.gluten.sql.columnar.arrowUdf")
@@ -2516,24 +2510,9 @@ object GlutenConfig {
   val COLUMNAR_OMNI_SHUFFLE_SPILL_BATCH_ROW_NUM =
     buildConf("spark.gluten.sql.columnar.backend.omni.shuffleSpillBatchRowNum")
       .internal()
-      .doc(
-        "columnar shuffle spill batch row number. " +
-          "Values below 1024 cause excessive ColumnarBatch objects and can OOM the JVM heap.")
+      .doc("columnar shuffle spill batch row number")
       .intConf
-      .checkValue(
-        _ >= 1024,
-        "spark.gluten.sql.columnar.backend.omni.shuffleSpillBatchRowNum must be >= 1024 " +
-          "(default 10000). Smaller values create too many ColumnarBatch objects and may " +
-          "trigger Java heap OOM or too many open files.")
       .createWithDefault(10000)
-
-  val COLUMNAR_OMNI_SPILL_MEMORY_FRACTION =
-    buildConf("spark.gluten.sql.columnar.backend.omni.memFraction")
-      .internal()
-      .doc("Fraction of spark.memory.offHeap.size used as the spill threshold, in (0, 1].")
-      .doubleConf
-      .checkValue(v => v > 0 && v <= 1, "Spill memory fraction must be in (0, 1]")
-      .createWithDefault(0.9)
 
   val ENABLE_OMNI_AGGREGATION_SPILL =
     buildConf("spark.gluten.sql.columnar.backend.omni.aggregationSpillEnabled")
@@ -2659,13 +2638,6 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
-  val ENABLE_OMNI_CASCADING_JOIN =
-    buildConf("spark.gluten.sql.columnar.backend.omni.cascadingJoin.enabled")
-      .internal()
-      .doc("enable or disable omni cascading join rewrite")
-      .booleanConf
-      .createWithDefault(false)
-
   val COLUMNAR_OMNI_ROW_SHUFFLE_COLUMNS_THRESHOLD =
     buildConf("spark.gluten.sql.columnar.backend.omni.rowShuffle.columnsThreshold")
     .internal()
@@ -2698,19 +2670,21 @@ object GlutenConfig {
     .booleanConf
     .createWithDefault(true)
 
+  val COLUMNAR_OMNI_AQE_COALESCE_PARTITIONS_RATIO =
+    buildConf("spark.gluten.sql.columnar.backend.omni.aqe.coalescePartitions.ratio")
+      .internal()
+      .doc("AQE coalesce partitions ratio applied in a second coalescing pass")
+      .doubleConf
+      .checkValue(
+        ratio => !ratio.isNaN && !ratio.isInfinity && ratio > 0,
+        "must be a finite positive number")
+      .createWithDefault(5.0)
+
   val COLUMNAR_SPILL_WRITE_BUFFER_SIZE = buildConf("spark.gluten.sql.columnar.backend.omni.spill.writeBufferSize")
     .internal()
     .doc("columnar spill native buffer size")
     .longConf
     .createWithDefault(4121440L)
-
-  val COLUMNAR_SPILL_MEMORY_FRACTION =
-    buildConf("spark.gluten.sql.columnar.backend.omni.spill.memFraction")
-      .internal()
-      .doc("Fraction of spark.memory.offHeap.size used as the spill threshold, in (0, 1].")
-      .doubleConf
-      .checkValue(v => v > 0 && v <= 1, "Spill memory fraction must be in (0, 1]")
-      .createWithDefault(0.9)
 
   val COLUMNAR_SPILL_DIR_DISK_RESERVE_SIZE = buildConf("spark.gluten.sql.columnar.backend.omni.spill.dirDiskReserveSize")
     .internal()
@@ -2736,11 +2710,41 @@ object GlutenConfig {
     .intConf
     .createWithDefault(Integer.MAX_VALUE)
 
+  val COLUMNAR_SCAN_FALLBACK_TABLES =
+    buildConf("spark.gluten.sql.columnar.scan.fallback.tables")
+      .internal()
+      .doc("Comma-separated list of table names (e.g., db.table1,db.table2) whose scan should " +
+        "fallback to vanilla Spark. Leave empty to disable.")
+      .stringConf
+      .createWithDefault("")
+
+  val COLUMNAR_OMNI_HIVE_TABLE_SCAN_FALLBACK_TABLES = buildConf(
+    "spark.gluten.sql.columnar.backend.omni.hiveTableScan.fallback.tables")
+    .internal()
+    .doc("Comma-separated list of fully qualified table names " +
+      "(e.g., db.table1,db.table2) that should fallback to vanilla Spark scan " +
+      "instead of native Omni scan. Leave empty to disable.")
+    .stringConf
+    .createWithDefault("")
+
   val COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER = buildConf("spark.gluten.sql.columnar.backend.omni.vec.predicate.enabled")
     .internal()
     .doc("enable vectorized predicate filtering")
     .booleanConf
     .createWithDefault(true)
+
+  val COLUMNAR_OMNI_TEXT_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.omni.text.enabled")
+      .internal()
+      .doc("enable native Text datasource support in the Omni backend")
+      .booleanConf
+      .createWithDefault(true)
+
+  val COLUMNAR_OMNI_EXCLUDE_SCAN = buildConf("spark.gluten.sql.columnar.backend.omni.excludeScanExecFromCollapsedStage")
+    .internal()
+    .doc("exclude scan exec from collapsed stage")
+    .booleanConf
+    .createWithDefault(false)
 
   val COLUMNAR_OMNI_ENABLE_DELAY_CARTESIAN_PRODUCT = buildConf("spark.gluten.sql.columnar.backend.omni.enableDelayCartesianProduct.enabled")
     .internal()
@@ -2813,51 +2817,41 @@ object GlutenConfig {
     .booleanConf
     .createWithDefault(false)
 
+  val ENABLE_DRIVER_TASK_SPLIT_DEBUG =
+    buildConf("spark.gluten.sql.columnar.driverTaskSplitDebug.enabled")
+      .internal()
+      .doc("enable Driver-side logging of task file split paths and ranges")
+      .booleanConf
+      .createWithDefault(false)
+
+  val HDFS_FILE_READ_LOG_MATCH =
+    buildConf("spark.gluten.sql.columnar.hdfsFileReadLogMatch")
+      .doc("Comma-separated path terms required for Driver-side ORC/HDFS read diagnostics.")
+      .stringConf
+      .createWithDefault("")
+
   val HDFS_READ_MODE =
     buildConf(GLUTEN_HDFS_READ_MODE)
       .internal()
       .intConf
       .createWithDefault(0)
 
-  val HASHAGG_NORMALIZED_KEY_ENABLED =
-    buildConf("spark.gluten.sql.columnar.backend.omni.hashAgg.normalizedKey.enabled")
-      .internal()
-      .doc(
-        "Enable range normalized-key hash mode for eligible multi-column fixed-width " +
-          "hash aggregation keys.")
-      .booleanConf
-      .createWithDefault(false)
+  def parseTableList(tables: String): Set[String] = {
+    tables
+      .split(",")
+      .map(normalizeTableName)
+      .filter(_.nonEmpty)
+      .toSet
+  }
 
-  val TAPER_ENABLED =
-    buildConf("spark.gluten.sql.columnar.backend.omni.taper.enabled")
-      .internal()
-      .doc("Enable Taper hash tables as the default implementation for Omni joins.")
-      .booleanConf
-      .createWithDefault(true)
+  def normalizeTableName(table: String): String = {
+    table.trim.toLowerCase(Locale.ROOT)
+  }
 
-  val SVE_JOIN_ENABLED =
-    buildConf("spark.gluten.sql.columnar.backend.omni.sveJoin.enabled")
-      .internal()
-      .doc("Enable the SVE hash table for eligible Omni hash joins.")
-      .booleanConf
-      .createWithDefault(true)
-
-  val SVE_HASHAGG_ENABLED =
-    buildConf("spark.gluten.sql.columnar.backend.omni.sveHashAgg.enabled")
-      .internal()
-      .doc("Enable the SVE hash table for eligible Omni hash aggregation.")
-      .booleanConf
-      .createWithDefault(true)
-
-  val ENABLE_MIXED_STORAGE = buildConf("spark.gluten.sql.columnar.backend.omni.mixedStorage.enabled")
-    .internal()
-    .doc("enable or disable mixed storage")
-    .booleanConf
-    .createWithDefault(false)
-
-  val MIXED_STORAGE_MIN_KEYS = buildConf("spark.gluten.sql.columnar.backend.omni.mixedStorage.minKeys")
-    .internal()
-    .doc("minimum number of group-by columns to enable mixed storage for a hash aggregate")
-    .intConf
-    .createWithDefault(6)
+  def scanFallbackTableMatched(tableNames: Seq[String]): Option[String] = {
+    val fallbackTables = GlutenConfig.get.scanFallbackTables
+    tableNames
+      .map(normalizeTableName)
+      .find(fallbackTables.contains)
+  }
 }
