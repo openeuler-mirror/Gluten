@@ -954,10 +954,13 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::ProjectRel &proje
     }
     // Try to compile the expressions. If there is any unregistered function or
     // mismatched type, exception will be thrown.
-    ExprVerifier ev;
-    for (const auto &expression : expressions) {
+    for (size_t index = 0; index < expressions.size(); ++index) {
+        const auto &expression = expressions[index];
+        // Verifier state belongs to one expression tree, not the whole Project.
+        ExprVerifier ev;
         if (!ev.VisitExpr(*expression)) {
-            LOG_VALIDATION_MSG("OmniExpr validation fail!");
+            LOG_VALIDATION_MSG("OmniExpr validation fail! project expression index=" + std::to_string(index) +
+                ", reason=" + ev.GetUnSupportedReason() + ", expression=" + projectExprs[index].ShortDebugString());
             return false;
         }
     }
