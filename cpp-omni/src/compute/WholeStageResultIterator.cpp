@@ -67,7 +67,7 @@ std::unordered_map<std::string, std::string> BuildIcebergCustomSplitInfo(
 {
     auto icebergSplitInfo = std::dynamic_pointer_cast<IcebergSplitInfo>(scanInfo);
     if (icebergSplitInfo == nullptr) {
-        return {};
+        return scanInfo->customSplitInfo;
     }
     std::unordered_map<std::string, std::string> customSplitInfo = {
         {"table_format", "iceberg"}
@@ -301,6 +301,10 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
             omniCfg_->Get<uint64_t>(kSparkMaxBatchRowCount, 0));
         configs[config::QueryConfig::kHdfsReadMode] = std::to_string(
             omniCfg_->Get<int32_t>(kHdfsReadMode, 0));
+        if (omniCfg_->ValueExists(config::QueryConfig::kSparkPartitionId)) {
+            configs[config::QueryConfig::kSparkPartitionId] =
+                omniCfg_->Get<std::string>(config::QueryConfig::kSparkPartitionId, "0");
+        }
         if (omniCfg_->Get<bool>(kSparkShuffleSpillCompress, true)) {
             configs[config::QueryConfig::kSpillCompressionKind] = omniCfg_->Get<std::string>(kSpillCompressionKind,
                 omniCfg_->Get<std::string>(kCompressionKind, "lz4"));

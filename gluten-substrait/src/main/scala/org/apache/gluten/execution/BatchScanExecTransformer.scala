@@ -119,13 +119,22 @@ abstract class BatchScanExecTransformerBase(
     pushdownFilters = filters
   }
 
-  override def filterExprs(): Seq[Expression] = pushdownFilters
+  override def filterExprs(): Seq[Expression] = {
+    if (BackendsApiManager.getSettings.supportNativeScanFilter(fileFormat)) {
+      pushdownFilters
+    } else {
+      Seq.empty
+    }
+  }
 
   override def getMetadataColumns(): Seq[AttributeReference] = Seq.empty
 
   override def outputAttributes(): Seq[Attribute] = output
 
   override def getPartitions: Seq[InputPartition] = filteredFlattenPartitions
+
+  override protected def getPartitionsForValidation: Seq[InputPartition] =
+    scan.toBatch.planInputPartitions().toSeq
 
   override def getPartitionSchema: StructType = scan match {
     case fileScan: FileScan => fileScan.readPartitionSchema
@@ -136,6 +145,9 @@ abstract class BatchScanExecTransformerBase(
     case fileScan: FileScan => fileScan.readDataSchema
     case _ => new StructType()
   }
+
+  override def getProperties: Map[String, String] =
+    BackendsApiManager.getSettings.getSubstraitReadFilePropertiesV2(scan)
 
   override def getRootPathsInternal: Seq[String] = {
     scan match {
