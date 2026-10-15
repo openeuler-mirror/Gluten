@@ -628,6 +628,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"kurtosis", {FUNCTION_OMNI_EXPR_TYPE, "kurtosis"}},
     {"zip_with", {FUNCTION_OMNI_EXPR_TYPE, "zip_with"}},
     {"transform", {FUNCTION_OMNI_EXPR_TYPE, "transform"}},
+    {"aggregate", {FUNCTION_OMNI_EXPR_TYPE, "aggregate"}},
     {"transform_keys", {FUNCTION_OMNI_EXPR_TYPE, "transform_keys"}},
     {"transform_values", {FUNCTION_OMNI_EXPR_TYPE, "transform_values"}},
     {"map_filter", {FUNCTION_OMNI_EXPR_TYPE, "map_filter"}},
