@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.catalyst.csv.CSVOptions
 import org.apache.spark.sql.catalyst.util.{CompressionCodecs, PermissiveMode}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.execution.datasources.FilePartition
+import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.SerializableConfiguration
 
@@ -86,6 +86,35 @@ object OmniTextOptionsAdapter {
     "org.apache.hadoop.io.compress.DeflateCodec" -> DeflateCompression,
     "org.apache.hadoop.io.compress.SnappyCodec" -> SnappyCompression,
     "org.apache.hadoop.io.compress.Lz4Codec" -> Lz4Compression)
+
+  // Spark 3.2 has one format getter for reading and writing; Spark 3.3+ separates them.
+  // Resolve only these version-dependent getters here, leaving the native format unchanged.
+  private def csvTemporalFormat(
+      csv: CSVOptions,
+      name: String,
+      writing: Boolean): Option[String] = {
+    val getter = name + (if (writing) "InWrite" else "InRead")
+    try {
+      val value = csv.getClass.getMethod(getter).invoke(csv)
+      if (writing) Some(value.asInstanceOf[String]) else value.asInstanceOf[Option[String]]
+    } catch {
+      case _: NoSuchMethodException =>
+        Some(csv.getClass.getMethod(name).invoke(csv).asInstanceOf[String])
+    }
+  }
+
+  private val partitionedFileSizeGetter = classOf[PartitionedFile].getMethods.find(method =>
+    method.getName == "fileSize" && method.getParameterCount == 0)
+
+  private def inputFileSize(file: PartitionedFile, conf: Configuration): Long = {
+    partitionedFileSizeGetter match {
+      case Some(getter) => getter.invoke(file).asInstanceOf[Long]
+      case None =>
+        // Spark 3.2's PartitionedFile carries the split length but not the full file length.
+        val path = new Path(file.filePath.toString)
+        path.getFileSystem(conf).getFileStatus(path).getLen
+    }
+  }
 
   def resolveCompressionCodec(codecClassName: String): Either[String, String] =
     Option(codecClassName).filter(_.nonEmpty) match {
@@ -472,9 +501,8 @@ object OmniTextOptionsAdapter {
         } else {
           NoCompression
         }
-        val dateFormat = if (writing) Some(csv.dateFormatInWrite) else csv.dateFormatInRead
-        val timestampFormat =
-          if (writing) Some(csv.timestampFormatInWrite) else csv.timestampFormatInRead
+        val dateFormat = csvTemporalFormat(csv, "dateFormat", writing)
+        val timestampFormat = csvTemporalFormat(csv, "timestampFormat", writing)
         if (dateFormat.exists(_.isEmpty) || timestampFormat.exists(_.isEmpty)) {
           return failed("dateFormat and timestampFormat must not be empty")
         }
@@ -495,8 +523,10 @@ object OmniTextOptionsAdapter {
           return failed("non-default lineSep is not supported")
         }
         val emptyValue = if (writing) csv.emptyValueInWrite else csv.emptyValueInRead
-        if (csv.enableDateTimeParsingFallback.getOrElse(false) !=
-            defaultCsv.enableDateTimeParsingFallback.getOrElse(false)) {
+        // Spark 3.2/3.3 do not expose this option. Keep the original gate on all versions:
+        // absent/false is accepted, while true or malformed values cannot enter native parsing.
+        if (normalized.get("enabledatetimeparsingfallback")
+            .exists(value => Try(value.toBoolean).toOption != Some(false))) {
           return failed("non-default enableDateTimeParsingFallback is not supported")
         }
         if (csv.multiLine || !csv.enforceSchema ||
@@ -714,9 +744,16 @@ object OmniTextOptionsAdapter {
     resolveInputCompression(files.map(_.filePath.toString), conf) match {
       case Left(reason) => ValidationResult.failed(s"Unsupported Text scan: $reason")
       case Right(NoCompression) => ValidationResult.succeeded
-      case Right(_) if files.exists(file => file.start != 0 || file.length != file.fileSize) =>
-        ValidationResult.failed("Unsupported Text scan: compressed input must use whole-file splits")
-      case Right(_) => ValidationResult.succeeded
+      case Right(_) =>
+        Try(files.forall(file => file.start == 0 && file.length == inputFileSize(file, conf))) match {
+          case Success(true) => ValidationResult.succeeded
+          case Success(false) =>
+            ValidationResult.failed(
+              "Unsupported Text scan: compressed input must use whole-file splits")
+          case Failure(error) =>
+            ValidationResult.failed(
+              s"Unsupported Text scan: cannot inspect compressed input file: ${error.getMessage}")
+        }
     }
   }
 
