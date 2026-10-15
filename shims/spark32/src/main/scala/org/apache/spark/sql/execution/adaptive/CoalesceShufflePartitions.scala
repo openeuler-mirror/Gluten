@@ -42,10 +42,8 @@ case class CoalesceShufflePartitions(session: SparkSession) extends AQEShuffleRe
       val base = first.map(_.size).min
       val original = infos.map(_.shuffleStage.shuffle.numPartitions).min
       val adjusted = math.max(1, math.min(original, math.round(base * ratio).toInt))
-      val second = ShufflePartitionsUtil.coalescePartitions(stats, inputs, advisoryTargetSize,
+      ShufflePartitionsUtil.coalescePartitions(stats, inputs, advisoryTargetSize,
         adjusted, minPartitionSize)
-      // Keep the first layout if the second pass cannot coalesce any partitions.
-      if (second.nonEmpty) second else first
     } else first
     if (specs.nonEmpty) updateShuffleReads(plan,
       infos.zip(specs).map { case (i, s) => i.shuffleStage.id -> s }.toMap) else plan
