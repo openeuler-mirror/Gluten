@@ -135,23 +135,27 @@ object OmniBackendSettings extends BackendSettingsApi {
       rootPaths: Seq[String],
       properties: Map[String, String],
       serializableHadoopConf: Option[SerializableConfiguration] = None): ValidationResult = {
-    def checkUnsupportedDataTypes: ValidationResult = {
-      //Collect unsupported types
-      val unsupportedDataTypes = fields.map(_.dataType).collect {
-        case m: MapType
-          if (!DataTypeUtils.isPrimitiveType(m.keyType) || !DataTypeUtils.isPrimitiveType(m.valueType)) => "nested MapType"
-        case a: ArrayType
-          if (!DataTypeUtils.isPrimitiveType(a.elementType)) => "nested ArrayType"
-      }
-      for (unsupportedDataType <- unsupportedDataTypes) {
-        return ValidationResult.failed(s"Validation failed for ${this.getClass.toString}"
-          + s"deu to: data type $unsupportedDataType in file schema.")
-      }
-      ValidationResult.succeeded
-    }
     format match {
-      case ReadFileFormat.ParquetReadFormat => checkUnsupportedDataTypes
-      case ReadFileFormat.OrcReadFormat => checkUnsupportedDataTypes
+      case ReadFileFormat.OrcReadFormat =>
+        // The native omni reader (omniBuildReader) recursively supports nested
+        // container types: Array<Struct>, Array<Array>, Array<Map>, Map with
+        // non-primitive keys/values, etc. Operations that the native engine
+        // does not support are rejected later, during expression validation,
+        // so the ORC scan itself is always allowed on the native path.
+        ValidationResult.succeeded
+      case ReadFileFormat.ParquetReadFormat =>
+        // Conservative: for Parquet, only primitive scan columns run on the
+        // native path. Any nested container type (Array/Map/Struct) falls back
+        // to the JVM reader to avoid unverified native handling of nested
+        // Parquet schemas (repeated groups, 3-level list wrapping, etc.).
+        val unsupported = fields.find(f => !DataTypeUtils.isPrimitiveType(f.dataType))
+        unsupported match {
+          case Some(field) =>
+            ValidationResult.failed(
+              s"Unsupported nested data type '${field.dataType}' for column '${field.name}' in Parquet scan")
+          case None =>
+            ValidationResult.succeeded
+        }
       case _ => ValidationResult.failed(s"Unsupported file format $format")
     }
   }
