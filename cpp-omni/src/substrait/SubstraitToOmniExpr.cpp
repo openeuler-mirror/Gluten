@@ -497,11 +497,6 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             expr->isNull = true;
             return expr;
         }
-        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyList: {
-            auto elementType = SubstraitParser::ParseType(substraitLit.empty_list().type());
-            auto arrayType = std::make_shared<type::ArrayType>(elementType);
-            return new LiteralExpr(0, arrayType);
-        }
         case ::substrait::Expression_Literal::LiteralTypeCase::kList: {
             const auto &listVal = substraitLit.list();
             std::vector<Expr *> args;
