@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql.execution.datasources
 import org.apache.gluten.backendsapi.BackendsApiManager
+import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution.{ColumnarToRowExecBase}
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
+import org.apache.gluten.logging.LogLevelUtil
 import org.apache.gluten.sql.shims.SparkShimLoader
-import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.datasources.text.OmniTextOptionsAdapter
 
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -41,7 +43,9 @@ import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.types.StringType
 
-object OmniGlutenWriterColumnarRules {
+import java.util.Locale
+
+object OmniGlutenWriterColumnarRules extends Logging with LogLevelUtil {
   // TODO: support ctas in Spark3.4, see https://github.com/apache/spark/pull/39220
   // TODO: support dynamic partition and bucket write
   //  1. pull out `Empty2Null` and required ordering to `WriteFilesExec`, see Spark3.4 `V1Writes`
@@ -113,18 +117,41 @@ object OmniGlutenWriterColumnarRules {
     }
   }
 
+  // Same message shape and log level policy as GlutenFallbackReporter so that
+  // native-write fallbacks are greppable alongside validation fallbacks.
+  private def logFallback(session: SparkSession, nodeName: String, reason: String): Unit = {
+    val executionIdInfo = Option(
+      session.sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY))
+      .map(id => s"[QueryId=$id]")
+      .getOrElse("")
+    logOnLevel(
+      GlutenConfig.get.validationLogLevel,
+      s"Validation failed for plan: $nodeName$executionIdInfo, due to: $reason.")
+  }
+
   private def getNativeFormat(
+      session: SparkSession,
       cmd: DataWritingCommand,
       output: Seq[Attribute]): Option[String] = {
     if (!BackendsApiManager.getSettings.enableNativeWriteFiles() ||
         (isTextWrite(cmd) && !GlutenConfig.get.enableOmniText)) {
+      val reason =
+        if (!BackendsApiManager.getSettings.enableNativeWriteFiles()) {
+          "spark.gluten.sql.native.writer.enabled is false"
+        } else {
+          "omni text write is disabled"
+        }
+      logFallback(session, cmd.getClass.getSimpleName, reason)
       return None
     }
 
     cmd match {
       case command: CreateDataSourceTableAsSelectCommand
         if !BackendsApiManager.getSettings.skipNativeCtas(command) =>
-        command.table.provider
+        // Spark keeps the provider string exactly as written in the SQL (e.g. "ORC"
+        // for `USING ORC`), while GlutenFormatFactory keys are lowercase.
+        val format = command.table.provider
+          .map(_.toLowerCase(Locale.ROOT))
           .filter(GlutenFormatFactory.isRegistered)
           .filter {
             case "csv" =>
@@ -143,32 +170,52 @@ object OmniGlutenWriterColumnarRules {
                   .ok()
             case _ => true
           }
+        if (format.isEmpty) {
+          logFallback(
+            session,
+            command.getClass.getSimpleName,
+            s"provider=${command.table.provider} of table ${command.table.identifier} " +
+              "is not eligible for native write")
+        }
+        format
       case command: InsertIntoHadoopFsRelationCommand
         if !BackendsApiManager.getSettings.skipNativeInsertInto(command) =>
         val partitionIds = command.partitionColumns.map(_.exprId).toSet
         val dataColumns = output.filterNot(attr => partitionIds.contains(attr.exprId))
-        command.fileFormat match {
+        val format = command.fileFormat match {
           case register: DataSourceRegister
             if GlutenFormatFactory.isRegistered(register.shortName()) &&
               supportsNativeTextWrite(command.fileFormat, command.options, dataColumns) =>
             Some(register.shortName())
-          case _ => None
+          case other =>
+            logFallback(
+              session,
+              command.getClass.getSimpleName,
+              s"fileFormat=${other.getClass.getSimpleName} is not a registered native format")
+            None
         }
+        format
       case command: OmniInsertIntoHadoopFsRelationCommand =>
         val partitionIds = command.partitionColumns.map(_.exprId).toSet
         val dataColumns = output.filterNot(attr => partitionIds.contains(attr.exprId))
-        command.fileFormat match {
+        val format = command.fileFormat match {
           case register: DataSourceRegister
             if GlutenFormatFactory.isRegistered(register.shortName()) &&
               supportsNativeTextWrite(command.fileFormat, command.options, dataColumns) =>
             Some(register.shortName())
-          case _ => None
+          case other =>
+            logFallback(
+              session,
+              command.getClass.getSimpleName,
+              s"fileFormat=${other.getClass.getSimpleName} is not a registered native format")
+            None
         }
+        format
       case command: OmniInsertIntoHiveTable =>
         val candidate = nativeHiveTableFormat(
           command.table.storage.outputFormat,
           command.table.storage.serde)
-        candidate.filter {
+        val format = candidate.filter {
           case "text" =>
             val partitionIds = command.partitionColumns.map(_.exprId).toSet
             val dataSchema = output.filterNot(attr => partitionIds.contains(attr.exprId)).toStructType
@@ -178,15 +225,38 @@ object OmniGlutenWriterColumnarRules {
             }
           case _ => true
         }
+        if (format.isEmpty) {
+          logFallback(
+            session,
+            command.getClass.getSimpleName,
+            s"outputFormat=${command.table.storage.outputFormat} of table " +
+              s"${command.table.identifier} is not eligible for native write")
+        }
+        format
       case command: CreateHiveTableAsSelectCommand =>
-        command.tableDesc.storage.outputFormat
+        val format = command.tableDesc.storage.outputFormat
           .flatMap(formatMapping.get)
           .filter(GlutenFormatFactory.isRegistered)
-      case _ =>
-        SparkShimLoader.getSparkShims.getNativeWriteFormatForHiveCommand(
+        if (format.isEmpty) {
+          logFallback(
+            session,
+            command.getClass.getSimpleName,
+            s"outputFormat=${command.tableDesc.storage.outputFormat} of table " +
+              s"${command.tableDesc.identifier} is not a registered native format")
+        }
+        format
+      case other =>
+        val format = SparkShimLoader.getSparkShims.getNativeWriteFormatForHiveCommand(
           cmd,
           formatMapping,
           GlutenFormatFactory.isRegistered)
+        if (format.isEmpty) {
+          logFallback(
+            session,
+            other.getClass.getSimpleName,
+            "command or output format is not eligible for native write")
+        }
+        format
     }
   }
 
@@ -207,12 +277,16 @@ object OmniGlutenWriterColumnarRules {
         // The same thread can set these properties in the last query submission.
         val validationOutput = resolveWriteValidationOutput(child, isTextWrite(cmd))
         val fields = validationOutput.toStructType.fields
+        val schemaSupported = BackendsApiManager.getSettings.supportNativeWrite(fields)
+        if (!schemaSupported) {
+          logFallback(
+            session,
+            cmd.getClass.getSimpleName,
+            "unsupported schema: " +
+              fields.map(f => s"${f.name}:${f.dataType.simpleString}").mkString(", "))
+        }
         val format =
-          if (BackendsApiManager.getSettings.supportNativeWrite(fields)) {
-            getNativeFormat(cmd, validationOutput)
-          } else {
-            None
-          }
+          if (schemaSupported) getNativeFormat(session, cmd, validationOutput) else None
         injectSparkLocalProperty(session, format)
         format match {
           case Some(_) =>
@@ -244,7 +318,13 @@ object OmniGlutenWriterColumnarRules {
                   aqe.isSubquery,
                   supportsColumnar = true
                 ))))
-        case other => command
+        case other =>
+          logFallback(
+            session,
+            command.nodeName,
+            s"unexpected child plan ${other.getClass.getSimpleName} under the write command, " +
+              "expect ColumnarToRowExecBase or AdaptiveSparkPlanExec")
+          command
       }
     }
   }
