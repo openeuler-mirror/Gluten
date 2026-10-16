@@ -638,6 +638,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"lambdafunction", {FUNCTION_OMNI_EXPR_TYPE, "lambdafunction"}},
     {"namedlambdavariable", {FUNCTION_OMNI_EXPR_TYPE, "namedlambdavariable"}},
     {"map_from_arrays", {FUNCTION_OMNI_EXPR_TYPE, "map_from_arrays"}},
+    {"sequence", {FUNCTION_OMNI_EXPR_TYPE, "sequence"}},
     {"map_zip_with", {FUNCTION_OMNI_EXPR_TYPE, "map_zip_with"}},
     {"acosh", {FUNCTION_OMNI_EXPR_TYPE, "acosh"}},
     {"acos", {FUNCTION_OMNI_EXPR_TYPE, "acos"}},
