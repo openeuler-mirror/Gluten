@@ -35,6 +35,15 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
  */
 object DisplaySqlInfoInUIParser extends Logging {
 
+  // SessionCatalog#fromCatalogTable re-parses the stored view text through this same
+  // sessionState.sqlParser when a query references a view (e.g. a CTAS over a temp view).
+  // That nested parse happens during analysis, before SQLExecution captures the thread-local
+  // job description, so letting it set the description would overwrite the outer statement's
+  // SQL text and the UI would show the view definition instead of the statement SQL.
+  private def isViewTextReparse(): Boolean =
+    Thread.currentThread().getStackTrace.exists(
+      _.getClassName.startsWith("org.apache.spark.sql.catalyst.catalog.SessionCatalog"))
+
   def wrap(spark: SparkSession, delegate: ParserInterface): ParserInterface = {
     // Delegate through a dynamic proxy, as InjectorControl#wrapParser does: the method set of
     // ParserInterface differs across Spark versions (parseMultipartIdentifier since 3.3,
@@ -46,7 +55,7 @@ object DisplaySqlInfoInUIParser extends Logging {
         new InvocationHandler {
           override def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef = {
             if (method.getName == "parsePlan" && args != null && args.length == 1 &&
-              args(0) != null) {
+              args(0) != null && !isViewTextReparse()) {
               val sqlText = args(0).toString
               val glutenConf = GlutenConfig.get
               if (glutenConf.sqlLogEnabled) {
