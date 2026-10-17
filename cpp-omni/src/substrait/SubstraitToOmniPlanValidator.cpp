@@ -10,6 +10,7 @@
 #include "expression/expr_verifier.h"
 #include "expression/expr_printer.h"
 #include "expression/expressions.h"
+#include "util/debug.h"
 
 namespace omniruntime {
 namespace {
@@ -960,7 +961,10 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::ProjectRel &proje
         ExprVerifier ev;
         if (!ev.VisitExpr(*expression)) {
             LOG_VALIDATION_MSG("OmniExpr validation fail! project expression index=" + std::to_string(index) +
-                ", reason=" + ev.GetUnSupportedReason() + ", expression=" + projectExprs[index].ShortDebugString());
+                ", reason=" + ev.GetUnSupportedReason());
+            ExprPrinter printer;
+            LogWarn("Full expression tree of failed project expression (index=%d):\n%s", static_cast<int>(index),
+                printer.Print(*expression).c_str());
             return false;
         }
     }
