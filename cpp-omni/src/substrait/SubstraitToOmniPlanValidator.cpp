@@ -6,6 +6,7 @@
 #include "SubstraitToOmniPlanValidator.h"
 #include <google/protobuf/wrappers.pb.h>
 #include <re2/re2.h>
+#include <functional>
 #include <string>
 #include "expression/expr_verifier.h"
 #include "expression/expr_printer.h"
@@ -960,11 +961,13 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::ProjectRel &proje
         // Verifier state belongs to one expression tree, not the whole Project.
         ExprVerifier ev;
         if (!ev.VisitExpr(*expression)) {
-            LOG_VALIDATION_MSG("OmniExpr validation fail! project expression index=" + std::to_string(index) +
-                ", reason=" + ev.GetUnSupportedReason());
             ExprPrinter printer;
-            LogWarn("Full expression tree of failed project expression (index=%d):\n%s", static_cast<int>(index),
-                printer.Print(*expression).c_str());
+            const auto expressionTree = printer.Print(*expression);
+            const auto expressionId = std::to_string(std::hash<std::string>{}(projectExprs[index].SerializeAsString()));
+            LOG_VALIDATION_MSG("OmniExpr validation fail! project expression index=" + std::to_string(index) +
+                ", expression_id=" + expressionId + ", reason=" + ev.GetUnSupportedReason());
+            LogWarn("Full expression tree of failed project expression (index=%d, expression_id=%s):\n%s",
+                static_cast<int>(index), expressionId.c_str(), expressionTree.c_str());
             return false;
         }
     }
