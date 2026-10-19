@@ -2561,6 +2561,14 @@ object GlutenConfig {
     .booleanConf
     .createWithDefault(true)
 
+  val COLUMNAR_OMNI_PREFER_VECTORIZATION_EXPRESSION = buildConf("spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression")
+    .internal()
+    .doc("Prefer vectorized expression evaluation instead of codegen for expressions outside " +
+      "codegen cache support (e.g. HOF lambdas). Keep in sync with the fallback default in " +
+      "WholeStageResultIterator.cpp (true) and OmniOperator QueryConfig (false).")
+    .booleanConf
+    .createWithDefault(true)
+
   val FILTER_MERGE_THRESHOLD = buildConf("spark.gluten.sql.columnar.backend.omni.filterMerge.maxCost")
     .internal()
     .doubleConf
