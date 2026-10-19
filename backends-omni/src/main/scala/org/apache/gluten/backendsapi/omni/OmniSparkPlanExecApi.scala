@@ -400,7 +400,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       function: ExpressionTransformer,
       expr: ArrayFilter): ExpressionTransformer = {
     expr.function match {
-      case LambdaFunction(IsNotNull(_), arguments, _) if arguments.size == 1 =>
+      case LambdaFunction(IsNotNull(value), arguments, _)
+          if arguments.size == 1 && value.semanticEquals(arguments.head) =>
         GenericExpressionTransformer("array_compact", Seq(argument), expr)
       case _ =>
         GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
