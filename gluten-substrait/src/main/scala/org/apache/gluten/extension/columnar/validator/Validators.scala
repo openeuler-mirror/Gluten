@@ -108,9 +108,22 @@ object Validators {
     }
   }
 
-  private class FallbackComplexExpressions(threshold: Int) extends Validator {
+  private class FallbackComplexExpressions(threshold: Int) extends Validator with Logging {
     override def validate(plan: SparkPlan): Validator.OutCome = {
-      if (ExpressionUtils.hasComplexExpressions(plan, threshold)) {
+      val exceededExpressions = plan.expressions.zipWithIndex.flatMap {
+        case (expression, index) =>
+          val depth = ExpressionUtils.getExpressionTreeDepth(expression)
+          if (depth > threshold) Some((expression, index, depth)) else None
+      }
+      if (exceededExpressions.nonEmpty) {
+        exceededExpressions.foreach {
+          case (expression, index, depth) =>
+            logWarning(
+              s"Expression depth fallback: node=${plan.nodeName}, planId=${plan.id}, " +
+                s"expressionIndex=$index, expressionTreeDepth=$depth, threshold=$threshold, " +
+                s"config=${GlutenConfig.COLUMNAR_FALLBACK_EXPRESSIONS_THRESHOLD.key}\n" +
+                expression.treeString)
+        }
         return fail(
           s"Disabled because at least one present expression exceeded depth threshold: " +
             s"${plan.nodeName}")
