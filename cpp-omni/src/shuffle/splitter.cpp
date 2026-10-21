@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 using namespace omniruntime::vec;
@@ -30,6 +31,7 @@ using namespace omniruntime::type;
 
 namespace {
 
+// Direct serialization for SplitByRow complex columns.
 bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
 {
     const char *value = std::getenv(name);
@@ -37,6 +39,19 @@ bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
         return defaultEnabled;
     }
     return value[0] == '1' && value[1] == '\0';
+}
+
+bool RowSplitDirectEnabled()
+{
+    static const bool enabled = IsEnvEnabledOrDefault("OMNI_ROW_SPLIT_DIRECT", true);
+    return enabled;
+}
+
+// OMNI_ROW_SPLIT_VERIFY=1 runs both paths per row and memcmp's the serialized bytes.
+bool RowSplitVerifyEnabled()
+{
+    static const bool enabled = IsEnvEnabledOrDefault("OMNI_ROW_SPLIT_VERIFY", false);
+    return enabled;
 }
 
 } // namespace
@@ -1425,8 +1440,6 @@ int Splitter::Split_Init(){
     partition_row_batch_count.resize(num_partitions_);
     std::fill(partition_row_batch_count.begin(), partition_row_batch_count.end(), 0);
     partition_rows.resize(num_partitions_);
-    partition_row_views_.resize(num_partitions_);
-    row_info_pool_enabled_ = !singlePartitionFlag && IsEnvEnabledOrDefault("OMNI_ROW_INFO_POOL", true);
     return 0;
 }
 
@@ -1523,13 +1536,38 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
             encodings.push_back(tmpVectorBatch->Get(i)->GetEncoding());
         }
         auto rowBuffer = std::make_unique<RowBuffer>(typeIds, encodings, typeIds.size() - 1);
+        // Legacy twin buffer for OMNI_ROW_SPLIT_VERIFY: serialized twice per row, memcmp'd.
+        std::unique_ptr<RowBuffer> verifyRowBuffer;
+        omniruntime::mem::SimpleArenaAllocator verifyArena;
+        if (RowSplitVerifyEnabled()) {
+            verifyRowBuffer = std::make_unique<RowBuffer>(typeIds, encodings, typeIds.size() - 1);
+        }
+        const bool directEnabled = RowSplitDirectEnabled();
 
         for (auto &pid: partition_used_) {
             auto pos = partition_row_offset_base_[pid];
             auto end = partition_row_offset_base_[pid + 1];
             for (; pos < end; ++pos) {
-                rowBuffer->TransValueFromVectorBatch(tmpVectorBatch, static_cast<int32_t>(row_offset_row_id_[pos]));
-                auto oneRowLen = rowBuffer->FillBuffer(partition_arena_[pid]);
+                const int32_t rowIdx = static_cast<int32_t>(row_offset_row_id_[pos]);
+                int32_t oneRowLen;
+                if (directEnabled) {
+                    oneRowLen = rowBuffer->FillBufferDirect(tmpVectorBatch, rowIdx, partition_arena_[pid]);
+                    if (verifyRowBuffer != nullptr) {
+                        verifyRowBuffer->TransValueFromVectorBatch(tmpVectorBatch, rowIdx);
+                        const int32_t legacyLen = verifyRowBuffer->FillBuffer(verifyArena);
+                        const bool lengthMismatch = legacyLen != oneRowLen;
+                        if (lengthMismatch
+                            || std::memcmp(verifyRowBuffer->GetRowBuffer(), rowBuffer->GetRowBuffer(),
+                                   std::min(oneRowLen, legacyLen)) != 0) {
+                            LogsError("ROW_SPLIT_VERIFY mismatch pid=%d rowIdx=%d directLen=%d legacyLen=%d",
+                                pid, rowIdx, oneRowLen, legacyLen);
+                        }
+                        verifyArena.Reset();
+                    }
+                } else {
+                    rowBuffer->TransValueFromVectorBatch(tmpVectorBatch, rowIdx);
+                    oneRowLen = rowBuffer->FillBuffer(partition_arena_[pid]);
+                }
                 if (row_info_pool_enabled_) {
                     partition_row_views_[pid].push_back({rowBuffer->TakeRowBuffer(), oneRowLen});
                 } else {
@@ -1956,7 +1994,7 @@ void Splitter::InitVecType(spark::VecType *vt, DataTypePtr dataType)
 }
 
 int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream, void *bufferOut, int32_t &sizeOut) {
-    uint64_t rowCount = CachedRowCount(partition_id);
+    uint64_t rowCount = partition_rows[partition_id].size();
     uint64_t onceCopyRow = 0;
     uint32_t batchCount = 0;
     while (0 < rowCount) {
@@ -1975,15 +2013,16 @@ int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr
 
         int64_t offset = batchCount * options_.spill_batch_row_num;
         std::vector<int32_t> offset_vec(onceCopyRow + 1, 0);
+        auto rowInfoPtr = partition_rows[partition_id].data() + offset;
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            offset_vec[i + 1] = offset_vec[i] + rowInfo.length;
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            offset_vec[i + 1] = offset_vec[i] + rowInfo->length;
         }
         std::string rows;
         rows.reserve(offset_vec[onceCopyRow]);
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            rows.append(reinterpret_cast<const char*>(rowInfo.row), rowInfo.length);
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            rows.append(reinterpret_cast<const char*>(rowInfo->row), rowInfo->length);
         }
         protoRowBatch->set_rows(std::move(rows));
         protoRowBatch->set_offsets(reinterpret_cast<char*>(offset_vec.data()), onceCopyRow * sizeof(int32_t));
@@ -2009,7 +2048,7 @@ int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr
     uint64_t partitionBatchSize = bufferStream->flush();
     total_bytes_written_ += partitionBatchSize;
     partition_lengths_[partition_id] += partitionBatchSize;
-    ClearCachedRows(partition_id);
+    partition_rows[partition_id].clear();
     LogsDebug(" partitionBatch write length: %lu", partitionBatchSize);
     return 0;
 }
@@ -2117,7 +2156,7 @@ int Splitter::protoSpillPartition(int32_t partition_id, std::unique_ptr<Buffered
 }
 
 int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream) {
-    uint64_t rowCount = CachedRowCount(partition_id);
+    uint64_t rowCount = partition_rows[partition_id].size();
     total_spill_row_num_ += rowCount;
 
     uint64_t onceCopyRow = 0;
@@ -2138,15 +2177,16 @@ int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<Buf
 
         int64_t offset = batchCount * options_.spill_batch_row_num;
         std::vector<int32_t> offset_vec(onceCopyRow + 1, 0);
+        auto rowInfoPtr = partition_rows[partition_id].data() + offset;
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            offset_vec[i + 1] = offset_vec[i] + rowInfo.length;
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            offset_vec[i + 1] = offset_vec[i] + rowInfo->length;
         }
         std::string rows;
         rows.reserve(offset_vec[onceCopyRow]);
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            rows.append(reinterpret_cast<const char*>(rowInfo.row), rowInfo.length);
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            rows.append(reinterpret_cast<const char*>(rowInfo->row), rowInfo->length);
         }
         protoRowBatch->set_rows(std::move(rows));
         protoRowBatch->set_offsets(reinterpret_cast<char*>(offset_vec.data()), onceCopyRow * sizeof(int32_t));
@@ -2174,7 +2214,7 @@ int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<Buf
     uint64_t partitionBatchSize = bufferStream->flush();
     total_bytes_spilled_ += partitionBatchSize;
     partition_serialization_size_[partition_id] = partitionBatchSize;
-    ClearCachedRows(partition_id);
+    partition_rows[partition_id].clear();
     LogsDebug(" partitionBatch write length: %lu", partitionBatchSize);
     return 0;
 }
@@ -2476,7 +2516,7 @@ int32_t Splitter::PushProtoPartitionToRss(int32_t pid)
 
 int32_t Splitter::PushProtoPartitionByRowToRss(int32_t pid)
 {
-    if (CachedRowCount(pid) == 0) {
+    if (partition_rows[pid].empty()) {
         return 0;
     }
     if (!rss_push_client_) {
