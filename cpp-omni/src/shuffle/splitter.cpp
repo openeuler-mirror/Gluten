@@ -21,11 +21,40 @@
 #include "utils.h"
 #include <algorithm>
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 using namespace omniruntime::vec;
 using namespace omniruntime::vec::unsafe;
 using namespace omniruntime::type;
+
+namespace {
+
+// Direct serialization for SplitByRow complex columns.
+bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
+{
+    const char *value = std::getenv(name);
+    if (value == nullptr) {
+        return defaultEnabled;
+    }
+    return value[0] == '1' && value[1] == '\0';
+}
+
+bool RowSplitDirectEnabled()
+{
+    static const bool enabled = IsEnvEnabledOrDefault("OMNI_ROW_SPLIT_DIRECT", true);
+    return enabled;
+}
+
+// OMNI_ROW_SPLIT_VERIFY=1 runs both paths per row and memcmp's the serialized bytes.
+bool RowSplitVerifyEnabled()
+{
+    static const bool enabled = IsEnvEnabledOrDefault("OMNI_ROW_SPLIT_VERIFY", false);
+    return enabled;
+}
+
+} // namespace
 
 SplitOptions SplitOptions::Defaults() { return SplitOptions(); }
 
@@ -1545,13 +1574,38 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
             encodings.push_back(tmpVectorBatch->Get(i)->GetEncoding());
         }
         auto rowBuffer = std::make_unique<RowBuffer>(typeIds, encodings, typeIds.size() - 1);
+        // Legacy twin buffer for OMNI_ROW_SPLIT_VERIFY: serialized twice per row, memcmp'd.
+        std::unique_ptr<RowBuffer> verifyRowBuffer;
+        omniruntime::mem::SimpleArenaAllocator verifyArena;
+        if (RowSplitVerifyEnabled()) {
+            verifyRowBuffer = std::make_unique<RowBuffer>(typeIds, encodings, typeIds.size() - 1);
+        }
+        const bool directEnabled = RowSplitDirectEnabled();
 
         for (auto &pid: partition_used_) {
             auto pos = partition_row_offset_base_[pid];
             auto end = partition_row_offset_base_[pid + 1];
             for (; pos < end; ++pos) {
-                rowBuffer->TransValueFromVectorBatch(tmpVectorBatch, static_cast<int32_t>(row_offset_row_id_[pos]));
-                auto oneRowLen = rowBuffer->FillBuffer(partition_arena_[pid]);
+                const int32_t rowIdx = static_cast<int32_t>(row_offset_row_id_[pos]);
+                int32_t oneRowLen;
+                if (directEnabled) {
+                    oneRowLen = rowBuffer->FillBufferDirect(tmpVectorBatch, rowIdx, partition_arena_[pid]);
+                    if (verifyRowBuffer != nullptr) {
+                        verifyRowBuffer->TransValueFromVectorBatch(tmpVectorBatch, rowIdx);
+                        const int32_t legacyLen = verifyRowBuffer->FillBuffer(verifyArena);
+                        const bool lengthMismatch = legacyLen != oneRowLen;
+                        if (lengthMismatch
+                            || std::memcmp(verifyRowBuffer->GetRowBuffer(), rowBuffer->GetRowBuffer(),
+                                   std::min(oneRowLen, legacyLen)) != 0) {
+                            LogsError("ROW_SPLIT_VERIFY mismatch pid=%d rowIdx=%d directLen=%d legacyLen=%d",
+                                pid, rowIdx, oneRowLen, legacyLen);
+                        }
+                        verifyArena.Reset();
+                    }
+                } else {
+                    rowBuffer->TransValueFromVectorBatch(tmpVectorBatch, rowIdx);
+                    oneRowLen = rowBuffer->FillBuffer(partition_arena_[pid]);
+                }
                 partition_rows[pid].emplace_back(std::make_unique<RowInfo>(rowBuffer->TakeRowBuffer(), oneRowLen, false));
                 total_input_size += oneRowLen;
             }
