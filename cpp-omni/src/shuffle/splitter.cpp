@@ -19,7 +19,6 @@
 
 #include "splitter.h"
 #include "utils.h"
-#include <algorithm>
 
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +29,49 @@ using namespace omniruntime::vec::unsafe;
 using namespace omniruntime::type;
 
 namespace {
+
+// Slice the serialized column itself: a partition may span several output batches.
+void SliceProtoVec(const spark::Vec &source, int32_t rowOffset, int32_t rowCount, spark::Vec &target)
+{
+    if (rowOffset == 0 && rowCount == source.size()) {
+        target.CopyFrom(source);
+        return;
+    }
+    target.mutable_vectype()->CopyFrom(source.vectype());
+    target.set_size(rowCount);
+    target.set_nulls(source.nulls().substr(rowOffset, rowCount));
+
+    if (source.vectype().typeid_() == spark::VecType::VEC_TYPE_ROW) {
+        for (const auto &child : source.subvectors()) {
+            SliceProtoVec(child, rowOffset, rowCount, *target.add_subvectors());
+        }
+    } else if (!source.offsets().empty()) {
+        auto offsetAt = [&](int32_t row) {
+            int32_t offset;
+            memcpy(&offset, source.offsets().data() + static_cast<size_t>(row) * sizeof(offset), sizeof(offset));
+            return offset;
+        };
+        const int32_t begin = offsetAt(rowOffset);
+        const int32_t end = offsetAt(rowOffset + rowCount);
+        std::string offsets((static_cast<size_t>(rowCount) + 1) * sizeof(int32_t), '\0');
+        for (int32_t row = 0; row <= rowCount; ++row) {
+            const int32_t offset = offsetAt(rowOffset + row) - begin;
+            memcpy(offsets.data() + static_cast<size_t>(row) * sizeof(offset), &offset, sizeof(offset));
+        }
+        target.set_offsets(std::move(offsets));
+        if (source.subvectors_size() == 0) {
+            target.set_values(source.values().substr(begin, end - begin));
+        } else {
+            for (const auto &child : source.subvectors()) {
+                SliceProtoVec(child, begin, end - begin, *target.add_subvectors());
+            }
+        }
+    } else if (source.size() != 0) {
+        const size_t width = source.values().size() / source.size();
+        target.set_values(source.values().substr(static_cast<size_t>(rowOffset) * width,
+            static_cast<size_t>(rowCount) * width));
+    }
+}
 
 // Direct serialization for SplitByRow complex columns.
 bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
@@ -1015,65 +1057,19 @@ int Splitter::SplitComplexColumns(VectorBatch& vb)
             int32_t col_idx_schema = singlePartitionFlag ? col_idx_vb : (col_idx_vb - 1);
             DataTypePtr dataType = inputDataTypes_[col_idx_schema];
 
-            AppendComplexTypeRows(partition_complex_type_proto_vecs_[pid][complex_col_idx], vector, row_ids,
-                dataType);
+            if (partition_complex_type_proto_vecs_[pid][complex_col_idx] == nullptr) {
+                spark::Vec* proto_vec = new spark::Vec();
+                partition_complex_type_proto_vecs_[pid][complex_col_idx] = proto_vec;
+                SerializeColumn(vector, row_ids, *proto_vec, dataType);
+            } else {
+                spark::Vec tmpVec;
+                SerializeColumn(vector, row_ids, tmpVec, dataType);
+                MergeProtoVec(*partition_complex_type_proto_vecs_[pid][complex_col_idx], tmpVec);
+            }
         }
     }
 
     return 0;
-}
-
-/// Appends rows of one complex type column to a partition's proto batch list,
-/// starting a new batch every spill_batch_row_num rows. The write path emits
-/// one VecBatch per spill_batch_row_num rows and slices the fixed width and
-/// binary columns accordingly, so a complex type batch that spans more rows
-/// than that would be re-sent with every VecBatch of the partition while the
-/// rows past the first batch would never be sent at all.
-void Splitter::AppendComplexTypeRows(std::vector<spark::Vec *> &protoBatches, BaseVector *vector,
-    const std::vector<uint32_t> &row_ids, DataTypePtr dataType)
-{
-    const int32_t batchRowNum = std::max<int32_t>(1, static_cast<int32_t>(options_.spill_batch_row_num));
-    const size_t totalRows = row_ids.size();
-    size_t copiedRows = 0;
-
-    while (copiedRows < totalRows) {
-        if (protoBatches.empty() || protoBatches.back()->size() >= batchRowNum) {
-            protoBatches.push_back(new spark::Vec());
-        }
-        spark::Vec *current = protoBatches.back();
-        size_t room = static_cast<size_t>(batchRowNum - current->size());
-        size_t takeRows = std::min(room, totalRows - copiedRows);
-
-        std::vector<uint32_t> slice(row_ids.begin() + copiedRows, row_ids.begin() + copiedRows + takeRows);
-        if (current->size() == 0) {
-            SerializeColumn(vector, slice, *current, dataType);
-        } else {
-            spark::Vec tmpVec;
-            SerializeColumn(vector, slice, tmpVec, dataType);
-            MergeProtoVec(*current, tmpVec);
-        }
-        copiedRows += takeRows;
-    }
-}
-
-/// Copies the complex type proto batch produced for VecBatch number curBatch.
-/// Returns false when the partition has no batch at that index, leaving vec
-/// untouched for the caller to fill in.
-bool Splitter::SerializingComplexColumns(const std::vector<spark::Vec *> &protoBatches, spark::Vec &vec, int curBatch)
-{
-    if (curBatch < 0 || curBatch >= static_cast<int>(protoBatches.size()) || protoBatches[curBatch] == nullptr) {
-        return false;
-    }
-    vec = *protoBatches[curBatch];
-    return true;
-}
-
-void Splitter::ClearComplexTypeBatches(std::vector<spark::Vec *> &protoBatches)
-{
-    for (auto *protoBatch : protoBatches) {
-        delete protoBatch;
-    }
-    protoBatches.clear();
 }
 
 void Splitter::MergeProtoVec(spark::Vec& dst, const spark::Vec& src)
@@ -1925,8 +1921,10 @@ int32_t Splitter::ProtoWritePartition(int32_t partition_id, std::unique_ptr<Buff
                 case ShuffleTypeId::SHUFFLE_ARRAY:
                 case ShuffleTypeId::SHUFFLE_MAP:
                 case ShuffleTypeId::SHUFFLE_ROW: {
-                    SerializingComplexColumns(partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp],
-                        *vec, curBatch);
+                    if (partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp] != nullptr) {
+                        SliceProtoVec(*partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp],
+                            splitRowInfoTmp.copyedRow, splitRowInfoTmp.onceCopyRow, *vec);
+                    }
                     complexColIndexTmp++;
                     break;
                 }
@@ -1973,7 +1971,8 @@ int32_t Splitter::ProtoWritePartition(int32_t partition_id, std::unique_ptr<Buff
         vc_partition_array_buffers_[partition_id][col].clear();
     }
     for (size_t complexIdx = 0; complexIdx < complex_type_array_idx_.size(); ++complexIdx) {
-        ClearComplexTypeBatches(partition_complex_type_proto_vecs_[partition_id][complexIdx]);
+        delete partition_complex_type_proto_vecs_[partition_id][complexIdx];
+        partition_complex_type_proto_vecs_[partition_id][complexIdx] = nullptr;
     }
 
     return 0;
@@ -2127,8 +2126,10 @@ int Splitter::protoSpillPartition(int32_t partition_id, std::unique_ptr<Buffered
                 case ShuffleTypeId::SHUFFLE_ARRAY:
                 case ShuffleTypeId::SHUFFLE_MAP:
                 case ShuffleTypeId::SHUFFLE_ROW: {
-                    SerializingComplexColumns(partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp],
-                        *vec, curBatch);
+                    if (partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp] != nullptr) {
+                        SliceProtoVec(*partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp],
+                            splitRowInfoTmp.copyedRow, splitRowInfoTmp.onceCopyRow, *vec);
+                    }
                     complexColIndexTmp++;
                     break;
                 }
@@ -2179,7 +2180,8 @@ int Splitter::protoSpillPartition(int32_t partition_id, std::unique_ptr<Buffered
         vc_partition_array_buffers_[partition_id][col].clear();
     }
     for (size_t complexIdx = 0; complexIdx < complex_type_array_idx_.size(); ++complexIdx) {
-        ClearComplexTypeBatches(partition_complex_type_proto_vecs_[partition_id][complexIdx]);
+        delete partition_complex_type_proto_vecs_[partition_id][complexIdx];
+        partition_complex_type_proto_vecs_[partition_id][complexIdx] = nullptr;
     }
 
     return 0;
@@ -2631,7 +2633,6 @@ int Splitter::Stop() {
     } else {
         TIME_NANO_OR_RAISE(total_write_time_, WriteSplit());
     }
-
     if (nullptr == vecBatchProto) {
         throw std::runtime_error("delete nullptr error for free protobuf vecBatch memory");
     }
@@ -2740,22 +2741,4 @@ void Splitter::DeserializeProtoVecToOmniVector(const spark::Vec& protoVec, omnir
             omniVec->SetNull(j);
         }
     }
-}
-
-int Splitter::SpillToTmpFileByMixed()
-{
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        CacheVectorBatchForMixed(pid, true);
-        partition_buffer_size_[pid] = 0;
-    }
-
-    options_.next_spilled_file_dir = CreateTempShuffleFile(NextSpilledFileDir());
-    WriteDataFileProtoByMixed();
-    std::shared_ptr<Buffer> ptrTmp = CaculateSpilledTmpFilePartitionOffsets();
-    spilled_tmp_files_info_[options_.next_spilled_file_dir] = ptrTmp;
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
-
-    return 0;
 }
