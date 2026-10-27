@@ -31,6 +31,49 @@ using namespace omniruntime::type;
 
 namespace {
 
+// Slice the serialized column itself: a partition may span several output batches.
+void SliceProtoVec(const spark::Vec &source, int32_t rowOffset, int32_t rowCount, spark::Vec &target)
+{
+    if (rowOffset == 0 && rowCount == source.size()) {
+        target.CopyFrom(source);
+        return;
+    }
+    target.mutable_vectype()->CopyFrom(source.vectype());
+    target.set_size(rowCount);
+    target.set_nulls(source.nulls().substr(rowOffset, rowCount));
+
+    if (source.vectype().typeid_() == spark::VecType::VEC_TYPE_ROW) {
+        for (const auto &child : source.subvectors()) {
+            SliceProtoVec(child, rowOffset, rowCount, *target.add_subvectors());
+        }
+    } else if (!source.offsets().empty()) {
+        auto offsetAt = [&](int32_t row) {
+            int32_t offset;
+            memcpy(&offset, source.offsets().data() + static_cast<size_t>(row) * sizeof(offset), sizeof(offset));
+            return offset;
+        };
+        const int32_t begin = offsetAt(rowOffset);
+        const int32_t end = offsetAt(rowOffset + rowCount);
+        std::string offsets((static_cast<size_t>(rowCount) + 1) * sizeof(int32_t), '\0');
+        for (int32_t row = 0; row <= rowCount; ++row) {
+            const int32_t offset = offsetAt(rowOffset + row) - begin;
+            memcpy(offsets.data() + static_cast<size_t>(row) * sizeof(offset), &offset, sizeof(offset));
+        }
+        target.set_offsets(std::move(offsets));
+        if (source.subvectors_size() == 0) {
+            target.set_values(source.values().substr(begin, end - begin));
+        } else {
+            for (const auto &child : source.subvectors()) {
+                SliceProtoVec(child, begin, end - begin, *target.add_subvectors());
+            }
+        }
+    } else if (source.size() != 0) {
+        const size_t width = source.values().size() / source.size();
+        target.set_values(source.values().substr(static_cast<size_t>(rowOffset) * width,
+            static_cast<size_t>(rowCount) * width));
+    }
+}
+
 // Direct serialization for SplitByRow complex columns.
 bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
 {
@@ -1892,7 +1935,8 @@ int32_t Splitter::ProtoWritePartition(int32_t partition_id, std::unique_ptr<Buff
                 case ShuffleTypeId::SHUFFLE_MAP:
                 case ShuffleTypeId::SHUFFLE_ROW: {
                     if (partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp] != nullptr) {
-                        *vec = *partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp];
+                        SliceProtoVec(*partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp],
+                            splitRowInfoTmp.copyedRow, splitRowInfoTmp.onceCopyRow, *vec);
                     }
                     complexColIndexTmp++;
                     break;
@@ -2096,7 +2140,8 @@ int Splitter::protoSpillPartition(int32_t partition_id, std::unique_ptr<Buffered
                 case ShuffleTypeId::SHUFFLE_MAP:
                 case ShuffleTypeId::SHUFFLE_ROW: {
                     if (partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp] != nullptr) {
-                        *vec = *partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp];
+                        SliceProtoVec(*partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp],
+                            splitRowInfoTmp.copyedRow, splitRowInfoTmp.onceCopyRow, *vec);
                     }
                     complexColIndexTmp++;
                     break;
