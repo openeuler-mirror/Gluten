@@ -300,6 +300,8 @@ object OmniGlutenWriterColumnarRules extends Logging with LogLevelUtil {
 
     private def injectFakeRowAdaptor(command: SparkPlan, child: SparkPlan): SparkPlan = {
       child match {
+        // OmniFileFormatWriter wraps this terminal node's input before executing the write.
+        case _: OmniColumnarWriteFilesExec => command
         // if the child is columnar, we can just wrap&transfer the columnar data
         case c2r: ColumnarToRowExecBase =>
           command.withNewChildren(Array(FakeRowAdaptor(c2r.child)))
