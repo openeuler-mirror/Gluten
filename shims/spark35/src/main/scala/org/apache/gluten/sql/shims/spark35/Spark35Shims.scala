@@ -43,6 +43,7 @@ import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, Scan}
+import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources._
@@ -535,6 +536,9 @@ class Spark35Shims extends SparkShims {
       RebaseSpec(LegacyBehaviorPolicy.CORRECTED)
     )
   }
+
+  override def executeWriteFiles(plan: SparkPlan, writeFilesSpec: Any): org.apache.spark.rdd.RDD[WriterCommitMessage] =
+    plan.executeWrite(writeFilesSpec.asInstanceOf[WriteFilesSpec])
 
   override def extractExpressionArrayInsert(arrayInsert: Expression): Seq[Expression] = {
     val expr = arrayInsert.asInstanceOf[ArrayInsert]
