@@ -505,6 +505,11 @@ public class ParquetPushFilterBuilder {
             return split[0] + (scale > 0 ? "." + padded : "") + " " + precision + " " + scale;
         }
 
+        // Spark's data source filters carry dates as java.sql.Date, not LocalDate.
+        if (literal instanceof java.sql.Date) {
+            int epochDay = org.apache.spark.sql.catalyst.util.DateTimeUtils.fromJavaDate((java.sql.Date) literal);
+            return String.valueOf(epochDay);
+        }
         // For Date Type, spark uses Gregorian in default, Parquet no need to convert.
         if (literal instanceof LocalDate) {
             return String.valueOf(((LocalDate) literal).toEpochDay());
