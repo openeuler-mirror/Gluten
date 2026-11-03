@@ -249,6 +249,10 @@ trait SparkShims {
       schema: MessageType,
       caseSensitive: Option[Boolean] = None): ParquetFilters
 
+  def getPushedDownFilters(
+      relation: HadoopFsRelation,
+      dataFilters: Seq[Expression]): Seq[org.apache.spark.sql.sources.Filter]
+
   def executeWriteFiles(plan: SparkPlan, writeFilesSpec: Any): org.apache.spark.rdd.RDD[WriterCommitMessage]
 
   def taskFailedWhileWritingRowsError(path: String, cause: Throwable): Throwable =

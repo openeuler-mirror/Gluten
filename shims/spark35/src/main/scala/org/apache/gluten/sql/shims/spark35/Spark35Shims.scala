@@ -18,6 +18,7 @@ package org.apache.gluten.sql.shims.spark35
 import org.apache.gluten.config.GlutenConfig.ENABLE_FILES_SPLIT_SINGLE_FILE
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.spark.sql.execution.datasources._
+import org.apache.spark.sql.sources.BaseRelation
 import org.apache.gluten.expression.{ExpressionNames, Sig}
 import org.apache.gluten.sql.shims.{ShimDescriptor, SparkShims}
 
@@ -535,6 +536,27 @@ class Spark35Shims extends SparkShims {
       caseSensitive.getOrElse(conf.caseSensitiveAnalysis),
       RebaseSpec(LegacyBehaviorPolicy.CORRECTED)
     )
+  }
+
+  override def getPushedDownFilters(
+      relation: HadoopFsRelation,
+      dataFilters: Seq[Expression]): Seq[org.apache.spark.sql.sources.Filter] = {
+    val dataSourceUtilsModule =
+      Class.forName("org.apache.spark.sql.execution.datasources.DataSourceUtils$")
+        .getField("MODULE$").get(null)
+    val supportNestedPredicatePushdown = dataSourceUtilsModule.getClass
+      .getMethod("supportNestedPredicatePushdown", classOf[BaseRelation])
+      .invoke(dataSourceUtilsModule, relation).asInstanceOf[Boolean]
+    val dataSourceStrategyModule =
+      Class.forName("org.apache.spark.sql.execution.datasources.DataSourceStrategy$")
+        .getField("MODULE$").get(null)
+    val translateFilter = dataSourceStrategyModule.getClass
+      .getDeclaredMethod("translateFilter", classOf[Expression], classOf[Boolean])
+    translateFilter.setAccessible(true)
+    dataFilters.flatMap { filter =>
+      translateFilter.invoke(dataSourceStrategyModule, filter, Boolean.box(supportNestedPredicatePushdown))
+        .asInstanceOf[Option[org.apache.spark.sql.sources.Filter]]
+    }
   }
 
   override def executeWriteFiles(plan: SparkPlan, writeFilesSpec: Any): org.apache.spark.rdd.RDD[WriterCommitMessage] =

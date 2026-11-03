@@ -39,14 +39,25 @@ object PushDownFilterToOmniScan extends Rule[SparkPlan] with PredicateHelper {
         case fileScan: OmniFileSourceScanExecTransformer
           if fileScan.relation.fileFormat.isInstanceOf[OmniOrcFileFormat] ||
             fileScan.relation.fileFormat.isInstanceOf[OmniParquetFileFormat] =>
-          val pushDownFilters = getPushedFilter(fileScan.dataFilters)
-          val newScan = fileScan.copy(output = filter.output, dataFilters = pushDownFilters)
+          val scanFilters = fileScan.relation.fileFormat match {
+            case _: OmniOrcFileFormat => fileScan.dataFilters
+            case _ => getPushedFilter(fileScan.dataFilters)
+          }
+          val newScan = fileScan.copy(output = filter.output, dataFilters = scanFilters)
           newScan.relation.fileFormat match {
             case orcFormat: OmniOrcFileFormat => orcFormat.setVecPredicateFilter()
             case parquetFormat: OmniParquetFileFormat => parquetFormat.setVecPredicateFilter()
             case _ => // Do nothing for other formats
           }
-          if (newScan.doValidate().ok()) {
+          val pushDownFilters = if (newScan.doValidate().ok()) {
+            newScan.relation.fileFormat match {
+              case _: OmniOrcFileFormat => newScan.pushedOrcFilters
+              case _ => scanFilters
+            }
+          } else {
+            Seq.empty
+          }
+          if (pushDownFilters.nonEmpty) {
             val pushDownFilterSet = pushDownFilters.toSet
             val newFilterConditions = splitConjunctivePredicates(filter.cond)
               .filterNot(pushDownFilterSet.contains)

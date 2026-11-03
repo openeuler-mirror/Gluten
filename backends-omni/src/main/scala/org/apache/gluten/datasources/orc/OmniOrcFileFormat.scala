@@ -38,9 +38,9 @@ class OmniOrcFileFormat extends FileFormat with DataSourceRegister with Serializ
     canVecPredicateFilter = true
   }
 
-  override def shortName(): String = "orc-native"
+  override def shortName(): String = "orc"
 
-  override def toString: String = "ORC-NATIVE"
+  override def toString: String = "ORC"
 
   override def hashCode(): Int = getClass.hashCode()
 
