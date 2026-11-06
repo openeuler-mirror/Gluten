@@ -31,7 +31,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable.{ArrayBuffer, ListBuffer}
 
 
 case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase(child = child) {
@@ -325,7 +325,7 @@ private object OmniRowToColumnConverter {
       column: Int,
       innerArrayCount: Int,
       innerArrayType: ArrayType): OmniColumnVector = {
-    val innerLengths = new ListBuffer[Int]
+    val innerLengths = new ArrayBuffer[Int]
     for (row <- rows) {
       val arrayData = if (row == null) null else row.getArray(column)
       if (arrayData != null) {
