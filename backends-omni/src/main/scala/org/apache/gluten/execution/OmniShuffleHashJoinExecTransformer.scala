@@ -56,6 +56,10 @@ case class OmniShuffledHashJoinExecTransformer(
   }
 
   override protected def doValidateInternal(): ValidationResult = {
+    if (OmniJoinUtils.isUnsupportedJoinFilter(condition)) {
+      return ValidationResult.failed(
+        s"Omni shuffle hash join filter does not support complex typed expressions: $condition")
+    }
     val validator = BackendsApiManager.getValidatorApiInstance.asInstanceOf[OmniValidatorApi]
 
     validator.doSchemaValidateForShuffle(left.schema) match {

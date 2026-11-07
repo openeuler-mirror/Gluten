@@ -28,6 +28,10 @@ case class OmniSortMergeJoinExecTransformer(
     projectList) {
     
   override protected def doValidateInternal(): ValidationResult = {
+    if (OmniJoinUtils.isUnsupportedJoinFilter(condition)) {
+      return ValidationResult.failed(
+        s"Omni sort merge join filter does not support complex typed expressions: $condition")
+    }
     if (substraitJoinType == JoinRel.JoinType.JOIN_TYPE_RIGHT) {
       return ValidationResult
         .failed(s"SMJ unsupported join type of $joinType for substrait: $substraitJoinType")
