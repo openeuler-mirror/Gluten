@@ -97,6 +97,7 @@ class OmniListenerApi extends ListenerApi with Logging {
     }
 
     SparkDirectoryUtil.init(conf)
+    UDFResolver.resolveUdfConf(conf, isDriver = false)
     initialize(conf, isDriver = false)
   }
 
