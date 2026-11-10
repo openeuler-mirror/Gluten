@@ -32,6 +32,8 @@ import org.apache.spark.sql.types.IntegerType;
 import org.apache.spark.sql.types.LongType;
 import org.apache.spark.sql.types.NullType;
 import org.apache.spark.sql.types.ShortType;
+import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StringType;
 import org.apache.spark.sql.types.TimestampType;
 import org.apache.spark.sql.vectorized.ColumnarArray;
@@ -71,6 +73,19 @@ public final class OmniColumnVectorBatchComposer {
             throw new IllegalArgumentException("Input and extra index arrays must have the same length");
         }
 
+        // Check every output before allocating any native copy.
+        for (int i = 0; i < inputIndexes.length; i++) {
+            int index = inputIndexes[i];
+            if (index >= 0) {
+                if (index >= input.numCols() || extraIndexes[i] != -1
+                        || !OmniPassthroughCopy.supports(input.column(index).dataType())) {
+                    throw new IllegalArgumentException("Unsupported passthrough type or index at output " + i);
+                }
+            } else if (index != -1 || extraIndexes[i] < 0 || extraIndexes[i] >= extraColumns.length) {
+                throw new IllegalArgumentException("Invalid fallback index at output " + i);
+            }
+        }
+
         ColumnVector[] cols = new ColumnVector[inputIndexes.length];
         for (int i = 0; i < inputIndexes.length; i++) {
             int inputIndex = inputIndexes[i];
@@ -90,50 +105,28 @@ public final class OmniColumnVectorBatchComposer {
     private static OmniColumnVector copyInputColumn(ColumnarBatch input, int inputIndex, int numRows) {
         ColumnVector src = input.column(inputIndex);
         DataType dt = src.dataType();
-        OmniColumnVector out = new OmniColumnVector(numRows, dt, true);
+        if (!OmniPassthroughCopy.supports(dt)) {
+            throw new IllegalArgumentException("Unsupported passthrough column type: " + dt);
+        }
+        OmniColumnVector out = allocateColumn(numRows, dt);
         if (dt instanceof ArrayType) {
             copyArrayColumn(src, out, (ArrayType) dt, numRows);
         } else {
-            copyColumn(src, out, dt, numRows);
+            OmniPassthroughCopy.copy(src, out, numRows);
         }
         return out;
     }
 
-    private static void copyColumn(ColumnVector src, OmniColumnVector dst, DataType dt, int numRows) {
-        for (int rowId = 0; rowId < numRows; rowId++) {
-            if (src.isNullAt(rowId)) {
-                dst.putNull(rowId);
-            } else if (dt instanceof BooleanType) {
-                dst.putBoolean(rowId, src.getBoolean(rowId));
-            } else if (dt instanceof ByteType) {
-                dst.putByte(rowId, src.getByte(rowId));
-            } else if (dt instanceof ShortType) {
-                dst.putShort(rowId, src.getShort(rowId));
-            } else if (dt instanceof IntegerType || dt instanceof DateType) {
-                dst.putInt(rowId, src.getInt(rowId));
-            } else if (dt instanceof LongType || dt instanceof TimestampType) {
-                dst.putLong(rowId, src.getLong(rowId));
-            } else if (dt instanceof FloatType) {
-                dst.putFloat(rowId, src.getFloat(rowId));
-            } else if (dt instanceof DoubleType) {
-                dst.putDouble(rowId, src.getDouble(rowId));
-            } else if (dt instanceof StringType) {
-                UTF8String value = src.getUTF8String(rowId);
-                byte[] bytes = value.getBytes();
-                dst.putBytes(rowId, bytes.length, bytes, 0);
-            } else if (dt instanceof BinaryType) {
-                byte[] bytes = src.getBinary(rowId);
-                dst.putBytes(rowId, bytes.length, bytes, 0);
-            } else if (dt instanceof DecimalType) {
-                DecimalType decimalType = (DecimalType) dt;
-                Decimal value = src.getDecimal(rowId, decimalType.precision(), decimalType.scale());
-                dst.putDecimal(rowId, value, decimalType.precision());
-            } else if (dt instanceof NullType) {
-                dst.putNull(rowId);
-            } else {
-                throw new UnsupportedOperationException("Unsupported passthrough column type: " + dt);
+    private static OmniColumnVector allocateColumn(int rows, DataType type) {
+        OmniColumnVector out = new OmniColumnVector(rows, type, true);
+        if (type instanceof StructType) {
+            StructField[] fields = ((StructType) type).fields();
+            for (int i = 0; i < fields.length; i++) {
+                out.setChild(allocateColumn(rows, fields[i].dataType()), i);
             }
+            out.updateVec();
         }
+        return out;
     }
 
     private static void copyArrayColumn(

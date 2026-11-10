@@ -20,6 +20,8 @@
 #include <boost/container_hash/hash.hpp>
 #include <google/protobuf/arena.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <mutex>
 #include <vector>
 
 #include <expression/HiveTypeParser.h>
@@ -75,9 +77,8 @@ private:
 
     std::string toSubstraitTypeStr(const std::string &type);
 
-    std::string toSubstraitTypeStr(int32_t numArgs, const char **args);
-
-    omniruntime::type::fbhive::HiveTypeParser parser_{};
+    std::recursive_mutex stateMutex_;
+    bool signaturesLoaded_{false};
 
     std::unordered_map<std::string, void *> handles_;
     google::protobuf::Arena arena_{};
