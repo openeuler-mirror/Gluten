@@ -29,13 +29,12 @@ import org.apache.gluten.extension.columnar.transition.{InsertTransitions, Remov
 import org.apache.gluten.extension.columnar.validator.{Validator, Validators}
 import org.apache.gluten.extension.injector.{Injector, SparkInjector}
 import org.apache.gluten.extension.injector.GlutenInjector.{LegacyInjector, RasInjector}
-import org.apache.gluten.extension.{OmniAggregateRepeatedExpressionRewriteRule, OmniHLLRewriteRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
-import org.apache.gluten.extension.OmniSimplifyConstantArraySize
+import org.apache.gluten.extension.{OmniAggregateRepeatedExpressionRewriteRule, OmniHLLRewriteRule, RewriteAQEShuffleRead}
+import org.apache.gluten.extension.{OmniPartialProjectRule, OmniSimplifyConstantArraySize}
 import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject}
-import org.apache.gluten.extension.{AdaptiveHashAggregateRule, DisplaySqlInfoInUIParser, FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, MixedStorageFallbackGuard, OmniMixedStoragePrepRule, OmniRewriteCollectFuncRule, OmniRewriteJoin, PushDownFilterToOmniScan, RewriteAQEShuffleRead}
+import org.apache.gluten.extension.{FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, PushDownFilterToOmniScan, OmniRewriteCollectFuncRule, RewriteAQEShuffleRead, OmniRewriteJoin, AdaptiveHashAggregateRule, DisplaySqlInfoInUIParser}
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.execution.{ColumnarCollapseTransformStages, GlutenAutoAdjustStageResourceProfile, GlutenFallbackReporter}
-import org.apache.gluten.extension.OmniCascadingJoinRule
 
 class OmniRuleApi extends RuleApi {
 
@@ -54,7 +53,6 @@ object OmniRuleApi {
     injector.injectQueryStagePrepRule(FallbackMultiCodegens.apply)
     injector.injectQueryStagePrepRule(FallbackBroadcastHashJoinPrepQueryStage.apply)
     injector.injectQueryStagePrepRule(DedupLeftSemiJoin.apply)
-    injector.injectQueryStagePrepRule(OmniMixedStoragePrepRule.apply)
     injector.injectQueryStagePrepRule(s => OmniPartialProjectRule(s))
     injector.injectPlannerStrategy(_ => ShuffleJoinStrategy)
     injector.injectOptimizerRule(OmniRewriteCollectFuncRule.apply)
@@ -86,7 +84,6 @@ object OmniRuleApi {
     injector.injectPreTransform(c => FallbackBroadcastHashJoin.apply(c.session))
 //    injector.injectPreTransform(c => BloomFilterMightContainJointRewriteRule.apply(c.session))
 //    injector.injectPreTransform(c => ArrowScanReplaceRule.apply(c.session))
-    PaimonOffloadRegistry.injectPreTransformRules(injector)
     HudiOffloadRegistry.injectPreTransformRules(injector)
     DeltaOffloadRegistry.injectPreTransformRules(injector)
 
@@ -94,7 +91,6 @@ object OmniRuleApi {
     val offloads =
       Seq(OffloadOthers(), OffloadExchange(), OffloadJoin(), OffloadWrite()) ++
         IcebergOffloadRegistry.offloads ++
-        PaimonOffloadRegistry.offloads ++
         HudiOffloadRegistry.offloads ++
         DeltaOffloadRegistry.offloads
     val validatorBuilder: GlutenConfig => Validator = conf =>
@@ -115,6 +111,7 @@ object OmniRuleApi {
     DeltaOffloadRegistry.injectPostTransformRules(injector)
     injector.injectPostTransform(_ => V2WritePostRule())
     injector.injectPostTransform(_ => UnionTransformerRule())
+//    injector.injectPostTransform(c => PartialProjectRule.apply(c.session))
     injector.injectPostTransform(_ => RemoveNativeWriteFilesSortAndProject())
     injector.injectPostTransform(_ => PushDownFilterToOmniScan)
     injector.injectPostTransform(_ => PushDownInputFileExpression.PostOffload)
@@ -128,14 +125,11 @@ object OmniRuleApi {
     injector.injectPostTransform(c => InsertTransitions.create(c.outputsColumnar, OmniBatch))
     injector.injectPostTransform(_ => RewriteTopNSort())
     injector.injectPostTransform(_ => CombineWindowSort())
-    injector.injectPreTransform(_ => OmniCascadingJoinRule())
-
     // Gluten columnar: Fallback policies.
     injector.injectFallbackPolicy(
       c => ExpandFallbackPolicy(c.ac.isAdaptiveContext(), c.ac.originalPlan()))
 
     // Gluten columnar: Post rules.
-    injector.injectPost(c => MixedStorageFallbackGuard(c.session))
     injector.injectPost(c => RemoveTopmostColumnarToRow(c.session, c.ac.isAdaptiveContext()))
     SparkShimLoader.getSparkShims
       .getExtendedColumnarPostRules()

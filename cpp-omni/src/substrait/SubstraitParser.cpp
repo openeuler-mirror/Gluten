@@ -139,7 +139,7 @@ void SubstraitParser::ParseColumnTypes(
                 columnTypes.push_back(ColumnType::kRowIndex);
                 break;
             default:
-                OMNI_THROW("PARSE_ERROR", "Unsupported column type.");
+                std::cout << "Thread.currentThread() parseColumnTypes" ;
         }
     }
     return;
@@ -153,9 +153,8 @@ std::pair<SubstraitToOmniExprType, std::string> SubstraitParser::FindOmniFunctio
     if (funcName.find(HIVE_SIMPLE_TAG) == 0) {
         return {HIVE_UDF_FUNCTION_OMNI_EXPR_TYPE, funcName.erase(0, HIVE_SIMPLE_TAG.length())};
     }
-    // Same-name cpp so: Java UDFNames uses the Hive class FQCN, which is not in
-    // substraitOmniFunctionMap. Keep it on the vectorization FuncExpr path.
-    if (gluten::UdfLoader::isRegisteredUdf(funcName) || gluten::UdfLoader::isRegisteredUdaf(funcName)) {
+    // Native plugin names (including JVM class names) are not in the builtin map.
+    if (gluten::UdfLoader::isRegisteredUdf(funcName)) {
         return {FUNCTION_OMNI_EXPR_TYPE, funcName};
     }
     return MapToOmniFunction(funcName);
@@ -254,32 +253,6 @@ bool SubstraitParser::ConfigExistInOptimization(
         }
     }
     return false;
-}
-
-int32_t SubstraitParser::GetIntFromOptimization(
-    const ::substrait::extensions::AdvancedExtension &extension, const std::string &key)
-{
-    if (extension.has_optimization()) {
-        google::protobuf::StringValue msg;
-        extension.optimization().UnpackTo(&msg);
-        const std::string& optimizationStr = msg.value();
-
-        std::size_t pos = optimizationStr.find(key);
-        if (pos != std::string::npos) {
-            std::size_t valueStart = pos + key.length();
-            std::size_t valueEnd = optimizationStr.find('\n', valueStart);
-            if (valueEnd == std::string::npos) {
-                valueEnd = optimizationStr.length();
-            }
-            std::string valueStr = optimizationStr.substr(valueStart, valueEnd - valueStart);
-            try {
-                return std::stoi(valueStr);
-            } catch (...) {
-                return 0;
-            }
-        }
-    }
-    return 0;
 }
 
 template <typename T>
@@ -500,21 +473,8 @@ op::FunctionType SubstraitParser::ParseFunctionType(
     } else if (funcName == "approx_percentile") {
         return op::OMNI_AGGREGATION_TYPE_APPROX_PERCENTILE;
     } else {
-        const auto udafName = GetNameBeforeDelimiter(funcName);
-        if (gluten::UdfLoader::isRegisteredUdaf(udafName)) {
-            return op::OMNI_AGGREGATION_TYPE_UDAF;
-        }
         OMNI_THROW("Substrait Error:", "Unsupported aggregate or window function: {}", funcName);
     }
-}
-
-std::string SubstraitParser::ResolveUdafName(const std::string &funcName)
-{
-    const auto udafName = GetNameBeforeDelimiter(funcName);
-    if (gluten::UdfLoader::isRegisteredUdaf(udafName)) {
-        return udafName;
-    }
-    return "";
 }
 
 std::unordered_map<std::string, std::pair<SubstraitToOmniExprType, std::string>>
@@ -528,10 +488,6 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"subtract", {BINARY_OMNI_EXPR_TYPE, "SUBTRACT"}},
     {"multiply", {BINARY_OMNI_EXPR_TYPE, "MULTIPLY"}},
     {"divide", {BINARY_OMNI_EXPR_TYPE, "DIVIDE"}},
-    {"try_add", {BINARY_OMNI_EXPR_TYPE, "TRY_ADD"}},
-    {"try_subtract", {BINARY_OMNI_EXPR_TYPE, "TRY_SUBTRACT"}},
-    {"try_multiply", {BINARY_OMNI_EXPR_TYPE, "TRY_MULTIPLY"}},
-    {"try_divide", {BINARY_OMNI_EXPR_TYPE, "TRY_DIVIDE"}},
     {"and", {BINARY_OMNI_EXPR_TYPE, "AND"}},
     {"gt", {BINARY_OMNI_EXPR_TYPE, "GREATER_THAN"}},
     {"gte", {BINARY_OMNI_EXPR_TYPE, "GREATER_THAN_OR_EQUAL"}},

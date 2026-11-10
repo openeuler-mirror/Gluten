@@ -70,6 +70,10 @@ public:
 
     static std::string getRegisteredUdafIntermediateType(const std::string &name);
 
+    std::unordered_set<std::string> getRegisteredUdfNames();
+
+    static bool isRegisteredUdf(const std::string &name);
+
 private:
     void loadUdfLibrariesInternal(const std::vector<std::string> &libPaths);
 
