@@ -16,6 +16,7 @@
  */
 
 #include "SubstraitParser.h"
+#include "udf/UdfLoader.h"
 #include <string>
 #include "google/protobuf/wrappers.pb.h"
 
@@ -151,6 +152,10 @@ std::pair<SubstraitToOmniExprType, std::string> SubstraitParser::FindOmniFunctio
     std::string funcName = GetNameBeforeDelimiter(funcSpec);
     if (funcName.find(HIVE_SIMPLE_TAG) == 0) {
         return {HIVE_UDF_FUNCTION_OMNI_EXPR_TYPE, funcName.erase(0, HIVE_SIMPLE_TAG.length())};
+    }
+    // Native plugin names (including JVM class names) are not in the builtin map.
+    if (gluten::UdfLoader::isRegisteredUdf(funcName)) {
+        return {FUNCTION_OMNI_EXPR_TYPE, funcName};
     }
     return MapToOmniFunction(funcName);
 }

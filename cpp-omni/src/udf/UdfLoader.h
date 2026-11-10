@@ -60,6 +60,10 @@ public:
 
     void registerUdf() const;
 
+    std::unordered_set<std::string> getRegisteredUdfNames();
+
+    static bool isRegisteredUdf(const std::string &name);
+
 private:
     void loadUdfLibrariesInternal(const std::vector<std::string> &libPaths);
 

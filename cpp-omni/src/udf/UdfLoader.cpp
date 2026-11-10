@@ -166,6 +166,27 @@ std::unordered_set<std::shared_ptr<UdfLoader::UdfSignature>> UdfLoader::getRegis
     return signatures_;
 }
 
+std::unordered_set<std::string> UdfLoader::getRegisteredUdfNames()
+{
+    if (!names_.empty()) {
+        return names_;
+    }
+    if (signatures_.empty()) {
+        getRegisteredUdfSignatures();
+    }
+    for (const auto &sig : signatures_) {
+        if (sig->intermediateType.empty()) {
+            names_.insert(sig->name);
+        }
+    }
+    return names_;
+}
+
+bool UdfLoader::isRegisteredUdf(const std::string &name)
+{
+    return getInstance()->getRegisteredUdfNames().count(name) > 0;
+}
+
 void UdfLoader::registerUdf() const
 {
     for (const auto &item : handles_) {

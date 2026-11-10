@@ -725,6 +725,10 @@ trait SparkPlanExecApi {
     HiveUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq)
   }
 
+  def genNativeScalaUDFTransformer(
+      expr: ScalaUDF,
+      attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = None
+
   def genStringSplitTransformer(
       substraitExprName: String,
       srcExpr: ExpressionTransformer,
