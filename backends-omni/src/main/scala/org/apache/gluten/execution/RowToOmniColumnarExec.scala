@@ -326,13 +326,19 @@ private object OmniRowToColumnConverter {
       innerArrayCount: Int,
       innerArrayType: ArrayType): OmniColumnVector = {
     val innerLengths = new ArrayBuffer[Int]
+    val innerNulls = new ArrayBuffer[Byte]
     for (row <- rows) {
       val arrayData = if (row == null) null else row.getArray(column)
       if (arrayData != null) {
         for (i <- 0 until arrayData.numElements) {
-          val inner = arrayData.getArray(i)
-          val len = if (inner == null) 0 else inner.numElements
-          innerLengths += len
+          val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
+          if (inner == null) {
+            innerNulls += 1
+            innerLengths += 0
+          } else {
+            innerNulls += 0
+            innerLengths += inner.numElements
+          }
         }
       }
     }
@@ -351,119 +357,147 @@ private object OmniRowToColumnConverter {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  boolVector.appendBoolean(inner.getBoolean(j))
+                  if (inner.isNullAt(j)) {
+                    boolVector.appendNull
+                  } else {
+                    boolVector.appendBoolean(inner.getBoolean(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, boolVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, boolVector, innerNulls.toArray)
       case ByteType =>
         val byteVector = new OmniColumnVector(totalLeaf, ByteType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  byteVector.appendByte(inner.getByte(j))
+                  if (inner.isNullAt(j)) {
+                    byteVector.appendNull
+                  } else {
+                    byteVector.appendByte(inner.getByte(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, byteVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, byteVector, innerNulls.toArray)
       case LongType | TimestampType =>
         val longVector = new OmniColumnVector(totalLeaf, LongType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  longVector.appendLong(inner.getLong(j))
+                  if (inner.isNullAt(j)) {
+                    longVector.appendNull
+                  } else {
+                    longVector.appendLong(inner.getLong(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, longVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, longVector, innerNulls.toArray)
       case IntegerType | DateType =>
         val intVector = new OmniColumnVector(totalLeaf, IntegerType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  intVector.appendInt(inner.getInt(j))
+                  if (inner.isNullAt(j)) {
+                    intVector.appendNull
+                  } else {
+                    intVector.appendInt(inner.getInt(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, intVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, intVector, innerNulls.toArray)
       case DoubleType =>
         val doubleVector = new OmniColumnVector(totalLeaf, DoubleType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  doubleVector.appendDouble(inner.getDouble(j))
+                  if (inner.isNullAt(j)) {
+                    doubleVector.appendNull
+                  } else {
+                    doubleVector.appendDouble(inner.getDouble(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, doubleVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, doubleVector, innerNulls.toArray)
       case FloatType =>
         val floatVector = new OmniColumnVector(totalLeaf, FloatType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  floatVector.appendFloat(inner.getFloat(j))
+                  if (inner.isNullAt(j)) {
+                    floatVector.appendNull
+                  } else {
+                    floatVector.appendFloat(inner.getFloat(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, floatVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, floatVector, innerNulls.toArray)
       case ShortType =>
         val shortVector = new OmniColumnVector(totalLeaf, ShortType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  shortVector.appendShort(inner.getShort(j))
+                  if (inner.isNullAt(j)) {
+                    shortVector.appendNull
+                  } else {
+                    shortVector.appendShort(inner.getShort(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, shortVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, shortVector, innerNulls.toArray)
       case StringType =>
         val stringVector = new OmniColumnVector(totalLeaf, StringType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
                   if (inner.isNullAt(j)) {
@@ -478,7 +512,8 @@ private object OmniRowToColumnConverter {
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, stringVector)
+        buildInnerArrayVector(
+          innerArrayType, actualInnerCount, innerOffsetsFinal, stringVector, innerNulls.toArray)
       case _: StructType | _: MapType | _: ArrayType =>
         // Complex leaf elements cannot be appended one by one. Flatten the
         // inner arrays into ArrayElementGetter rows and let their converter
@@ -488,7 +523,7 @@ private object OmniRowToColumnConverter {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
                   leafRows += new ArrayElementGetter(inner, j)
@@ -500,7 +535,8 @@ private object OmniRowToColumnConverter {
         val leafConverter = getConverterForType(innerArrayType.elementType, innerArrayType.containsNull)
         val leafVector = leafConverter.add(leafRows.toSeq, 0, totalLeaf)
           .asInstanceOf[OmniColumnVector]
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, leafVector)
+        buildInnerArrayVector(
+          innerArrayType, actualInnerCount, innerOffsetsFinal, leafVector, innerNulls.toArray)
       case _ =>
         throw new UnsupportedOperationException(
           s"buildNestedArrayElementVector only supports Array<Array<Boolean/Byte/Short/Int/Long/Float/Double/String/Date/Timestamp>>, got ${innerArrayType.elementType}")
@@ -511,12 +547,13 @@ private object OmniRowToColumnConverter {
       innerArrayType: ArrayType,
       actualInnerCount: Int,
       innerOffsetsFinal: Array[Int],
-      leafVector: OmniColumnVector): OmniColumnVector = {
+      leafVector: OmniColumnVector,
+      innerNulls: Array[Byte]): OmniColumnVector = {
     val vec = new OmniColumnVector(actualInnerCount, innerArrayType, true)
     vec.setChild(leafVector, 0)
     vec.setOffsets(innerOffsetsFinal)
     vec.updateVec()
-    vec.putNulls(0, new Array[Byte](actualInnerCount), actualInnerCount)
+    vec.putNulls(0, innerNulls, actualInnerCount)
     vec
   }
 

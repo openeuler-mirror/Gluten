@@ -231,6 +231,31 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       aggregateAttributes: Seq[Attribute]): HashAggregateExecPullOutBaseHelper =
       OmniHashAggregateExecPullOutBaseHelper(aggregateExpressions, aggregateAttributes)
 
+  /**
+   * The omni row shuffle serializes a row with the compact row format. The element vectors of a
+   * complex column are serialized by SerializedVector, which does not support float, map or
+   * struct elements (it throws UNSUPPORTED_ERROR) and does not keep the NULL elements inside
+   * nested arrays. Disable the row shuffle for such schemas and fall back to the columnar
+   * shuffle.
+   */
+  private def isRowShuffleSupportedType(dataType: DataType): Boolean = dataType match {
+    case ArrayType(elementType, _) => isRowShuffleElementSupported(elementType)
+    case MapType(keyType, valueType, _) =>
+      isRowShuffleElementSupported(keyType) && isRowShuffleElementSupported(valueType)
+    case StructType(fields) =>
+      fields.forall(field => isRowShuffleElementSupported(field.dataType))
+    case _ => true
+  }
+
+  private def isRowShuffleElementSupported(dataType: DataType): Boolean = dataType match {
+    case ArrayType(elementType, _) => isRowShuffleElementSupported(elementType)
+    case _: FloatType | _: MapType | _: StructType => false
+    case _ => true
+  }
+
+  private def isRowShuffleSupported(dataTypes: Seq[DataType]): Boolean =
+    dataTypes.forall(isRowShuffleSupportedType)
+
   override def genColumnarShuffleExchange(shuffle: ShuffleExchangeExec): SparkPlan = {
 
     def maybeAddAppendBatchesExec(plan: SparkPlan): SparkPlan = {
@@ -248,7 +273,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     val child = shuffle.child
     val columnarConf = GlutenConfig.get
     val isRowShuffle = columnarConf.enableOmniRowShuffle &&
-      shuffle.output.length > columnarConf.omniRowShuffleColumnsThreshold
+      shuffle.output.length > columnarConf.omniRowShuffleColumnsThreshold &&
+      isRowShuffleSupported(shuffle.output.map(_.dataType))
     val newShuffle = OmniColumnarShuffleExchangeExec(shuffle, child, shuffle.output, isRowShuffle)
     val validationResult = newShuffle.doValidate()
     if (validationResult.ok()) {
@@ -525,7 +551,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     if (GlutenConfig.get.isUseCelebornShuffleManager) {
       val columnarConf = GlutenConfig.get
       val isRowShuffle = columnarConf.enableOmniRowShuffle &&
-        schema.length > columnarConf.omniRowShuffleColumnsThreshold
+        schema.length > columnarConf.omniRowShuffleColumnsThreshold &&
+        isRowShuffleSupported(schema.fields.map(_.dataType))
       val clazz = ClassUtils.getClass("org.apache.spark.shuffle.OmniCelebornColumnarBatchSerializer")
       val constructor =
         clazz.getConstructor(classOf[SQLMetric], classOf[SQLMetric], classOf[Boolean])
@@ -535,7 +562,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     } else {
       val columnarConf = GlutenConfig.get
       val isRowShuffle = columnarConf.enableOmniRowShuffle &&
-        schema.length > columnarConf.omniRowShuffleColumnsThreshold
+        schema.length > columnarConf.omniRowShuffleColumnsThreshold &&
+        isRowShuffleSupported(schema.fields.map(_.dataType))
       new OmniColumnarBatchSerializer(readBatchNumRows, numOutputRows, isRowShuffle)
     }
   }

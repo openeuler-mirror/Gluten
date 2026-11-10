@@ -16,8 +16,11 @@
  */
 package org.apache.gluten.execution
 
+import org.apache.gluten.extension.ValidationResult
+
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 
 case class FilterExecTransformer(condition: Expression, child: SparkPlan)
   extends FilterExecTransformerBase(condition, child) {
@@ -28,4 +31,27 @@ case class FilterExecTransformer(condition: Expression, child: SparkPlan)
 
   override protected def withNewChildInternal(newChild: SparkPlan): FilterExecTransformer =
     copy(child = newChild)
+
+  // The native filter rebuilds the columns of the filtered batch. When an array column has
+  // complex elements (array<array<..>> and similar), the NULL elements of the inner collection
+  // are not preserved and come back as the element type default value. Fall back to Spark.
+  override protected def doValidateInternal(): ValidationResult = {
+    if (child.output.exists(attr => isNestedArrayType(attr.dataType))) {
+      return ValidationResult.failed(
+        "Omni filter does not keep the NULL elements of nested array types")
+    }
+    super.doValidateInternal()
+  }
+
+  private def isNestedArrayType(dataType: DataType): Boolean = dataType match {
+    case ArrayType(elementType, _) =>
+      elementType match {
+        case _: ArrayType => true
+        case other => isNestedArrayType(other)
+      }
+    case MapType(keyType, valueType, _) =>
+      isNestedArrayType(keyType) || isNestedArrayType(valueType)
+    case StructType(fields) => fields.exists(field => isNestedArrayType(field.dataType))
+    case _ => false
+  }
 }
