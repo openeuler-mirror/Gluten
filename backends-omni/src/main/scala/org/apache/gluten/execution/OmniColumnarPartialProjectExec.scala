@@ -98,11 +98,28 @@ case class OmniColumnarPartialProjectExec(original: ProjectExec, child: SparkPla
     if (fallbackProjectList.size > original.output.size) {
       return ValidationResult.failed("Number of RowToColumn columns is more than ProjectExec")
     }
+    if (!OmniPartialProjectSplit.validatePassthrough(child.output, outputInputIndexes)) {
+      return ValidationResult.failed("Unsupported partial project passthrough type or index")
+    }
     if (
       outputInputIndexes.size != original.output.size ||
       outputFallbackIndexes.size != original.output.size
     ) {
       return ValidationResult.failed("Partial project output mapping size mismatch")
+    }
+    for (i <- outputInputIndexes.indices) {
+      val inputIndex = outputInputIndexes(i)
+      val fallbackIndex = outputFallbackIndexes(i)
+      if (inputIndex >= 0) {
+        if (fallbackIndex != -1 || inputIndex >= child.output.size ||
+          child.output(inputIndex).dataType != original.output(i).dataType) {
+          return ValidationResult.failed("Unsupported partial project passthrough type or index")
+        }
+      } else if (inputIndex != -1 || fallbackIndex < 0 ||
+        fallbackIndex >= fallbackProjectList.size ||
+        fallbackProjectList(fallbackIndex).dataType != original.output(i).dataType) {
+        return ValidationResult.failed("Invalid partial project fallback index")
+      }
     }
     if (!original.projectList.forall(OmniPartialProjectSplit.validateExpression)) {
       return ValidationResult.failed("Contains expression not supported")
@@ -120,8 +137,10 @@ case class OmniColumnarPartialProjectExec(original: ProjectExec, child: SparkPla
     val udfEvalTime = longMetric("udfEvalTime")
     val columnMergeTime = longMetric("columnMergeTime")
 
-    child.executeColumnar().mapPartitions {
-      batches =>
+    child.executeColumnar().mapPartitionsWithIndex {
+      (index, batches) =>
+        val proj = OmniProjection.create(fallbackProjectList, projectAttributes)
+        proj.initialize(index)
         val res: Iterator[Iterator[(ColumnarBatch, ColumnarBatch)]] =
           new Iterator[Iterator[(ColumnarBatch, ColumnarBatch)]] {
           override def hasNext: Boolean = batches.hasNext
@@ -143,7 +162,6 @@ case class OmniColumnarPartialProjectExec(original: ProjectExec, child: SparkPla
               }
               val inputRow = new MutableColumnarRow(inputColumns)
 
-              val proj = OmniProjection.create(fallbackProjectList, projectAttributes)
               val schema =
                 SparkShimLoader.getSparkShims.structFromAttributes(
                   fallbackProjectList.map(_.toAttribute))

@@ -66,10 +66,15 @@ object OmniScalaUdfUtil {
         var cls: Class[_] = cur.getClass
         while (cls != null && cls != classOf[Object]) {
           cls.getDeclaredFields.foreach { field =>
-            field.setAccessible(true)
             val captured =
-              try field.get(cur)
-              catch { case _: Throwable => null }
+              try {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers)) {
+                  null
+                } else {
+                  field.setAccessible(true)
+                  field.get(cur)
+                }
+              } catch { case scala.util.control.NonFatal(_) => null }
             captured match {
               case ref: AnyRef if ref != cur && !seen.containsKey(ref) =>
                 queue.add(ref)

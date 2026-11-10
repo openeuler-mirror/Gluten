@@ -31,36 +31,29 @@ case class OmniPartialProjectRule(session: SparkSession) extends Rule[SparkPlan]
 
   override def apply(plan: SparkPlan): SparkPlan = {
     plan.transformUp {
+      case partial: OmniColumnarPartialProjectExec if !partial.doValidate().ok() =>
+        // A later child rewrite may change the types. Restore Spark's project, never
+        // keep an invalid partial node merely because it has already been split.
+        partial.child match {
+          case project: ProjectExecTransformer =>
+            ProjectExec(partial.original.projectList, project.child)
+          case _ => ProjectExec(partial.original.projectList, partial.child)
+        }
       case p: ProjectExec if OmniPartialProjectSplit.projectListNeedsPartialSplit(p.projectList) =>
-        if (p.child.isInstanceOf[OmniColumnarPartialProjectExec]) {
-          logWarning(
-            "Omni partial project skip: child is already OmniColumnarPartialProjectExec. " +
-              s"projectList=${p.projectList.mkString("[", ", ", "]")}")
+        val partial = OmniColumnarPartialProjectExec.create(p)
+        val partialValidation = partial.doValidate()
+        // Validate the JVM inputs, outputs and all passthrough columns before JNI
+        // validation. Unsupported complex types must remain on Spark's row path.
+        if (!partialValidation.ok()) {
+          logWarning(s"Omni partial project fallback: ${reasonOf(partialValidation)}")
           p
         } else {
-          val partial = OmniColumnarPartialProjectExec.create(p)
           val transformer = partial.child.asInstanceOf[ProjectExecTransformer]
           val projectValidation = transformer.doValidate()
-          val partialValidation = partial.doValidate()
-          if (
-            projectValidation.ok() &&
-            partialValidation.ok()
-          ) {
-            logWarning(
-              "Omni partial project applied. " +
-                s"childOutput=${p.child.output.mkString("[", ", ", "]")}, " +
-                s"projectList=${p.projectList.mkString("[", ", ", "]")}")
+          if (projectValidation.ok()) {
             partial
           } else {
-            logWarning(
-              "Omni partial project fallback. " +
-                s"projectValidation=${reasonOf(projectValidation)}, " +
-                s"partialValidation=${reasonOf(partialValidation)}, " +
-                s"childOutput=${p.child.output.mkString("[", ", ", "]")}, " +
-                s"projectList=${p.projectList.mkString("[", ", ", "]")}, " +
-                s"nativeProjectList=${transformer.projectList.mkString("[", ", ", "]")}, " +
-                s"perExprValidation=${perExprValidation(transformer)}, " +
-                s"prefixValidation=${prefixValidation(transformer)}")
+            logWarning(s"Omni partial project fallback: ${reasonOf(projectValidation)}")
             p
           }
         }
@@ -71,24 +64,4 @@ case class OmniPartialProjectRule(session: SparkSession) extends Rule[SparkPlan]
   private def reasonOf(result: ValidationResult): String =
     if (result.ok()) "OK" else result.reason()
 
-  private def perExprValidation(transformer: ProjectExecTransformer): String = {
-    transformer.projectList.zipWithIndex
-      .map {
-        case (expr, index) =>
-          val result = ProjectExecTransformer(Seq(expr), transformer.child).doValidate()
-          s"#$index ${expr.name}:${reasonOf(result)}"
-      }
-      .mkString("[", "; ", "]")
-  }
-
-  private def prefixValidation(transformer: ProjectExecTransformer): String = {
-    transformer.projectList.indices
-      .map {
-        index =>
-          val exprs = transformer.projectList.take(index + 1)
-          val result = ProjectExecTransformer(exprs, transformer.child).doValidate()
-          s"#0-$index:${reasonOf(result)}"
-      }
-      .mkString("[", "; ", "]")
-  }
 }

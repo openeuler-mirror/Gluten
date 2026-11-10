@@ -1172,7 +1172,7 @@ public class OmniColumnVector extends WritableColumnVector {
 
     @Override
     public int putByteArray(int rowId, byte[] value, int offset, int length) {
-        if (type instanceof StringType) {
+        if (type instanceof StringType || type instanceof BinaryType) {
             putBytes(rowId, length, value, offset);
             return length;
         } else if (type instanceof DecimalType && DecimalType.isByteArrayDecimalType(type)) {

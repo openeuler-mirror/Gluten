@@ -16,6 +16,8 @@
  */
 package org.apache.gluten.execution
 
+import org.apache.gluten.vectorized.OmniPassthroughCopy
+
 import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   AttributeReference,
@@ -37,6 +39,11 @@ object OmniPartialProjectSplit {
 
   def projectListNeedsPartialSplit(projectList: Seq[Expression]): Boolean =
     projectList.exists(containsUDF)
+
+  def validatePassthrough(output: Seq[Attribute], indexes: Seq[Int]): Boolean =
+    indexes.filter(_ >= 0).forall { index =>
+      index < output.size && OmniPassthroughCopy.supports(output(index).dataType)
+    }
 
   def containsUDF(expr: Expression): Boolean = {
     if (expr == null) return false
@@ -108,7 +115,8 @@ object OmniPartialProjectSplit {
           if (index < 0) {
             udfAttrNotExists = true
             false
-          } else if (!validateDataType(a.dataType, forOmniBackend)) {
+          } else if (!(if (forOmniBackend) OmniPassthroughCopy.supports(a.dataType)
+              else validateDataType(a.dataType, forOmniBackend))) {
             hasUnsupportedDataType = true
             false
           } else if (!projectIndexInChild.contains(index)) {
