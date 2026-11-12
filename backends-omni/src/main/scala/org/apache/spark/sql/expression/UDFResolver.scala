@@ -342,19 +342,37 @@ object UDFResolver extends Logging {
       .toBoolean
   }
 
-  def getUdfExpression(name: String, alias: String)(children: Seq[Expression]): UDFExpression = {
+  def getUdfExpression(name: String, alias: String)(children: Seq[Expression]): UDFExpression =
+    getUdfExpression(name, alias, None)(children)
+
+  private[sql] def getUdfExpression(
+      name: String,
+      alias: String,
+      hiveGenericReturnType: Option[DataType])(children: Seq[Expression]): UDFExpression = {
     def errorMessage: String =
       s"UDF $name -> ${children.map(_.dataType.simpleString).mkString(", ")} is not registered."
 
     val allowTypeConversion = checkAllowTypeConversion
     val signatures =
       UDFMap.getOrElse(name, throw new GlutenNotSupportException(errorMessage));
-    signatures.find(sig => tryBind(sig, children.map(_.dataType), allowTypeConversion)) match {
+    val argTypes = children.map(_.dataType)
+    signatures.find { sig =>
+      hiveGenericReturnType match {
+        case Some(returnType) =>
+          sameRegisteredType(returnType, sig.expressionType.dataType) &&
+          (tryBind0(sig, argTypes, (actual, registered) =>
+            matchesNamedType(actual, registered, _.equalsIgnoreCase(_), sameRegisteredType)) ||
+            ((allowTypeConversion || sig.allowTypeConversion) &&
+              tryBind0(sig, argTypes, (actual, registered) =>
+                matchesNamedType(actual, registered, _.equalsIgnoreCase(_), Cast.canCast))))
+        case None => tryBind(sig, argTypes, allowTypeConversion)
+      }
+    } match {
       case Some(sig) =>
         UDFExpression(
           name,
           alias,
-          sig.expressionType.dataType,
+          hiveGenericReturnType.getOrElse(sig.expressionType.dataType),
           sig.expressionType.nullable,
           if (!allowTypeConversion && !sig.allowTypeConversion) children
           else applyCast(children, sig)
@@ -373,7 +391,8 @@ object UDFResolver extends Logging {
     UDFMap
       .get(name)
       .flatMap(_.find { sig =>
-        tryBind0(sig, argTypes, sameScalaArgumentType) &&
+        tryBind0(sig, argTypes, (actual, registered) =>
+          matchesNamedType(actual, registered, _ == _, sameRegisteredType)) &&
         DataTypeUtils.sameType(sig.expressionType.dataType, returnType)
       })
       .map(sig => UDFExpression(name, alias, returnType, sig.expressionType.nullable, children))
@@ -422,22 +441,27 @@ object UDFResolver extends Logging {
     tryBind0(sig, requiredDataTypes, Cast.canCast)
   }
 
-  // Hive/UDAF signatures bind by physical type. Scala Row functions can require field names.
+  // Compare the physical shape when metadata does not require named fields.
   private def sameRegisteredType(actual: DataType, registered: DataType): Boolean =
     DataType.equalsStructurally(actual, registered, ignoreNullability = true)
 
-  private def sameScalaArgumentType(actual: DataType, registered: DataType): Boolean =
+  private def matchesNamedType(
+      actual: DataType,
+      registered: DataType,
+      sameFieldName: (String, String) => Boolean,
+      sameLeaf: (DataType, DataType) => Boolean): Boolean =
     (actual, registered) match {
       case (a: StructType, r: StructType) =>
         a.length == r.length && a.fields.zip(r.fields).forall {
           case (actualField, registeredField) =>
-            (registeredField.name.isEmpty || actualField.name == registeredField.name) &&
-            sameScalaArgumentType(actualField.dataType, registeredField.dataType)
+            (registeredField.name.isEmpty || sameFieldName(actualField.name, registeredField.name)) &&
+            matchesNamedType(actualField.dataType, registeredField.dataType, sameFieldName, sameLeaf)
         }
-      case (ArrayType(a, _), ArrayType(r, _)) => sameScalaArgumentType(a, r)
+      case (ArrayType(a, _), ArrayType(r, _)) => matchesNamedType(a, r, sameFieldName, sameLeaf)
       case (MapType(ak, av, _), MapType(rk, rv, _)) =>
-        sameScalaArgumentType(ak, rk) && sameScalaArgumentType(av, rv)
-      case _ => sameRegisteredType(actual, registered)
+        matchesNamedType(ak, rk, sameFieldName, sameLeaf) &&
+        matchesNamedType(av, rv, sameFieldName, sameLeaf)
+      case _ => sameLeaf(actual, registered)
     }
 
   private def tryBindStrict(sig: UDFSignatureBase, requiredDataTypes: Seq[DataType]): Boolean = {
