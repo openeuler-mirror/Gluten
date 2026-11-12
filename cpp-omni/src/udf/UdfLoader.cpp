@@ -184,7 +184,7 @@ std::unordered_set<std::shared_ptr<UdfLoader::UdfSignature>> UdfLoader::getRegis
                 }
             }
             auto row = std::make_shared<omniruntime::type::RowType>(types);
-            auto proto = convertor_.toSubstraitType(arena_, row);
+            auto proto = convertor_.toSubstraitType(arena_, row, /*preserveStructNames=*/intermediate == nullptr);
             std::string inputs;
             proto.SerializeToString(&inputs);
             std::string state;

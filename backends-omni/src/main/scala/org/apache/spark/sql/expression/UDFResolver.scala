@@ -31,8 +31,10 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCo
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
 import org.apache.spark.util.Utils
+
+import io.substrait.proto.Type
 
 import java.io.File
 import java.net.URI
@@ -137,10 +139,12 @@ object UDFResolver extends Logging {
                    argTypes: Array[Byte],
                    variableArity: Boolean,
                    allowTypeConversion: Boolean): Unit = {
+    val (argumentType, nullable) =
+      ConverterUtils.parseFromSubstraitType(Type.parseFrom(argTypes), preserveStructNames = true)
     registerUDF(
       name,
       ConverterUtils.parseFromBytes(returnType),
-      ConverterUtils.parseFromBytes(argTypes),
+      ExpressionType(argumentType, nullable),
       variableArity,
       allowTypeConversion)
   }
@@ -369,7 +373,8 @@ object UDFResolver extends Logging {
     UDFMap
       .get(name)
       .flatMap(_.find { sig =>
-        tryBindStrict(sig, argTypes) && DataTypeUtils.sameType(sig.expressionType.dataType, returnType)
+        tryBind0(sig, argTypes, sameScalaArgumentType) &&
+        DataTypeUtils.sameType(sig.expressionType.dataType, returnType)
       })
       .map(sig => UDFExpression(name, alias, returnType, sig.expressionType.nullable, children))
   }
@@ -417,8 +422,26 @@ object UDFResolver extends Logging {
     tryBind0(sig, requiredDataTypes, Cast.canCast)
   }
 
+  // Hive/UDAF signatures bind by physical type. Scala Row functions can require field names.
+  private def sameRegisteredType(actual: DataType, registered: DataType): Boolean =
+    DataType.equalsStructurally(actual, registered, ignoreNullability = true)
+
+  private def sameScalaArgumentType(actual: DataType, registered: DataType): Boolean =
+    (actual, registered) match {
+      case (a: StructType, r: StructType) =>
+        a.length == r.length && a.fields.zip(r.fields).forall {
+          case (actualField, registeredField) =>
+            (registeredField.name.isEmpty || actualField.name == registeredField.name) &&
+            sameScalaArgumentType(actualField.dataType, registeredField.dataType)
+        }
+      case (ArrayType(a, _), ArrayType(r, _)) => sameScalaArgumentType(a, r)
+      case (MapType(ak, av, _), MapType(rk, rv, _)) =>
+        sameScalaArgumentType(ak, rk) && sameScalaArgumentType(av, rv)
+      case _ => sameRegisteredType(actual, registered)
+    }
+
   private def tryBindStrict(sig: UDFSignatureBase, requiredDataTypes: Seq[DataType]): Boolean = {
-    tryBind0(sig, requiredDataTypes, DataTypeUtils.sameType)
+    tryBind0(sig, requiredDataTypes, sameRegisteredType)
   }
 
   private def tryBind0(
@@ -463,7 +486,7 @@ object UDFResolver extends Logging {
 
   private def applyCast(children: Seq[Expression], sig: UDFSignatureBase): Seq[Expression] = {
     def maybeCast(expr: Expression, toType: DataType): Expression = {
-      if (!expr.dataType.sameType(toType)) {
+      if (!sameRegisteredType(expr.dataType, toType)) {
         Cast(expr, toType)
       } else {
         expr
