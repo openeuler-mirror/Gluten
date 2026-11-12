@@ -31,18 +31,13 @@ case class OmniPartialProjectRule(session: SparkSession) extends Rule[SparkPlan]
 
   override def apply(plan: SparkPlan): SparkPlan = {
     plan.transformUp {
-      case partial: OmniColumnarPartialProjectExec =>
-        val validation = partial.doValidate()
-        if (validation.ok()) {
-          partial
-        } else {
-          logWarning(s"Omni partial project fallback: ${reasonOf(validation)}")
-          // A later child rewrite may invalidate an already split project.
-          partial.child match {
-            case project: ProjectExecTransformer =>
-              ProjectExec(partial.original.projectList, project.child)
-            case _ => ProjectExec(partial.original.projectList, partial.child)
-          }
+      case partial: OmniColumnarPartialProjectExec if !partial.doValidate().ok() =>
+        // A later child rewrite may change the types. Restore Spark's project, never
+        // keep an invalid partial node merely because it has already been split.
+        partial.child match {
+          case project: ProjectExecTransformer =>
+            ProjectExec(partial.original.projectList, project.child)
+          case _ => ProjectExec(partial.original.projectList, partial.child)
         }
       case p: ProjectExec if OmniPartialProjectSplit.projectListNeedsPartialSplit(p.projectList) =>
         val partial = OmniColumnarPartialProjectExec.create(p)

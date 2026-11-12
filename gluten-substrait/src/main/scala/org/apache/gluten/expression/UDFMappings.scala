@@ -32,11 +32,6 @@ object UDFMappings extends Logging {
   val pythonUDFMap: Map[String, String] = Map()
   val scalaUDFMap: Map[String, String] = Map()
 
-  def getScalaUdfMapping(name: String): Option[String] =
-    scalaUDFMap.get(normalizeKey(name))
-
-  private def normalizeKey(name: String): String = name.toLowerCase(Locale.ROOT)
-
   private def appendKVToMap(key: String, value: String, res: Map[String, String]): Unit = {
     if (key.isEmpty || value.isEmpty()) {
       throw new IllegalArgumentException(s"key:$key or value:$value is empty")
@@ -48,7 +43,7 @@ object UDFMappings extends Logging {
           s"will be replaced by value:$value")
     }
 
-    res.put(normalizeKey(key), value)
+    res.put(key.toLowerCase(Locale.ROOT), value)
   }
 
   private def parseStringToMap(input: String, res: Map[String, String]): Unit = {

@@ -16,31 +16,36 @@
  */
 package org.apache.spark.sql.hive
 
-import org.apache.gluten.expression.UDFMappings
-
-import org.apache.spark.sql.catalyst.expressions.{KnownNotNull, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{Expression, KnownNotNull, ScalaUDF}
 import org.apache.spark.sql.expression.{UDFExpression, UDFResolver}
 
 object OmniScalaUdfUtil {
   private val javaUdfPrefix = "org.apache.spark.sql.api.java.UDF"
 
-  def configuredName(udf: ScalaUDF): Option[String] =
-    udf.udfName.flatMap(UDFMappings.getScalaUdfMapping)
+  def scalaUdfSqlName(expr: Expression): Option[String] = expr match {
+    case s: ScalaUDF => s.udfName.filter(_.nonEmpty)
+    case _ => None
+  }
 
-  def registeredNativeName(udf: ScalaUDF): Option[String] = {
-    val candidates = Seq(javaUdfClassName(udf.function), udf.udfName, configuredName(udf)).flatten
+  def scalaUdfJavaClassName(expr: Expression): Option[String] = expr match {
+    case s: ScalaUDF => javaUdfClassName(s.function)
+    case _ => None
+  }
+
+  def registeredNativeName(expr: Expression): Option[String] = {
+    val candidates = Seq(scalaUdfJavaClassName(expr), scalaUdfSqlName(expr)).flatten.distinct
     candidates.find(UDFResolver.UDFNames.contains)
   }
 
   def bindNativeUdf(udf: ScalaUDF, registeredName: String): Option[UDFExpression] = {
-    // KnownNotNull is a Spark optimizer hint. Pass through the actual value (including NULL).
+    // KnownNotNull is a Spark optimizer hint, not a native function.
     val arguments = udf.children.map {
       case KnownNotNull(child) => child
       case arg => arg
     }
     UDFResolver.bindScalaUdf(
       registeredName,
-      udf.udfName.getOrElse(registeredName),
+      scalaUdfSqlName(udf).getOrElse(registeredName),
       arguments,
       udf.dataType)
   }
