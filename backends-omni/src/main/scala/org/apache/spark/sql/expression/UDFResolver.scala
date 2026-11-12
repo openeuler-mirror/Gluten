@@ -360,6 +360,20 @@ object UDFResolver extends Logging {
     }
   }
 
+  private[sql] def bindScalaUdf(
+      name: String,
+      alias: String,
+      children: Seq[Expression],
+      returnType: DataType): Option[UDFExpression] = {
+    val argTypes = children.map(_.dataType)
+    UDFMap
+      .get(name)
+      .flatMap(_.find { sig =>
+        tryBindStrict(sig, argTypes) && DataTypeUtils.sameType(sig.expressionType.dataType, returnType)
+      })
+      .map(sig => UDFExpression(name, alias, returnType, sig.expressionType.nullable, children))
+  }
+
   def getUdafExpression(name: String)(children: Seq[Expression]): UserDefinedAggregateFunction = {
     def errorMessage: String =
       s"UDAF $name -> ${children.map(_.dataType.simpleString).mkString(", ")} is not registered."
@@ -389,13 +403,9 @@ object UDFResolver extends Logging {
                        sig: UDFSignatureBase,
                        requiredDataTypes: Seq[DataType],
                        allowTypeConversion: Boolean): Boolean = {
-    if (
-      !tryBindStrict(sig, requiredDataTypes) && (allowTypeConversion || sig.allowTypeConversion)
-    ) {
-      tryBindWithTypeConversion(sig, requiredDataTypes)
-    } else {
-      true
-    }
+    tryBindStrict(sig, requiredDataTypes) ||
+    ((allowTypeConversion || sig.allowTypeConversion) &&
+      tryBindWithTypeConversion(sig, requiredDataTypes))
   }
 
   // Returns true if required data types match the function signature.

@@ -86,13 +86,27 @@ class OmniPartialProjectRegressionSuite extends AnyFunSuite {
     } finally { src.close(); dst.close() }
   }
 
+  test("a NULL child field remains NULL under a non-NULL STRUCT") {
+    val dt = StructType(targetType.fields.map(_.copy(nullable = true)))
+    val src = new OnHeapColumnVector(1, dt)
+    val dst = new OnHeapColumnVector(1, dt)
+    try {
+      for (i <- 0 until 4) src.getChild(i).putInt(0, i)
+      src.getChild(2).putNull(0)
+      OmniPassthroughCopy.copy(src, dst, 1)
+      assert(!dst.isNullAt(0))
+      assert(dst.getStruct(0).isNullAt(2))
+      assert(dst.getStruct(0).getInt(3) == 3)
+    } finally { src.close(); dst.close() }
+  }
+
   test("STRUCT UDF inputs are permitted but all passthrough types are checked") {
     val child = LocalTableScanExec(Seq(cause, target, extra), Nil)
     val project = ProjectExec(Seq(Alias(function, "modified")(), target, extra), child)
     val split = OmniPartialProjectSplit.splitProjectList(project)
     assert(split.fallbackProjectList.size == 1)
-    assert(!OmniPartialProjectSplit.buildUdfInputMeta(child, split.fallbackProjectList, true)
-      .hasUnsupportedDataType)
+    assert(OmniPartialProjectSplit.buildUdfInputMeta(child, split.fallbackProjectList, true)
+      .unsupportedTypes.isEmpty)
     assert(OmniPartialProjectSplit.validatePassthrough(
       split.nativeProjectList.map(_.toAttribute), split.outputInputIndexes))
     val map = AttributeReference("unrelated_map", MapType(StringType, IntegerType))()
@@ -107,7 +121,8 @@ class OmniPartialProjectRegressionSuite extends AnyFunSuite {
     val mapUdf = ScalaUDF((x: Any) => 1, IntegerType, Seq(map), udfName = Some("mapUdf"))
     val child = LocalTableScanExec(Seq(map, extra), Nil)
     val fallback = Seq(Alias(mapUdf, "out")())
-    assert(OmniPartialProjectSplit.buildUdfInputMeta(child, fallback, true).hasUnsupportedDataType)
+    assert(OmniPartialProjectSplit.buildUdfInputMeta(child, fallback, true).unsupportedTypes ==
+      Seq(s"UDF input $map (map<string,int>) for Project output ${fallback.head.toAttribute}"))
     val basic = ScalaUDF((x: Int) => x + 1, IntegerType, Seq(Literal(2)),
       udfName = Some("extractGNodeBSigUTCTime_test"))
     assert(OmniPartialProjectSplit.containsUDF(basic))
@@ -115,6 +130,7 @@ class OmniPartialProjectRegressionSuite extends AnyFunSuite {
     val arrayResult = Alias(ScalaUDF((x: Int) => Seq(x), ArrayType(IntegerType),
       Seq(cause), udfName = Some("arrayResult")), "array")()
     assert(OmniPartialProjectSplit.buildUdfInputMeta(
-      LocalTableScanExec(Seq(cause), Nil), Seq(arrayResult), true).hasUnsupportedDataType)
+      LocalTableScanExec(Seq(cause), Nil), Seq(arrayResult), true).unsupportedTypes ==
+      Seq(s"Project output ${arrayResult.toAttribute} (array<int>)"))
   }
 }

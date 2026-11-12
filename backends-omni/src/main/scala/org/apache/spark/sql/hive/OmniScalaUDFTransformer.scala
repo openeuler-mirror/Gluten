@@ -20,11 +20,9 @@ import org.apache.gluten.exception.GlutenNotSupportException
 import org.apache.gluten.expression.{
   ExpressionConverter,
   ExpressionTransformer,
-  GenericExpressionTransformer,
-  UDFMappings
+  GenericExpressionTransformer
 }
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ScalaUDF}
-import org.apache.spark.sql.expression.UDFResolver
 
 object OmniScalaUDFTransformer {
   def replaceWithExpressionTransformer(
@@ -34,8 +32,12 @@ object OmniScalaUDFTransformer {
       case udf: ScalaUDF =>
         OmniScalaUdfUtil.registeredNativeName(udf) match {
           case Some(registeredName) =>
-            val alias = OmniScalaUdfUtil.scalaUdfSqlName(udf).getOrElse(registeredName)
-            val udfExpression = UDFResolver.getUdfExpression(registeredName, alias)(udf.children)
+            val udfExpression = OmniScalaUdfUtil.bindNativeUdf(udf, registeredName).getOrElse {
+              val argTypes = udf.children.map(_.dataType.catalogString).mkString(", ")
+              throw new GlutenNotSupportException(
+                s"Native Scala UDF ${udf.name} ($argTypes) -> ${udf.dataType.catalogString} " +
+                  s"does not match a registered signature for $registeredName.")
+            }
             udfExpression.getTransformer(
               ExpressionConverter.replaceWithExpressionTransformer(
                 udfExpression.children,
@@ -55,7 +57,7 @@ object OmniScalaUDFTransformer {
     if (udf.udfName.isEmpty) {
       throw new GlutenNotSupportException("UDF name is not found!")
     }
-    UDFMappings.scalaUDFMap.get(udf.udfName.get) match {
+    OmniScalaUdfUtil.configuredName(udf) match {
       case Some(name) =>
         GenericExpressionTransformer(
           name,
