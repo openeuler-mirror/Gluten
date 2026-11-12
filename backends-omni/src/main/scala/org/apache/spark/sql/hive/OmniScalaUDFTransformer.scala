@@ -20,7 +20,8 @@ import org.apache.gluten.exception.GlutenNotSupportException
 import org.apache.gluten.expression.{
   ExpressionConverter,
   ExpressionTransformer,
-  GenericExpressionTransformer
+  GenericExpressionTransformer,
+  UDFMappings
 }
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ScalaUDF}
 
@@ -33,10 +34,8 @@ object OmniScalaUDFTransformer {
         OmniScalaUdfUtil.registeredNativeName(udf) match {
           case Some(registeredName) =>
             val udfExpression = OmniScalaUdfUtil.bindNativeUdf(udf, registeredName).getOrElse {
-              val argTypes = udf.children.map(_.dataType.catalogString).mkString(", ")
               throw new GlutenNotSupportException(
-                s"Native Scala UDF ${udf.name} ($argTypes) -> ${udf.dataType.catalogString} " +
-                  s"does not match a registered signature for $registeredName.")
+                s"No matching native signature for Scala UDF $udf ($registeredName).")
             }
             udfExpression.getTransformer(
               ExpressionConverter.replaceWithExpressionTransformer(
@@ -57,7 +56,7 @@ object OmniScalaUDFTransformer {
     if (udf.udfName.isEmpty) {
       throw new GlutenNotSupportException("UDF name is not found!")
     }
-    OmniScalaUdfUtil.configuredName(udf) match {
+    UDFMappings.scalaUDFMap.get(udf.udfName.get) match {
       case Some(name) =>
         GenericExpressionTransformer(
           name,
