@@ -16,29 +16,37 @@
  */
 package org.apache.spark.sql.hive
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, ScalaUDF}
-import org.apache.spark.sql.expression.UDFResolver
+import org.apache.gluten.expression.UDFMappings
+
+import org.apache.spark.sql.catalyst.expressions.{KnownNotNull, ScalaUDF}
+import org.apache.spark.sql.expression.{UDFExpression, UDFResolver}
 
 object OmniScalaUdfUtil {
   private val javaUdfPrefix = "org.apache.spark.sql.api.java.UDF"
 
-  def scalaUdfSqlName(expr: Expression): Option[String] = expr match {
-    case s: ScalaUDF => s.udfName.filter(_.nonEmpty)
-    case _ => None
-  }
+  def configuredName(udf: ScalaUDF): Option[String] =
+    udf.udfName.flatMap(UDFMappings.getScalaUdfMapping)
 
-  def scalaUdfJavaClassName(expr: Expression): Option[String] = expr match {
-    case s: ScalaUDF => javaUdfClassName(s.function)
-    case _ => None
-  }
-
-  def registeredNativeName(expr: Expression): Option[String] = {
-    val candidates = Seq(scalaUdfJavaClassName(expr), scalaUdfSqlName(expr)).flatten.distinct
+  def registeredNativeName(udf: ScalaUDF): Option[String] = {
+    val candidates = Seq(javaUdfClassName(udf.function), udf.udfName, configuredName(udf)).flatten
     candidates.find(UDFResolver.UDFNames.contains)
   }
 
-  def isRegisteredNativeScalaUdf(expr: Expression): Boolean =
-    registeredNativeName(expr).isDefined
+  def bindNativeUdf(udf: ScalaUDF, registeredName: String): Option[UDFExpression] = {
+    // KnownNotNull is a Spark optimizer hint. Pass through the actual value (including NULL).
+    val arguments = udf.children.map {
+      case KnownNotNull(child) => child
+      case arg => arg
+    }
+    UDFResolver.bindScalaUdf(
+      registeredName,
+      udf.udfName.getOrElse(registeredName),
+      arguments,
+      udf.dataType)
+  }
+
+  def hasNativeBinding(udf: ScalaUDF): Boolean =
+    registeredNativeName(udf).exists(name => bindNativeUdf(udf, name).isDefined)
 
   private def javaUdfClassName(function: AnyRef): Option[String] = {
     findJavaUdfClass(function, 0)

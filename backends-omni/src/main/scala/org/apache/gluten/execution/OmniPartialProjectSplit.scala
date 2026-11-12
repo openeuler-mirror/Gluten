@@ -20,7 +20,6 @@ import org.apache.gluten.vectorized.OmniPassthroughCopy
 
 import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
-  AttributeReference,
   Expression,
   LambdaFunction,
   NamedExpression,
@@ -49,7 +48,7 @@ object OmniPartialProjectSplit {
     if (expr == null) return false
     expr match {
       case s: ScalaUDF =>
-        !OmniScalaUdfUtil.isRegisteredNativeScalaUdf(s) || s.children.exists(containsUDF)
+        !OmniScalaUdfUtil.hasNativeBinding(s) || s.children.exists(containsUDF)
       case h if OmniHiveUdfUtil.isHiveUdf(h) =>
         !OmniHiveUdfUtil.isRegisteredNativeHiveUdf(h) || h.children.exists(containsUDF)
       case p => p.children.exists(containsUDF)
@@ -90,7 +89,7 @@ object OmniPartialProjectSplit {
       projectAttributes: Seq[Attribute],
       projectIndexInChild: Seq[Int],
       udfAttrNotExists: Boolean,
-      hasUnsupportedDataType: Boolean)
+      unsupportedTypes: Seq[String])
 
   case class ProjectSplitResult(
       nativeProjectList: Seq[NamedExpression],
@@ -104,41 +103,40 @@ object OmniPartialProjectSplit {
       forOmniBackend: Boolean): UdfInputMeta = {
     val projectAttributes = ListBuffer[Attribute]()
     val projectIndexInChild = ListBuffer[Int]()
+    val unsupportedTypes = ListBuffer[String]()
     var udfAttrNotExists = false
-    var hasUnsupportedDataType =
-      fallbackProjectList.exists(a => !validateDataType(a.dataType, forOmniBackend))
 
-    def getProjectIndexInChildOutput(exprs: Seq[Expression]): Boolean = {
-      exprs.forall {
-        case a: AttributeReference =>
-          val index = child.output.indexWhere(s => s.exprId.equals(a.exprId))
+    fallbackProjectList.foreach { project =>
+      val output = project.toAttribute
+      if (!validateDataType(output.dataType, forOmniBackend)) {
+        unsupportedTypes += s"Project output $output (${output.dataType.catalogString})"
+      }
+      project.references.foreach {
+        input =>
+          val index = child.output.indexWhere(_.exprId == input.exprId)
+          val supportsInput = if (forOmniBackend) {
+            OmniPassthroughCopy.supports(input.dataType)
+          } else {
+            validateDataType(input.dataType, forOmniBackend)
+          }
           if (index < 0) {
             udfAttrNotExists = true
-            false
-          } else if (!(if (forOmniBackend) OmniPassthroughCopy.supports(a.dataType)
-              else validateDataType(a.dataType, forOmniBackend))) {
-            hasUnsupportedDataType = true
-            false
-          } else if (!projectIndexInChild.contains(index)) {
-            projectAttributes.append(a.toAttribute)
+          }
+          if (!supportsInput) {
+            unsupportedTypes +=
+              s"UDF input $input (${input.dataType.catalogString}) for Project output $output"
+          } else if (index >= 0 && !projectIndexInChild.contains(index)) {
+            projectAttributes.append(input)
             projectIndexInChild.append(index)
-            true
-          } else true
-        case p =>
-          getProjectIndexInChildOutput(p.children)
-          true
+          }
       }
-    }
-
-    if (!hasUnsupportedDataType) {
-      getProjectIndexInChildOutput(fallbackProjectList)
     }
 
     UdfInputMeta(
       projectAttributes.toSeq,
       projectIndexInChild.toSeq,
       udfAttrNotExists,
-      hasUnsupportedDataType)
+      unsupportedTypes.toSeq)
   }
 
   def splitProjectList(original: ProjectExec): ProjectSplitResult = {

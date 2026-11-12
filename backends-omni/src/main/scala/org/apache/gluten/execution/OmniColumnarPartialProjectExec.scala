@@ -49,7 +49,6 @@ case class OmniColumnarPartialProjectExec(original: ProjectExec, child: SparkPla
   private val projectAttributes: Seq[Attribute] = udfInputMeta.projectAttributes
   private val projectIndexInChild: Seq[Int] = udfInputMeta.projectIndexInChild
   private val UDFAttrNotExists: Boolean = udfInputMeta.udfAttrNotExists
-  private val hasUnsupportedDataType: Boolean = udfInputMeta.hasUnsupportedDataType
 
   @transient override lazy val metrics = Map(
     "time" -> SQLMetrics.createTimingMetric(sparkContext, "total time of Omni partial project"),
@@ -80,11 +79,12 @@ case class OmniColumnarPartialProjectExec(original: ProjectExec, child: SparkPla
     if (!GlutenConfig.get.enableColumnarPartialProject) {
       return ValidationResult.failed("Config disable this feature")
     }
-    if (UDFAttrNotExists) {
-      return ValidationResult.failed("Attribute in the UDF does not exists in its child")
+    if (udfInputMeta.unsupportedTypes.nonEmpty) {
+      return ValidationResult.failed(
+        s"Unsupported partial project types: ${udfInputMeta.unsupportedTypes.mkString(", ")}")
     }
-    if (hasUnsupportedDataType) {
-      return ValidationResult.failed("Attribute in the UDF contains unsupported type")
+    if (UDFAttrNotExists) {
+      return ValidationResult.failed("Attribute in the UDF does not exist in its child")
     }
     if (projectAttributes.size == original.child.output.size) {
       return ValidationResult.failed("UDF need all the columns in original child output")
