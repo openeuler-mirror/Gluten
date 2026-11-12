@@ -19,7 +19,7 @@
 
 namespace omniruntime {
 const ::substrait::Type &OmniToSubstraitTypeConvertor::toSubstraitType(google::protobuf::Arena &arena,
-    const DataTypePtr &type)
+    const DataTypePtr &type, bool preserveStructNames)
 {
     auto *substraitType = google::protobuf::Arena::CreateMessage<::substrait::Type>(&arena);
     if (type->GetId() == OMNI_DATE32 || type->GetId() == OMNI_DATE64) {
@@ -93,7 +93,8 @@ const ::substrait::Type &OmniToSubstraitTypeConvertor::toSubstraitType(google::p
         case OMNI_ARRAY: {
             auto *substraitList = google::protobuf::Arena::CreateMessage<::substrait::Type_List>(&arena);
             auto arrayType = std::dynamic_pointer_cast<ArrayType>(type);
-            substraitList->mutable_type()->MergeFrom(toSubstraitType(arena, arrayType->ElementType()));
+            substraitList->mutable_type()->MergeFrom(
+                toSubstraitType(arena, arrayType->ElementType(), preserveStructNames));
             substraitList->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
             substraitType->set_allocated_list(substraitList);
             break;
@@ -101,8 +102,8 @@ const ::substrait::Type &OmniToSubstraitTypeConvertor::toSubstraitType(google::p
         case OMNI_MAP: {
             auto *substraitMap = google::protobuf::Arena::CreateMessage<::substrait::Type_Map>(&arena);
             auto mapType = std::dynamic_pointer_cast<MapType>(type);
-            substraitMap->mutable_key()->MergeFrom(toSubstraitType(arena, mapType->Key()));
-            substraitMap->mutable_value()->MergeFrom(toSubstraitType(arena, mapType->Value()));
+            substraitMap->mutable_key()->MergeFrom(toSubstraitType(arena, mapType->Key(), preserveStructNames));
+            substraitMap->mutable_value()->MergeFrom(toSubstraitType(arena, mapType->Value(), preserveStructNames));
             substraitMap->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
             substraitType->set_allocated_map(substraitMap);
             break;
@@ -111,8 +112,12 @@ const ::substrait::Type &OmniToSubstraitTypeConvertor::toSubstraitType(google::p
             auto *substraitStruct = google::protobuf::Arena::CreateMessage<::substrait::Type_Struct>(&arena);
             auto rowType = std::dynamic_pointer_cast<RowType>(type);
             for (const auto &child : rowType->Children()) {
-                substraitStruct->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
-                substraitStruct->add_types()->MergeFrom(toSubstraitType(arena, child));
+                substraitStruct->add_types()->MergeFrom(toSubstraitType(arena, child, preserveStructNames));
+            }
+            if (preserveStructNames) {
+                for (const auto &name : rowType->names()) {
+                    substraitStruct->add_names(name);
+                }
             }
             substraitStruct->set_nullability(::substrait::Type_Nullability_NULLABILITY_NULLABLE);
             substraitType->set_allocated_struct_(substraitStruct);
