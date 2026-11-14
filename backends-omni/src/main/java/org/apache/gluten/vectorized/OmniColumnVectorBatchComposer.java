@@ -68,7 +68,6 @@ public final class OmniColumnVectorBatchComposer {
             OmniColumnVector[] extraColumns,
             int[] inputIndexes,
             int[] extraIndexes) {
-        int numRows = input.numRows();
         if (inputIndexes.length != extraIndexes.length) {
             throw new IllegalArgumentException("Input and extra index arrays must have the same length");
         }
@@ -81,11 +80,14 @@ public final class OmniColumnVectorBatchComposer {
                         || !OmniPassthroughCopy.supports(input.column(index).dataType())) {
                     throw new IllegalArgumentException("Unsupported passthrough type or index at output " + i);
                 }
-            } else if (index != -1 || extraIndexes[i] < 0 || extraIndexes[i] >= extraColumns.length) {
-                throw new IllegalArgumentException("Invalid fallback index at output " + i);
+            } else {
+                if (index != -1 || extraIndexes[i] < 0 || extraIndexes[i] >= extraColumns.length) {
+                    throw new IllegalArgumentException("Invalid fallback index at output " + i);
+                }
             }
         }
 
+        int numRows = input.numRows();
         ColumnVector[] cols = new ColumnVector[inputIndexes.length];
         for (int i = 0; i < inputIndexes.length; i++) {
             int inputIndex = inputIndexes[i];

@@ -35,6 +35,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.gluten.expression.OmniExpressionAdaptor;
 import org.apache.orc.impl.writer.TimestampTreeWriter;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils;
 import org.apache.spark.sql.catalyst.util.RebaseDateTime;
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute;
@@ -370,11 +371,16 @@ public class OrcPushFilterBuilder {
         return Pair.of(StringUtils.join(scala.collection.JavaConverters.seqAsJavaList(parts), "."), getType(field));
     }
 
+    // The Scala parser throws AnalysisException without a Java throws declaration.
+    private static scala.collection.Seq<String> parseAttributeName(String attribute) throws AnalysisException {
+        return UnresolvedAttribute.parseAttributeName(attribute);
+    }
+
     private scala.collection.Seq<String> predicatePath(String attribute, StructType schema) {
         scala.collection.Seq<String> parts;
         try {
-            parts = UnresolvedAttribute.parseAttributeName(attribute);
-        } catch (Exception e) {
+            parts = parseAttributeName(attribute);
+        } catch (AnalysisException e) {
             throw new UnsupportedOperationException("Invalid predicate identifier: " + attribute, e);
         }
         // Spark can also emit raw names when nested pushdown is disabled. Do not guess if
@@ -474,7 +480,8 @@ public class OrcPushFilterBuilder {
         } else if (filterPredicate instanceof LessThanOrEqual) {
             addToJsonExpressionTree("leaf-" + leafIndex, jsonExpressionTree, false);
             addLiteralToJsonLeaves("leaf-" + leafIndex, OrcLeafOperator.LESS_THAN_EQUALS, jsonLeaves,
-                    ((LessThanOrEqual) filterPredicate).attribute(), ((LessThanOrEqual) filterPredicate).value(), null);
+                    ((LessThanOrEqual) filterPredicate).attribute(),
+                    ((LessThanOrEqual) filterPredicate).value(), null);
             leafIndex++;
             // For IsNotNull/IsNull/In, pass literal = "" to native to avoid throwing exception.
         } else if (filterPredicate instanceof IsNotNull) {
@@ -490,7 +497,8 @@ public class OrcPushFilterBuilder {
         } else if (filterPredicate instanceof In) {
             addToJsonExpressionTree("leaf-" + leafIndex, jsonExpressionTree, false);
             addLiteralToJsonLeaves("leaf-" + leafIndex, OrcLeafOperator.IN, jsonLeaves,
-                    ((In) filterPredicate).attribute(), null, Arrays.stream(((In) filterPredicate).values()).toArray());
+                    ((In) filterPredicate).attribute(), null,
+                    Arrays.stream(((In) filterPredicate).values()).toArray());
             leafIndex++;
         } else {
             throw new UnsupportedOperationException("Unsupported orc push down filter operation: "
@@ -589,6 +597,12 @@ public class OrcPushFilterBuilder {
                 + literal.getClass().getSimpleName());
     }
 
+    /**
+     * Builds the native vector predicate using indexes in the included-column list.
+     *
+     * @param filterPredicate Spark filter to translate
+     * @return serialized vector predicate
+     */
     public String buildVecPredicateCondition(Filter filterPredicate) {
         Map<String, Integer> nameToIndex = IntStream.range(0, includedColumns.size())
                 .boxed()
@@ -638,7 +652,8 @@ public class OrcPushFilterBuilder {
                                                            Map<String, Integer> nameToIndex) {
         scala.collection.Seq<String> parts = predicatePath(attribute, requiredSchema);
         if (parts.size() != 1) {
-            throw new UnsupportedOperationException("Nested fields are not supported by orc vec predicates: " + attribute);
+            throw new UnsupportedOperationException(
+                    "Nested fields are not supported by orc vec predicates: " + attribute);
         }
         String columnName = parts.head();
         Integer index = nameToIndex.get(columnName);
