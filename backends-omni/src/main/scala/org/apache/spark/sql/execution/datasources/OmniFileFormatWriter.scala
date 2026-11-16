@@ -43,7 +43,6 @@ import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.datasources.FileFormatWriter.ConcurrentOutputWriterSpec
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
@@ -82,9 +81,9 @@ object OmniFileFormatWriter extends Logging {
                          outputColumns: Seq[Attribute])
 
   /** Describes how concurrent output writers should be executed. */
-//  case class ConcurrentOutputWriterSpec(
-//                                         maxWriters: Int,
-//                                         createSorter: () => UnsafeExternalRowSorter)
+case class ConcurrentOutputWriterSpec(
+                                       maxWriters: Int,
+                                       createSorter: () => UnsafeExternalRowSorter)
 
   /**
    * A variable used in tests to check whether the output ordering of the query matches the
@@ -151,8 +150,8 @@ object OmniFileFormatWriter extends Logging {
     val finalOutputSpec = outputSpec
     val dataColumns = finalOutputSpec.outputColumns.filterNot(partitionSet.contains)
 
-    val writerBucketSpec = V1WritesUtils.getWriterBucketSpec(bucketSpec, dataColumns, options)
-    val sortColumns = V1WritesUtils.getBucketSortColumns(bucketSpec, dataColumns)
+    val writerBucketSpec = OmniV1WritesUtils.getWriterBucketSpec(bucketSpec, dataColumns, options)
+    val sortColumns = OmniV1WritesUtils.getBucketSortColumns(bucketSpec, dataColumns)
 
     val caseInsensitiveOptions = CaseInsensitiveMap(options)
 
@@ -188,7 +187,7 @@ object OmniFileFormatWriter extends Logging {
     val outputWriterFactory =
       effectiveFileFormat.prepareWrite(sparkSession, job, caseInsensitiveOptions, dataSchema)
 
-    val description = new WriteJobDescription(
+    val description = new OmniWriteJobDescription(
       uuid = UUID.randomUUID.toString,
       serializableHadoopConf = new SerializableConfiguration(job.getConfiguration),
       outputWriterFactory = outputWriterFactory,
@@ -247,7 +246,7 @@ object OmniFileFormatWriter extends Logging {
         val sortPlan = createSortPlan(plan, requiredOrdering, outputSpec)
         createConcurrentOutputWriterSpec(sparkSession, sortPlan, sortColumns)
       }
-      val writeSpec = WriteFilesSpec(
+      val writeSpec = OmniWriteFilesSpec(
         description = description,
         committer = committer,
         concurrentOutputWriterSpecFunc = concurrentOutputWriterSpecFunc
@@ -288,7 +287,7 @@ object OmniFileFormatWriter extends Logging {
                             sparkSession: SparkSession,
                             plan: SparkPlan,
                             job: Job,
-                            description: WriteJobDescription,
+                            description: OmniWriteJobDescription,
                             committer: FileCommitProtocol,
                             outputSpec: OutputSpec,
                             requiredOrdering: Seq[Expression],
@@ -306,7 +305,7 @@ object OmniFileFormatWriter extends Logging {
       plan
     }
 
-    writeAndCommit(job, description, committer) {
+    writeAndCommitOmni(job, description, committer) {
       val (planToExecute, concurrentOutputWriterSpec) = if (orderingMatched) {
         (empty2NullPlan, None)
       } else {
@@ -342,7 +341,7 @@ object OmniFileFormatWriter extends Logging {
       }
 
       val jobIdInstant = new Date().getTime
-      val ret = new Array[WriteTaskResult](rddWithNonEmptyPartitions.partitions.length)
+      val ret = new Array[OmniWriteTaskResult](rddWithNonEmptyPartitions.partitions.length)
       sparkSession.sparkContext.runJob(
         rddWithNonEmptyPartitions,
         (taskContext: TaskContext, iter: Iterator[InternalRow]) => {
@@ -357,7 +356,7 @@ object OmniFileFormatWriter extends Logging {
             concurrentOutputWriterSpec = concurrentOutputWriterSpec)
         },
         rddWithNonEmptyPartitions.partitions.indices,
-        (index, res: WriteTaskResult) => {
+        (index, res: OmniWriteTaskResult) => {
           committer.onTaskCommit(res.commitMsg)
           ret(index) = res
         })
@@ -367,7 +366,7 @@ object OmniFileFormatWriter extends Logging {
 
   private def writeAndCommit(
                               job: Job,
-                              description: WriteJobDescription,
+                              description: OmniWriteJobDescription,
                               committer: FileCommitProtocol)(f: => Array[WriteTaskResult]): Set[String] = {
     // This call shouldn't be put into the `try` block below because it only initializes and
     // prepares the job, any exception thrown from here shouldn't cause abortJob() to be called.
@@ -392,13 +391,34 @@ object OmniFileFormatWriter extends Logging {
     }
   }
 
+  private def writeAndCommitOmni(
+                                job: Job,
+                                description: OmniWriteJobDescription,
+                                committer: FileCommitProtocol)(f: => Array[OmniWriteTaskResult]): Set[String] = {
+    committer.setupJob(job)
+    try {
+      val ret = f
+      val commitMsgs = ret.map(_.commitMsg)
+      logInfo(s"Start to commit write Job ${description.uuid}.")
+      val (_, duration) = Utils.timeTakenMs { committer.commitJob(job, commitMsgs) }
+      logInfo(s"Write Job ${description.uuid} committed. Elapsed time: $duration ms.")
+      processStats(description.statsTrackers, ret.map(_.summary.stats), duration)
+      logInfo(s"Finished processing stats for write job ${description.uuid}.")
+      ret.map(_.summary.updatedPartitions).reduceOption(_ ++ _).getOrElse(Set.empty)
+    } catch { case cause: Throwable =>
+      logError(s"Aborting job ${description.uuid}.", cause)
+      committer.abortJob(job)
+      throw cause
+    }
+  }
+
   /**
    * Write files using [[SparkPlan.executeWrite]]
    */
   private def executeWrite(
                             session: SparkSession,
                             planForWrites: SparkPlan,
-                            writeFilesSpec: WriteFilesSpec,
+                            writeFilesSpec: OmniWriteFilesSpec,
                             job: Job,
                             nativeEnabled: Boolean,
                             nativeFormatOverride: Option[String]): Set[String] = {
@@ -476,14 +496,14 @@ object OmniFileFormatWriter extends Logging {
 
   /** Writes data out in a single Spark task. */
   private[spark] def executeTask(
-                                  description: WriteJobDescription,
+                                  description: OmniWriteJobDescription,
                                   jobIdInstant: Long,
                                   sparkStageId: Int,
                                   sparkPartitionId: Int,
                                   sparkAttemptNumber: Int,
                                   committer: FileCommitProtocol,
                                   iterator: Iterator[InternalRow],
-                                  concurrentOutputWriterSpec: Option[ConcurrentOutputWriterSpec]): WriteTaskResult = {
+                                  concurrentOutputWriterSpec: Option[ConcurrentOutputWriterSpec]): OmniWriteTaskResult = {
 
     val jobId = SparkHadoopWriterUtils.createJobID(new Date(jobIdInstant), sparkStageId)
     val taskId = new TaskID(jobId, TaskType.MAP, sparkPartitionId)
@@ -507,16 +527,16 @@ object OmniFileFormatWriter extends Logging {
     val dataWriter =
       if (sparkPartitionId != 0 && !iterator.hasNext) {
         // In case of empty job, leave first partition to save meta for file format like parquet.
-        new EmptyDirectoryDataWriter(description, taskAttemptContext, committer)
+        new OmniEmptyDirectoryDataWriter(description, taskAttemptContext, committer)
       } else if (description.partitionColumns.isEmpty && description.bucketSpec.isEmpty) {
-        new SingleDirectoryDataWriter(description, taskAttemptContext, committer)
+        new OmniSingleDirectoryDataWriter(description, taskAttemptContext, committer)
       } else {
         concurrentOutputWriterSpec match {
           case Some(spec) =>
-            new DynamicPartitionDataConcurrentWriter(
+            new OmniDynamicPartitionDataConcurrentWriter(
               description, taskAttemptContext, committer, spec)
           case _ =>
-            new DynamicPartitionDataSingleWriter(description, taskAttemptContext, committer)
+            new OmniDynamicPartitionDataSingleWriter(description, taskAttemptContext, committer)
         }
       }
 
