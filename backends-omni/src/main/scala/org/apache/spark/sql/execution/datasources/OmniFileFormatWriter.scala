@@ -441,7 +441,7 @@ case class ConcurrentOutputWriterSpec(
     writeAndCommit(job, description, committer) {
       val rdd = nPlan match {
         case writeFilesExec: OmniColumnarWriteFilesExec =>
-          writeFilesExec.doExecuteWrite(writeFilesSpec)
+          writeFilesExec.doExecuteOmniWrite(writeFilesSpec)
         case writeFilesExec: WriteFilesExec =>
           SparkShimLoader.getSparkShims.executeWriteFiles(writeFilesExec, writeFilesSpec)
         case other =>
