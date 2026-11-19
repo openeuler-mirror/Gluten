@@ -1297,24 +1297,24 @@ int Splitter::Split(VectorBatch& vb )
 
 int Splitter::SplitByRow(VectorBatch *vecBatch) {
     int32_t rowCount = vecBatch->GetRowCount();
-    for (int pid = 0; pid < num_partitions_; ++pid) {
+    auto reserveRows = [this](uint32_t pid, int32_t count) {
         if (row_info_pool_enabled_) {
             auto &rows = partition_row_views_[pid];
-            auto needCapacity = rows.size() + rowCount;
-            if (rows.capacity() < needCapacity) {
-                rows.reserve(std::max(rows.capacity() * expansion, needCapacity));
+            const auto required = rows.size() + count;
+            if (rows.capacity() < required) {
+                rows.reserve(std::max(rows.capacity() * expansion, required));
             }
         } else {
-            auto needCapacity = partition_rows[pid].size() + rowCount;
-            if (partition_rows[pid].capacity() < needCapacity) {
-                auto prepareCapacity = partition_rows[pid].capacity() * expansion;
-                auto newCapacity = prepareCapacity > needCapacity ? prepareCapacity : needCapacity;
-                partition_rows[pid].reserve(newCapacity);
+            auto &rows = partition_rows[pid];
+            const auto required = rows.size() + count;
+            if (rows.capacity() < required) {
+                rows.reserve(std::max(rows.capacity() * expansion, required));
+            }
         }
-        }
-    }
+    };
 
     if (singlePartitionFlag) {
+        reserveRows(0, rowCount);
         RowBatch *rowBatch = VectorHelper::TransRowBatchFromVectorBatch(vecBatch);
         for (int i = 0; i < rowCount; ++i) {
             RowInfo *rowInfo = rowBatch->Get(i);
@@ -1324,7 +1324,6 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
         delete rowBatch;
         delete vecBatch;
     } else {
-        auto tmpVectorBatch = new VectorBatch(rowCount);
         partition_id_.resize(rowCount);
         memset(partition_id_cnt_cur_, 0, num_partitions_ * sizeof(int32_t));
         BaseVector *pidCol = vecBatch->Get(0);
@@ -1367,6 +1366,10 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
          	    std::to_string(static_cast<int>(pidCol->GetEncoding())));
         }
         BuildPartition2Row(rowCount);
+        for (const auto pid : partition_used_) {
+            reserveRows(pid, partition_id_cnt_cur_[pid]);
+        }
+        auto tmpVectorBatch = new VectorBatch(rowCount);
         for (int i = 1; i < vecBatch->GetVectorCount(); ++i) {
             tmpVectorBatch->Append(vecBatch->Get(i));
         }
