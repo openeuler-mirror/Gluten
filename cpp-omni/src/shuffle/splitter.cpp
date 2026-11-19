@@ -22,7 +22,6 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <string>
 
 using namespace omniruntime::vec;
@@ -1298,24 +1297,24 @@ int Splitter::Split(VectorBatch& vb )
 
 int Splitter::SplitByRow(VectorBatch *vecBatch) {
     int32_t rowCount = vecBatch->GetRowCount();
-    auto reserveRows = [this](uint32_t pid, int32_t count) {
+    for (int pid = 0; pid < num_partitions_; ++pid) {
         if (row_info_pool_enabled_) {
             auto &rows = partition_row_views_[pid];
-            const auto required = rows.size() + count;
-            if (rows.capacity() < required) {
-                rows.reserve(std::max(rows.capacity() * expansion, required));
+            auto needCapacity = rows.size() + rowCount;
+            if (rows.capacity() < needCapacity) {
+                rows.reserve(std::max(rows.capacity() * expansion, needCapacity));
             }
         } else {
-            auto &rows = partition_rows[pid];
-            const auto required = rows.size() + count;
-            if (rows.capacity() < required) {
-                rows.reserve(std::max(rows.capacity() * expansion, required));
+            auto needCapacity = partition_rows[pid].size() + rowCount;
+            if (partition_rows[pid].capacity() < needCapacity) {
+                auto prepareCapacity = partition_rows[pid].capacity() * expansion;
+                auto newCapacity = prepareCapacity > needCapacity ? prepareCapacity : needCapacity;
+                partition_rows[pid].reserve(newCapacity);
             }
         }
-    };
+    }
 
     if (singlePartitionFlag) {
-        reserveRows(0, rowCount);
         RowBatch *rowBatch = VectorHelper::TransRowBatchFromVectorBatch(vecBatch);
         for (int i = 0; i < rowCount; ++i) {
             RowInfo *rowInfo = rowBatch->Get(i);
@@ -1325,6 +1324,7 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
         delete rowBatch;
         delete vecBatch;
     } else {
+        auto tmpVectorBatch = new VectorBatch(rowCount);
         partition_id_.resize(rowCount);
         memset(partition_id_cnt_cur_, 0, num_partitions_ * sizeof(int32_t));
         BaseVector *pidCol = vecBatch->Get(0);
@@ -1367,10 +1367,6 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
          	    std::to_string(static_cast<int>(pidCol->GetEncoding())));
         }
         BuildPartition2Row(rowCount);
-        for (const auto pid : partition_used_) {
-            reserveRows(pid, partition_id_cnt_cur_[pid]);
-        }
-        auto tmpVectorBatch = new VectorBatch(rowCount);
         for (int i = 1; i < vecBatch->GetVectorCount(); ++i) {
             tmpVectorBatch->Append(vecBatch->Get(i));
         }
@@ -1838,34 +1834,6 @@ void Splitter::InitVecType(spark::VecType *vt, DataTypePtr dataType)
     }
 }
 
-void Splitter::PrepareProtoRowBatch(int32_t partitionId, size_t rowOffset, size_t rowCount)
-{
-    protoRowBatch->set_rowcnt(rowCount);
-    protoRowBatch->set_veccnt(proto_col_types_.size());
-    for (size_t i = 0; i < proto_col_types_.size(); ++i) {
-        InitVecType(protoRowBatch->add_vectypes(), inputDataTypes_[i]);
-    }
-
-    row_batch_offsets_.resize(rowCount);
-    size_t bytes = 0;
-    for (size_t i = 0; i < rowCount; ++i) {
-        const auto row = CachedRowAt(partitionId, rowOffset + i);
-        row_batch_offsets_[i] = static_cast<int32_t>(bytes);
-        bytes += row.length;
-        if (bytes > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            throw std::runtime_error("Row shuffle batch exceeds the 32-bit offset limit");
-        }
-    }
-    auto *rows = protoRowBatch->mutable_rows();
-    rows->clear();
-    rows->reserve(bytes);
-    for (size_t i = 0; i < rowCount; ++i) {
-        const auto row = CachedRowAt(partitionId, rowOffset + i);
-        rows->append(reinterpret_cast<const char *>(row.row), row.length);
-    }
-    protoRowBatch->set_offsets(reinterpret_cast<const char *>(row_batch_offsets_.data()), rowCount * sizeof(int32_t));
-}
-
 int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream, void *bufferOut, int32_t &sizeOut) {
     uint64_t rowCount = CachedRowCount(partition_id);
     uint64_t onceCopyRow = 0;
@@ -1877,7 +1845,27 @@ int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr
             onceCopyRow = rowCount;
         }
 
-        PrepareProtoRowBatch(partition_id, static_cast<size_t>(batchCount) * options_.spill_batch_row_num, onceCopyRow);
+        protoRowBatch->set_rowcnt(onceCopyRow);
+        protoRowBatch->set_veccnt(proto_col_types_.size());
+        for (uint32_t i = 0; i < proto_col_types_.size(); ++i) {
+            spark::VecType *vt = protoRowBatch->add_vectypes();
+            InitVecType(vt, inputDataTypes_[i]);
+        }
+
+        int64_t offset = batchCount * options_.spill_batch_row_num;
+        std::vector<int32_t> offset_vec(onceCopyRow + 1, 0);
+        for (uint64_t i = 0; i < onceCopyRow; ++i) {
+            auto rowInfo = CachedRowAt(partition_id, offset + i);
+            offset_vec[i + 1] = offset_vec[i] + rowInfo.length;
+        }
+        std::string rows;
+        rows.reserve(offset_vec[onceCopyRow]);
+        for (uint64_t i = 0; i < onceCopyRow; ++i) {
+            auto rowInfo = CachedRowAt(partition_id, offset + i);
+            rows.append(reinterpret_cast<const char*>(rowInfo.row), rowInfo.length);
+        }
+        protoRowBatch->set_rows(std::move(rows));
+        protoRowBatch->set_offsets(reinterpret_cast<char*>(offset_vec.data()), onceCopyRow * sizeof(int32_t));
 
         auto byteSizeLong = protoRowBatch->ByteSizeLong();
         if (byteSizeLong > UINT32_MAX) {
@@ -2018,7 +2006,27 @@ int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<Buf
             onceCopyRow = rowCount;
         }
 
-        PrepareProtoRowBatch(partition_id, static_cast<size_t>(batchCount) * options_.spill_batch_row_num, onceCopyRow);
+        protoRowBatch->set_rowcnt(onceCopyRow);
+        protoRowBatch->set_veccnt(proto_col_types_.size());
+        for (uint32_t i = 0; i < proto_col_types_.size(); ++i) {
+            spark::VecType *vt = protoRowBatch->add_vectypes();
+            InitVecType(vt, inputDataTypes_[i]);
+        }
+
+        int64_t offset = batchCount * options_.spill_batch_row_num;
+        std::vector<int32_t> offset_vec(onceCopyRow + 1, 0);
+        for (uint64_t i = 0; i < onceCopyRow; ++i) {
+            auto rowInfo = CachedRowAt(partition_id, offset + i);
+            offset_vec[i + 1] = offset_vec[i] + rowInfo.length;
+        }
+        std::string rows;
+        rows.reserve(offset_vec[onceCopyRow]);
+        for (uint64_t i = 0; i < onceCopyRow; ++i) {
+            auto rowInfo = CachedRowAt(partition_id, offset + i);
+            rows.append(reinterpret_cast<const char*>(rowInfo.row), rowInfo.length);
+        }
+        protoRowBatch->set_rows(std::move(rows));
+        protoRowBatch->set_offsets(reinterpret_cast<char*>(offset_vec.data()), onceCopyRow * sizeof(int32_t));
 
         auto byteSizeLong = protoRowBatch->ByteSizeLong();
         if (byteSizeLong > UINT32_MAX) {

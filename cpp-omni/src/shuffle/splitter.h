@@ -165,7 +165,6 @@ class Splitter {
     int32_t ProtoWritePartition(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream, void *bufferOut, int32_t &sizeOut);
 
     int32_t ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream, void *bufferOut, int32_t &sizeOut);
-    void PrepareProtoRowBatch(int32_t partitionId, size_t rowOffset, size_t rowCount);
 
     int ComputeAndCountPartitionId(VectorBatch& vb);
 
@@ -301,7 +300,6 @@ class Splitter {
     uint64_t total_input_size = 0; // total row size in bytes
     uint32_t expansion = 2; // expansion coefficient
     spark::ProtoRowBatch *protoRowBatch = new ProtoRowBatch();
-    std::vector<int32_t> row_batch_offsets_;
 
     struct PartitionRowData {
         std::string rowBytes;
