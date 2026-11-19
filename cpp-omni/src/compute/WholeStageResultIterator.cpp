@@ -244,6 +244,10 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
         if (omniCfg_->ValueExists(kSessionTimezone)) {
             configs[config::QueryConfig::kSessionTimezone] = omniCfg_->Get<std::string>(kSessionTimezone, "");
         }
+        configs[config::QueryConfig::kSparkJvmTimezone] =
+            omniCfg_->Get<std::string>("spark.gluten.sql.omni.jvmTimeZone", "");
+        configs[config::QueryConfig::kSparkJvmRawOffsetSeconds] = std::to_string(
+            omniCfg_->Get<int32_t>("spark.gluten.sql.omni.jvmRawOffsetSeconds", 0));
         // Adjust timestamp according to the above configured session timezone.
         configs[config::QueryConfig::kAdjustTimestampToTimezone] = "true";
         configs[config::QueryConfig::KSpillDir] = spillDir;
