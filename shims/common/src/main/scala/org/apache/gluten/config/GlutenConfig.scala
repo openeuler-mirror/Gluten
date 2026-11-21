@@ -567,6 +567,8 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def removeSingleRowSumAggregate: Boolean = conf.getConf(REMOVE_SINGLE_ROW_SUM_AGGREGATE)
 
+  def simplifyUnsignedIntJoinKeys: Boolean = conf.getConf(SIMPLIFY_UNSIGNED_INT_JOIN_KEYS)
+
   def combineProjectFilterEnabled: Boolean = conf.getConf(COMBINE_PROJECT_FILTER_ENABLED)
 
   def enableDedupLeftSemiJoin: Boolean = conf.getConf(ENABLE_DEDUP_LEFT_SEMI_JOIN)
@@ -2645,6 +2647,13 @@ object GlutenConfig {
     buildConf("spark.gluten.sql.columnar.backend.omni.removeSingleRowSumAggregate")
       .internal()
       .doc("Remove an outer SUM over a single row per group.")
+      .booleanConf
+      .createWithDefault(true)
+
+  val SIMPLIFY_UNSIGNED_INT_JOIN_KEYS =
+    buildConf("spark.gluten.sql.columnar.backend.omni.simplifyUnsignedIntJoinKeys")
+      .internal()
+      .doc("Simplify equality between full-width unsigned views of INT join keys.")
       .booleanConf
       .createWithDefault(true)
 
