@@ -565,6 +565,8 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def combineJoinedAggregatesEnabled: Boolean = conf.getConf(COMBINE_JOINED_AGGREGATES_ENABLED)
 
+  def removeSingleRowSumAggregate: Boolean = conf.getConf(REMOVE_SINGLE_ROW_SUM_AGGREGATE)
+
   def combineProjectFilterEnabled: Boolean = conf.getConf(COMBINE_PROJECT_FILTER_ENABLED)
 
   def enableDedupLeftSemiJoin: Boolean = conf.getConf(ENABLE_DEDUP_LEFT_SEMI_JOIN)
@@ -2638,6 +2640,13 @@ object GlutenConfig {
     .doc("Enable combining Project and Filter operators into OmniFilterExecTransformer")
     .booleanConf
     .createWithDefault(true)
+
+  val REMOVE_SINGLE_ROW_SUM_AGGREGATE =
+    buildConf("spark.gluten.sql.columnar.backend.omni.removeSingleRowSumAggregate")
+      .internal()
+      .doc("Remove an outer SUM over a single row per group.")
+      .booleanConf
+      .createWithDefault(true)
 
   val ENABLE_OMNI_ROW_SHUFFLE =
     buildConf("spark.gluten.sql.columnar.backend.omni.rowShuffle.enabled")
