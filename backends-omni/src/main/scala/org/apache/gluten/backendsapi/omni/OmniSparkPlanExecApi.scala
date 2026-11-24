@@ -114,6 +114,69 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       expr: MapFilter): ExpressionTransformer =
     GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
 
+  private def isIntLiteral(e: Expression, v: Int): Boolean =
+    e match {
+      case Literal(i: Int, IntegerType) => i == v
+      case _ => false
+    }
+
+  /**
+   * Check whether the array_sort lambda is Spark's default comparator:
+   * (x, y) -> if (x is null and y is null) 0 else if (x is null) 1
+   *           else if (y is null) -1 else if (x < y) -1
+   *           else if (x > y) 1 else 0
+   */
+  private def isDefaultArraySortComparator(expr: ArraySort): Boolean = {
+    expr.function match {
+      case LambdaFunction(
+            If(
+              And(IsNull(bx), IsNull(by)),
+              l0,
+              If(
+                IsNull(ix),
+                l1,
+                If(
+                  IsNull(iy),
+                  l2,
+                  If(
+                    LessThan(lx, ly),
+                    l3,
+                    If(GreaterThan(gx, gy), l4, l5)
+                  )
+                )
+              )
+            ),
+            Seq(nx, ny),
+            _
+          ) =>
+        (bx == nx && by == ny) &&
+        (ix == nx && iy == ny) &&
+        (lx == nx && ly == ny) &&
+        (gx == nx && gy == ny) &&
+        isIntLiteral(l0, 0) && isIntLiteral(l1, 1) && isIntLiteral(l2, -1) &&
+        isIntLiteral(l3, -1) && isIntLiteral(l4, 1) && isIntLiteral(l5, 0)
+      case _ => false
+    }
+  }
+
+  /**
+   * Transform array_sort to Substrait. With Spark's default comparator the
+   * sort is executed natively by OmniOperator as scalar function "array_sort"
+   * (ascending order, nulls last). Custom comparators fall back to Spark.
+   */
+  override def genArraySortTransformer(
+      substraitExprName: String,
+      argument: ExpressionTransformer,
+      function: ExpressionTransformer,
+      expr: ArraySort): ExpressionTransformer = {
+    if (isDefaultArraySortComparator(expr)) {
+      GenericExpressionTransformer(substraitExprName, Seq(argument), expr)
+    } else {
+      throw new GlutenNotSupportException(
+        "array_sort with custom comparator is not supported: " + expr.function.toString)
+    }
+  }
+
   override def genStringToMapTransformer(
       substraitExprName: String,
       children: Seq[ExpressionTransformer],
