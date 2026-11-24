@@ -342,13 +342,8 @@ int32_t DecompressionStream::rowShuffleParseBatch(JNIEnv *env, spark::ProtoRowBa
         vecNativeIdArrayElements[i] = (jlong)(vecs[i]);
     }
 
-    RowParser parser(vecs, vecCount);
-    char *rows = const_cast<char*>(protoRowBatch->rows().data());
     const int32_t *offsets = reinterpret_cast<const int32_t*>(protoRowBatch->offsets().data());
-    for (auto i = 0; i < rowCount; ++i) {
-        char *rowPtr = rows + offsets[i];
-        parser.ParseOneRow(reinterpret_cast<uint8_t*>(rowPtr), i);
-    }
+    RowParser::ParseRows(vecs, vecCount, protoRowBatch->rows().data(), offsets, rowCount);
 
     return createResult(env, rowCount, vecCount, typeIdArrayElements,
         precisionArrayElements, scaleArrayElements, vecNativeIdArrayElements);
