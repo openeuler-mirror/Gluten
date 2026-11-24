@@ -31,6 +31,7 @@ import org.apache.gluten.extension.injector.{Injector, SparkInjector}
 import org.apache.gluten.extension.injector.GlutenInjector.{LegacyInjector, RasInjector}
 import org.apache.gluten.extension.{OmniAggregateRepeatedExpressionRewriteRule, OmniHLLRewriteRule, RewriteAQEShuffleRead}
 import org.apache.gluten.extension.{OmniPartialProjectRule, OmniSimplifyConstantArraySize}
+import org.apache.gluten.extension.OmniEarlyBroadcastJoin
 import org.apache.gluten.extension.OmniRemoveSingleRowSumAggregate
 import org.apache.gluten.extension.OmniSimplifyUnsignedIntJoinKeys
 import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject}
@@ -52,6 +53,7 @@ class OmniRuleApi extends RuleApi {
 object OmniRuleApi {
   private def injectSpark(injector: SparkInjector): Unit = {
     // Inject the regular Spark rules directly.
+    injector.injectQueryStagePrepRule(OmniEarlyBroadcastJoin.apply)
     injector.injectQueryStagePrepRule(FallbackMultiCodegens.apply)
     injector.injectQueryStagePrepRule(FallbackBroadcastHashJoinPrepQueryStage.apply)
     injector.injectQueryStagePrepRule(DedupLeftSemiJoin.apply)
