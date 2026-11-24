@@ -64,6 +64,13 @@ class Splitter {
 
         uint32_t size() const { return count_; }
 
+        bool SingleRangeStart(uint32_t &start) const
+        {
+            if (ranges_.size() != 1) return false;
+            start = ranges_.front().offset;
+            return true;
+        }
+
         void AddRange(uint32_t offset, uint32_t count)
         {
             if (count == 0) return;

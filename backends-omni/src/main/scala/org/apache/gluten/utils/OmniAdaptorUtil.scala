@@ -94,15 +94,17 @@ object OmniAdaptorUtil {
     input
   }
 
-  def transColumnVector(columnVector: ColumnVector, columnSize: Int): Vec = {
-    val datatype: DataType = columnVector.dataType()
-    val vec: Vec = datatype match {
+  private[gluten] def transFixedWidthColumnVector(
+      columnVector: ColumnVector,
+      start: Int,
+      columnSize: Int): Vec = {
+    columnVector.dataType() match {
       case LongType | TimestampType =>
         val vec = new LongVec(columnSize)
         val values = new Array[Long](columnSize)
         for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getLong(i)
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getLong(start + i)
           } else {
             vec.setNull(i)
           }
@@ -113,8 +115,8 @@ object OmniAdaptorUtil {
         val vec = new IntVec(columnSize)
         val values = new Array[Int](columnSize)
         for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getInt(i)
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getInt(start + i)
           } else {
             vec.setNull(i)
           }
@@ -125,8 +127,8 @@ object OmniAdaptorUtil {
         val vec = new ShortVec(columnSize)
         val values = new Array[Short](columnSize)
         for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getShort(i)
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getShort(start + i)
           } else {
             vec.setNull(i)
           }
@@ -137,8 +139,8 @@ object OmniAdaptorUtil {
         val vec = new DoubleVec(columnSize)
         val values = new Array[Double](columnSize)
         for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getDouble(i)
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getDouble(start + i)
           } else {
             vec.setNull(i)
           }
@@ -149,14 +151,49 @@ object OmniAdaptorUtil {
         val vec = new FloatVec(columnSize)
         val values = new Array[Float](columnSize)
         for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getFloat(i)
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getFloat(start + i)
           } else {
             vec.setNull(i)
           }
         }
         vec.put(values, 0, 0, columnSize)
         vec
+      case BooleanType =>
+        val vec = new BooleanVec(columnSize)
+        val values = new Array[Boolean](columnSize)
+        for (i <- 0 until columnSize) {
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getBoolean(start + i)
+          } else {
+            vec.setNull(i)
+          }
+        }
+        vec.put(values, 0, 0, columnSize)
+        vec
+      case ByteType =>
+        val vec = new ByteVec(columnSize)
+        val values = new Array[Byte](columnSize)
+        for (i <- 0 until columnSize) {
+          if (!columnVector.isNullAt(start + i)) {
+            values(i) = columnVector.getByte(start + i)
+          } else {
+            vec.setNull(i)
+          }
+        }
+        vec.put(values, 0, 0, columnSize)
+        vec
+      case dataType =>
+        throw new UnsupportedOperationException(s"Unsupported fixed-width column type: $dataType")
+    }
+  }
+
+  def transColumnVector(columnVector: ColumnVector, columnSize: Int): Vec = {
+    val datatype: DataType = columnVector.dataType()
+    val vec: Vec = datatype match {
+      case LongType | TimestampType | DateType | IntegerType | ShortType |
+           DoubleType | FloatType | BooleanType | ByteType =>
+        transFixedWidthColumnVector(columnVector, 0, columnSize)
       case StringType =>
         var totalSize = 0
         val offsets = new Array[Int](columnSize + 1)
@@ -182,30 +219,6 @@ object OmniAdaptorUtil {
           }
         }
         vec.put(0, values, 0, offsets, 0, columnSize)
-        vec
-      case BooleanType =>
-        val vec = new BooleanVec(columnSize)
-        val values = new Array[Boolean](columnSize)
-        for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getBoolean(i)
-          } else {
-            vec.setNull(i)
-          }
-        }
-        vec.put(values, 0, 0, columnSize)
-        vec
-      case ByteType =>
-        val vec = new ByteVec(columnSize)
-        val values = new Array[Byte](columnSize)
-        for (i <- 0 until columnSize) {
-          if (!columnVector.isNullAt(i)) {
-            values(i) = columnVector.getByte(i)
-          } else {
-            vec.setNull(i)
-          }
-        }
-        vec.put(values, 0, 0, columnSize)
         vec
       case t: DecimalType =>
         if (DecimalType.is64BitDecimalType(datatype)) {

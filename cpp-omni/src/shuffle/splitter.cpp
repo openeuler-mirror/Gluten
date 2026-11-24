@@ -19,6 +19,7 @@
 
 #include "splitter.h"
 #include "utils.h"
+#include "util/bit_util.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -679,9 +680,23 @@ void Splitter::SerializeFlatVector(BaseVector *vector, const RowSelection &rows,
                     "SerializeFlatVector: OMNI_DICTIONARY not supported for type id " + std::to_string(static_cast<int>(typeId)));
         }
     } else if (vector->GetEncoding() == OMNI_FLAT) {
+        if (num_rows == 0) return;
         auto* typedVec = static_cast<Vector<T>*>(vector);
-        if (!typedVec) {
-            throw std::runtime_error("SerializeFlatVector: vector is not Vector<T>!");
+        const auto *nullBits = vector->GetNullsBuffer()->GetNulls();
+        if (omniruntime::BitUtil::IsAllSet(nullBits, 0, vector->GetSize())) {
+            std::memset(nullsData, 1, num_rows);
+            return;
+        }
+        uint32_t rangeStart;
+        if (rows.SingleRangeStart(rangeStart)) {
+            const auto *source = typedVec->GetValuesBuffer() + vector->GetOffset() + rangeStart;
+            std::memcpy(valuesData, source, static_cast<size_t>(num_rows) * sizeof(T));
+            omniruntime::BitUtil::ForEachSetBit(nullBits, rangeStart, rangeStart + num_rows, [&](auto row) {
+                const auto index = row - rangeStart;
+                nullsData[index] = 1;
+                valuesData[index] = T{};
+            });
+            return;
         }
         rows.ForEach([&](uint32_t i, uint32_t rowId) {
             if (typedVec->IsNull(rowId)) {

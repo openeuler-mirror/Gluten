@@ -16,14 +16,16 @@
  */
 package org.apache.gluten.execution
 import org.apache.gluten.config.GlutenConfig
-import org.apache.gluten.utils.SparkMemoryUtils
+import org.apache.gluten.utils.{OmniAdaptorUtil, SparkMemoryUtils}
 import org.apache.gluten.vectorized.OmniColumnVector
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{ColumnarToRowExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.QueryStageExec
+import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnVector, ColumnarBatch}
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
 import org.apache.spark.sql.internal.SQLConf
@@ -32,6 +34,7 @@ import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
 import scala.collection.mutable.ListBuffer
+import scala.util.control.NonFatal
 
 
 case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase(child = child) {
@@ -41,6 +44,14 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
     val numOutputBatches = longMetric("numOutputBatches")
     val rowToOmniColumnarTime = longMetric("rowToOmniColumnarTime")
     val numRows = GlutenConfig.get.maxBatchSize
+    SparkCacheColumnarInput.source(child) match {
+      case Some(cache) =>
+        return cache.executeColumnar().mapPartitions { batches =>
+          SparkCacheColumnarInput.convert(
+            batches, numRows, numInputRows, numOutputBatches, rowToOmniColumnarTime)
+        }
+      case None =>
+    }
     // This avoids calling `schema` in the RDD closure, so that we don't need to include the entire
     // plan (this) in the closure.
     val localSchema = schema
@@ -52,6 +63,63 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
   // For spark 3.2.
   protected def withNewChildInternal(newChild: SparkPlan): RowToOmniColumnarExec =
     copy(child = newChild)
+}
+
+private object SparkCacheColumnarInput {
+  def source(plan: SparkPlan): Option[SparkPlan] = {
+    val columnar = plan match {
+      case toRow: ColumnarToRowExec => toRow.child
+      case other => other
+    }
+    val scan = columnar match {
+      case stage: QueryStageExec => stage.plan
+      case other => other
+    }
+    scan match {
+      case cached: InMemoryTableScanExec if columnar.supportsColumnar &&
+          cached.relation.cacheBuilder.serializer.getClass == classOf[DefaultCachedBatchSerializer] =>
+        Some(columnar)
+      case _ => None
+    }
+  }
+
+  def convert(
+      batches: Iterator[ColumnarBatch],
+      maxRows: Int,
+      numInputRows: SQLMetric,
+      numOutputBatches: SQLMetric,
+      convertTime: SQLMetric): Iterator[ColumnarBatch] = {
+    batches.flatMap { batch =>
+      val rows = batch.numRows()
+      // Spark's default cache reader also closes the input at task completion for partial reads.
+      if (rows == 0) batch.close()
+      (0 until rows by maxRows).iterator.map { start =>
+        val time = System.nanoTime()
+        val count = math.min(rows - start, maxRows)
+        val columns = new Array[ColumnVector](batch.numCols())
+        try {
+          var col = 0
+          while (col < columns.length) {
+            val source = batch.column(col)
+            val target = new OmniColumnVector(count, source.dataType(), false)
+            columns(col) = target
+            target.setVec(OmniAdaptorUtil.transFixedWidthColumnVector(source, start, count))
+            col += 1
+          }
+          numInputRows += count
+          numOutputBatches += 1
+          convertTime += java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - time)
+          new ColumnarBatch(columns, count)
+        } catch {
+          case NonFatal(error) =>
+            columns.iterator.filter(_ != null).foreach(_.close())
+            throw error
+        } finally {
+          if (start + count == rows) batch.close()
+        }
+      }
+    }
+  }
 }
 
 object InternalRowToColumnarBatch {
