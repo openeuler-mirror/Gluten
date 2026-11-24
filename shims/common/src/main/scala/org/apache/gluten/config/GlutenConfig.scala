@@ -2667,6 +2667,12 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
+  val OMNI_HIVE_METASTORE_WARMUP_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.omni.hiveMetastoreWarmup.enabled")
+      .doc("Warm up the Hive metastore asynchronously after the first job with a default session.")
+      .booleanConf
+      .createWithDefault(true)
+
   val ENABLE_OMNI_ROW_SHUFFLE =
     buildConf("spark.gluten.sql.columnar.backend.omni.rowShuffle.enabled")
       .internal()

@@ -28,6 +28,8 @@ import org.apache.gluten.udf.UdfJniWrapper
 import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.expression.UDFResolver
 import org.apache.spark.sql.internal.GlutenConfigUtil
 import org.apache.spark.util.{SparkDirectoryUtil, SparkResourceUtil, SparkShutdownManagerUtil}
@@ -38,6 +40,7 @@ import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.vectorized.OmniNativePlanEvaluator.destroyNative
 import org.apache.spark.sql.execution.datasources.OmniGlutenWriterColumnarRules
 import java.util.concurrent.atomic.AtomicBoolean
+import scala.util.control.NonFatal
 import scala.util.matching.Regex
 
 class OmniListenerApi extends ListenerApi with Logging {
@@ -45,7 +48,12 @@ class OmniListenerApi extends ListenerApi with Logging {
   import OmniListenerApi._
 
   override def onDriverStart(sc: SparkContext, pc: PluginContext): Unit = {
-    setBuildInfoConfigs(pc.conf())
+    val conf = pc.conf()
+    setBuildInfoConfigs(conf)
+    val warmup = GlutenConfig.OMNI_HIVE_METASTORE_WARMUP_ENABLED
+    if (conf.getBoolean(warmup.key, warmup.defaultValue.get)) {
+      registerHiveMetastoreWarmup(sc)
+    }
     // Static initializers for driver.
     if (!driverInitialized.compareAndSet(false, true)) {
       // Make sure we call the static initializers only once.
@@ -54,11 +62,47 @@ class OmniListenerApi extends ListenerApi with Logging {
           " You see this message probably because you are creating a new SparkSession.")
       return
     }
-    val conf = pc.conf()
     SparkDirectoryUtil.init(conf)
     UDFResolver.resolveUdfConf(conf, isDriver = true)
     initialize(conf, isDriver = true)
     UdfJniWrapper.registerFunctionSignatures()
+  }
+
+  private def registerHiveMetastoreWarmup(sc: SparkContext): Unit = {
+    sc.addSparkListener(new SparkListener {
+      private var scheduled = false
+
+      override def onJobStart(event: SparkListenerJobStart): Unit = {
+        if (scheduled) {
+          return
+        }
+        // The DriverPlugin can start before the application creates its SparkSession.
+        SparkSession.getDefaultSession.filter(_.sparkContext eq sc).foreach { session =>
+          scheduled = true
+          val worker = new Thread(
+            () => {
+              try {
+                sc.removeSparkListener(this)
+                if (!sc.isStopped &&
+                    session.conf.get("spark.sql.catalogImplementation") == "hive") {
+                  val start = System.nanoTime()
+                  logInfo("Starting asynchronous Hive metastore warmup")
+                  val defaultExists = session.catalog.databaseExists("default")
+                  val elapsedMs = (System.nanoTime() - start) / 1000000
+                  logInfo(
+                    s"Hive metastore warmup completed in ${elapsedMs} ms, " +
+                      s"default database exists: $defaultExists")
+                }
+              } catch {
+                case NonFatal(e) => logWarning("Asynchronous Hive metastore warmup failed", e)
+              }
+            },
+            "gluten-omni-hive-metastore-warmup")
+          worker.setDaemon(true)
+          worker.start()
+        }
+      }
+    })
   }
 
   private def setBuildInfoConfigs(conf: SparkConf): Unit = {
