@@ -70,6 +70,10 @@ import scala.reflect.ClassTag
 class Spark35Shims extends SparkShims {
   override def getShimDescriptor: ShimDescriptor = SparkShimProvider.DESCRIPTOR
 
+  override def configureExecutorJavaOptions(conf: SparkConf): Unit = {
+    YarnExecutorJavaOptions.configure(conf)
+  }
+
   override def getDistribution(
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression]): Seq[Distribution] = {

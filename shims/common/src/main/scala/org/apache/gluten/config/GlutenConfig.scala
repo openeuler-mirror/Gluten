@@ -632,6 +632,9 @@ object GlutenConfig {
 
   val GLUTEN_ENABLED_BY_DEFAULT = true
   val GLUTEN_ENABLED_KEY = "spark.gluten.enabled"
+  val GLUTEN_YARN_EXECUTOR_ACTIVE_PROCESSOR_COUNT_ENABLED =
+    "spark.gluten.yarn.executor.activeProcessorCount.enabled"
+  val GLUTEN_YARN_EXECUTOR_ACTIVE_PROCESSOR_COUNT_ENABLED_DEFAULT_VALUE = true
   val GLUTEN_LIB_NAME = "spark.gluten.sql.columnar.libname"
   val GLUTEN_LIB_PATH = "spark.gluten.sql.columnar.libpath"
   val GLUTEN_EXECUTOR_LIB_PATH = "spark.gluten.sql.columnar.executor.libpath"
@@ -2428,6 +2431,13 @@ object GlutenConfig {
           "spark.sql.adaptive.customCostEvaluatorClass.")
       .booleanConf
       .createWithDefault(GLUTEN_COST_EVALUATOR_ENABLED_DEFAULT_VALUE)
+
+  val YARN_EXECUTOR_ACTIVE_PROCESSOR_COUNT_ENABLED =
+    buildConf(GlutenConfig.GLUTEN_YARN_EXECUTOR_ACTIVE_PROCESSOR_COUNT_ENABLED)
+      .internal()
+      .doc("If true, set the YARN executor JVM ActiveProcessorCount from executor cores.")
+      .booleanConf
+      .createWithDefault(GLUTEN_YARN_EXECUTOR_ACTIVE_PROCESSOR_COUNT_ENABLED_DEFAULT_VALUE)
 
   val DYNAMIC_OFFHEAP_SIZING_ENABLED =
     buildConf(GlutenConfig.GLUTEN_DYNAMIC_OFFHEAP_SIZING_ENABLED)
