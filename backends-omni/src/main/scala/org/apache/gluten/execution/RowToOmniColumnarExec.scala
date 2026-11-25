@@ -20,7 +20,7 @@ import org.apache.gluten.utils.{OmniAdaptorUtil, SparkMemoryUtils}
 import org.apache.gluten.vectorized.OmniColumnVector
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.execution.{ColumnarToRowExec, SparkPlan}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, OmniColumnarCachedBatchSerializer, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -45,10 +45,11 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
     val rowToOmniColumnarTime = longMetric("rowToOmniColumnarTime")
     val numRows = GlutenConfig.get.maxBatchSize
     SparkCacheColumnarInput.source(child) match {
-      case Some(cache) =>
-        return cache.executeColumnar().mapPartitions { batches =>
+      case Some(source) =>
+        return source.plan.executeColumnar().mapPartitions { batches =>
           SparkCacheColumnarInput.convert(
-            batches, numRows, numInputRows, numOutputBatches, rowToOmniColumnarTime)
+            batches, numRows, numInputRows, numOutputBatches, rowToOmniColumnarTime,
+            source.closeBatches)
         }
       case None =>
     }
@@ -66,7 +67,9 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
 }
 
 private object SparkCacheColumnarInput {
-  def source(plan: SparkPlan): Option[SparkPlan] = {
+  case class Source(plan: SparkPlan, closeBatches: Boolean)
+
+  def source(plan: SparkPlan): Option[Source] = {
     val columnar = plan match {
       case toRow: ColumnarToRowExec => toRow.child
       case other => other
@@ -76,11 +79,24 @@ private object SparkCacheColumnarInput {
       case other => other
     }
     scan match {
-      case cached: InMemoryTableScanExec if columnar.supportsColumnar &&
-          cached.relation.cacheBuilder.serializer.getClass == classOf[DefaultCachedBatchSerializer] =>
-        Some(columnar)
+      case cached: InMemoryTableScanExec if columnar.supportsColumnar =>
+        cached.relation.cacheBuilder.serializer match {
+          case serializer if serializer.getClass == classOf[DefaultCachedBatchSerializer] =>
+            Some(Source(columnar, closeBatches = true))
+          // The Omni columnar cache exposes vectors owned by the cached block.
+          case _: OmniColumnarCachedBatchSerializer => Some(Source(columnar, closeBatches = false))
+          case _ => None
+        }
       case _ => None
     }
+  }
+
+  /** Types that `transFixedWidthColumnVector` can copy for a row range. */
+  private def isFixedWidth(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | DateType | LongType | TimestampType |
+        FloatType | DoubleType =>
+      true
+    case _ => false
   }
 
   def convert(
@@ -88,11 +104,12 @@ private object SparkCacheColumnarInput {
       maxRows: Int,
       numInputRows: SQLMetric,
       numOutputBatches: SQLMetric,
-      convertTime: SQLMetric): Iterator[ColumnarBatch] = {
+      convertTime: SQLMetric,
+      closeBatches: Boolean): Iterator[ColumnarBatch] = {
     batches.flatMap { batch =>
       val rows = batch.numRows()
       // Spark's default cache reader also closes the input at task completion for partial reads.
-      if (rows == 0) batch.close()
+      if (rows == 0 && closeBatches) batch.close()
       (0 until rows by maxRows).iterator.map { start =>
         val time = System.nanoTime()
         val count = math.min(rows - start, maxRows)
@@ -103,7 +120,18 @@ private object SparkCacheColumnarInput {
             val source = batch.column(col)
             val target = new OmniColumnVector(count, source.dataType(), false)
             columns(col) = target
-            target.setVec(OmniAdaptorUtil.transFixedWidthColumnVector(source, start, count))
+            if (isFixedWidth(source.dataType())) {
+              target.setVec(OmniAdaptorUtil.transFixedWidthColumnVector(source, start, count))
+            } else {
+              // transColumnVector always copies the whole column; slice natively afterwards.
+              val full = OmniAdaptorUtil.transColumnVector(source, rows)
+              if (start == 0 && count == rows) {
+                target.setVec(full)
+              } else {
+                target.setVec(full.slice(start, start + count))
+                full.close()
+              }
+            }
             col += 1
           }
           numInputRows += count
@@ -115,7 +143,7 @@ private object SparkCacheColumnarInput {
             columns.iterator.filter(_ != null).foreach(_.close())
             throw error
         } finally {
-          if (start + count == rows) batch.close()
+          if (closeBatches && start + count == rows) batch.close()
         }
       }
     }

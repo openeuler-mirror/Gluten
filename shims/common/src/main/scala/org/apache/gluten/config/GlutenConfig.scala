@@ -544,6 +544,8 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def enableOmniRowShuffle: Boolean = conf.getConf(ENABLE_OMNI_ROW_SHUFFLE)
 
+  def enableOmniColumnarCache: Boolean = conf.getConf(OMNI_COLUMNAR_CACHE_ENABLED)
+
   def omniRowShuffleColumnsThreshold: Int =
     conf.getConf(COLUMNAR_OMNI_ROW_SHUFFLE_COLUMNS_THRESHOLD)
   
@@ -2697,7 +2699,17 @@ object GlutenConfig {
     .internal()
     .intConf
     .createWithDefault(10)
-  
+
+  val OMNI_COLUMNAR_CACHE_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.omni.columnarCache.enabled")
+      .internal()
+      .doc("Cache tables in on-heap column vectors instead of Spark's default compressed batches, " +
+        "so that tables with STRING, DATE, TIMESTAMP, DECIMAL or nested columns are also read by " +
+        "Gluten as column vectors instead of rows. spark.sql.cache.serializer is a static conf, " +
+        "so the switch is resolved once per JVM, before the first table is cached.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COLUMNAR_OMNI_MAX_BATCH_SIZE_IN_BYTES = buildConf("spark.gluten.sql.columnar.backend.omni.maxBatchSizeInBytes")
     .internal()
     .intConf

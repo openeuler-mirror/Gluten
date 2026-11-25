@@ -37,6 +37,7 @@ import org.apache.gluten.datasources.OmniOrcFormatWriterInjects
 import org.apache.gluten.datasources.parquet.OmniParquetFormatWriterInjects
 import org.apache.gluten.datasources.text.OmniTextFormatWriterInjects
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
+import org.apache.spark.sql.execution.OmniColumnarCachedBatchSerializer
 import org.apache.gluten.vectorized.OmniNativePlanEvaluator.destroyNative
 import org.apache.spark.sql.execution.datasources.OmniGlutenWriterColumnarRules
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,6 +67,8 @@ class OmniListenerApi extends ListenerApi with Logging {
     UDFResolver.resolveUdfConf(conf, isDriver = true)
     initialize(conf, isDriver = true)
     UdfJniWrapper.registerFunctionSignatures()
+    // Spark resolves the table cache serializer once per JVM, register it before any table is cached.
+    OmniColumnarCachedBatchSerializer.register(conf)
   }
 
   private def registerHiveMetastoreWarmup(sc: SparkContext): Unit = {
