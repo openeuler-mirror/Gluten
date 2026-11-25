@@ -2717,6 +2717,13 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
+  val OMNI_COLUMNAR_CACHE_ADAPTIVE_WRITE_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.omni.columnarCache.adaptiveWrite.enabled")
+      .internal()
+      .doc("Request columnar output from Spark 3.5 AQE plans that populate the Omni cache.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COLUMNAR_OMNI_MAX_BATCH_SIZE_IN_BYTES = buildConf("spark.gluten.sql.columnar.backend.omni.maxBatchSizeInBytes")
     .internal()
     .intConf
