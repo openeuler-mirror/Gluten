@@ -15,15 +15,18 @@
  * limitations under the License.
  */
 package org.apache.gluten.execution
+import org.apache.gluten.columnarbatch.OmniBatch
 import org.apache.gluten.config.GlutenConfig
+import org.apache.gluten.extension.columnar.transition.{Convention, ConventionReq}
 import org.apache.gluten.utils.{OmniAdaptorUtil, SparkMemoryUtils}
 import org.apache.gluten.vectorized.OmniColumnVector
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.execution.{ColumnarToRowExec, OmniColumnarCachedBatchSerializer, SparkPlan}
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.{ColumnarToRowExec, OmniColumnarCachedBatchSerializer, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.adaptive.QueryStageExec
 import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryTableScanExec}
-import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.{ColumnVector, ColumnarBatch}
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
@@ -46,11 +49,9 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
     val numRows = GlutenConfig.get.maxBatchSize
     SparkCacheColumnarInput.source(child) match {
       case Some(source) =>
-        return source.plan.executeColumnar().mapPartitions { batches =>
-          SparkCacheColumnarInput.convert(
-            batches, numRows, numInputRows, numOutputBatches, rowToOmniColumnarTime,
-            source.closeBatches)
-        }
+        return SparkCacheColumnarInput.execute(
+          source.plan, source.closeBatches, numRows, numInputRows, numOutputBatches,
+          rowToOmniColumnarTime)
       case None =>
     }
     // This avoids calling `schema` in the RDD closure, so that we don't need to include the entire
@@ -64,6 +65,49 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
   // For spark 3.2.
   protected def withNewChildInternal(newChild: SparkPlan): RowToOmniColumnarExec =
     copy(child = newChild)
+}
+
+/** Exposes the Spark cache-to-Omni batch conversion while retaining the AQE cache stage. */
+case class InMemoryTableScanTransformer(child: SparkPlan, closeBatches: Boolean)
+  extends UnaryExecNode
+  with GlutenPlan {
+
+  override def output = child.output
+  override def outputPartitioning = child.outputPartitioning
+  override def outputOrdering = child.outputOrdering
+  override def batchType(): Convention.BatchType = OmniBatch
+  override def rowType0(): Convention.RowType = Convention.RowType.None
+  override def requiredChildConvention(): Seq[ConventionReq] = Seq(ConventionReq.vanillaBatch)
+
+  @transient override lazy val metrics: Map[String, SQLMetric] = Map(
+    "numInputRows" -> SQLMetrics.createMetric(sparkContext, "number of cached rows converted"),
+    "numOutputBatches" -> SQLMetrics.createMetric(sparkContext, "number of Omni batches"),
+    "conversionTime" -> SQLMetrics.createTimingMetric(sparkContext, "cache conversion time"))
+
+  override protected def doExecute(): RDD[InternalRow] =
+    throw new UnsupportedOperationException("InMemoryTableScanTransformer requires columnar execution")
+
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    SparkCacheColumnarInput.execute(
+      child,
+      closeBatches,
+      GlutenConfig.get.maxBatchSize,
+      longMetric("numInputRows"),
+      longMetric("numOutputBatches"),
+      longMetric("conversionTime"))
+
+  override protected def withNewChildInternal(newChild: SparkPlan): InMemoryTableScanTransformer =
+    copy(child = newChild)
+}
+
+object RewriteOmniCacheScan extends Rule[SparkPlan] {
+  override def apply(plan: SparkPlan): SparkPlan = plan.transformUp {
+    case rowToOmni: RowToOmniColumnarExec =>
+      SparkCacheColumnarInput.source(rowToOmni.child) match {
+        case Some(source) => InMemoryTableScanTransformer(source.plan, source.closeBatches)
+        case None => rowToOmni
+      }
+  }
 }
 
 private object SparkCacheColumnarInput {
@@ -88,6 +132,18 @@ private object SparkCacheColumnarInput {
           case _ => None
         }
       case _ => None
+    }
+  }
+
+  def execute(
+      plan: SparkPlan,
+      closeBatches: Boolean,
+      maxRows: Int,
+      numInputRows: SQLMetric,
+      numOutputBatches: SQLMetric,
+      convertTime: SQLMetric): RDD[ColumnarBatch] = {
+    plan.executeColumnar().mapPartitions { batches =>
+      convert(batches, maxRows, numInputRows, numOutputBatches, convertTime, closeBatches)
     }
   }
 

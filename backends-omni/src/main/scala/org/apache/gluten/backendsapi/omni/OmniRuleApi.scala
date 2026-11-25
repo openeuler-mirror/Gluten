@@ -19,6 +19,7 @@ package org.apache.gluten.backendsapi.omni
 import org.apache.gluten.backendsapi.RuleApi
 import org.apache.gluten.columnarbatch.OmniBatch
 import org.apache.gluten.config.GlutenConfig
+import org.apache.gluten.execution.RewriteOmniCacheScan
 import org.apache.gluten.extension.columnar._
 import org.apache.gluten.extension.columnar.MiscColumnarRules.{RemoveGlutenTableCacheColumnarToRow, RemoveTopmostColumnarToRow}
 import org.apache.gluten.extension.columnar.V2WritePostRule
@@ -145,6 +146,7 @@ object OmniRuleApi {
     // Gluten columnar: Final rules.
     injector.injectFinal(c => RollupOptimization.apply(c.session))
     injector.injectFinal(c => RemoveGlutenTableCacheColumnarToRow(c.session))
+    injector.injectFinal(_ => RewriteOmniCacheScan)
     injector.injectFinal(c => GlutenAutoAdjustStageResourceProfile(c.glutenConf, c.session))
     injector.injectFinal(c => GlutenFallbackReporter(c.glutenConf, c.session))
     injector.injectFinal(_ => RemoveFallbackTagRule())
