@@ -1547,6 +1547,12 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
+  val REUSE_INPUT_ATTRIBUTE_INDEX_ENABLED =
+    buildConf("spark.gluten.sql.expression.reuseInputAttributeIndex.enabled")
+      .doc("Reuse the input attribute index within a single expression conversion call.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COLUMNAR_FALLBACK_EXPRESSIONS_THRESHOLD =
     buildConf("spark.gluten.sql.columnar.fallback.expressions.threshold")
       .internal()
