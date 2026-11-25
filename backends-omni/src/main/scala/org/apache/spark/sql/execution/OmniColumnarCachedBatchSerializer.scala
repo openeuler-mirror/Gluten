@@ -17,7 +17,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.gluten.config.GlutenConfig
-import org.apache.gluten.vectorized.OmniPassthroughCopy
+import org.apache.gluten.vectorized.{OmniColumnVector, OmniPassthroughCopy}
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -109,7 +109,7 @@ class OmniColumnarCachedBatchSerializer extends CachedBatchSerializer with Loggi
                 OmniColumnarCachedBatch.copyFromBatch(batch, structType, start, count)
               }
             } finally {
-              batch.close()
+              releaseInputBatch(batch)
             }
           }
         }
@@ -123,7 +123,7 @@ class OmniColumnarCachedBatchSerializer extends CachedBatchSerializer with Loggi
                 rows += iterator.next().copy()
               }
             } finally {
-              batch.close()
+              releaseInputBatch(batch)
             }
             OmniColumnarCachedBatch.fromRows(rows.iterator, structType, batchSize)
           }
@@ -186,6 +186,19 @@ class OmniColumnarCachedBatchSerializer extends CachedBatchSerializer with Loggi
 
 object OmniColumnarCachedBatchSerializer {
   val SPARK_CACHE_SERIALIZER_CONF = "spark.sql.cache.serializer"
+
+  private def releaseInputBatch(batch: ColumnarBatch): Unit = {
+    // Spark readers may reuse their vectors for the next batch and close them at task completion.
+    // Omni vectors handed downstream require the consumer to release them after copying.
+    var ordinal = 0
+    while (ordinal < batch.numCols()) {
+      batch.column(ordinal) match {
+        case vector: OmniColumnVector => vector.close()
+        case _ =>
+      }
+      ordinal += 1
+    }
+  }
 
   /**
    * Registers this serializer in the driver SparkConf. `spark.sql.cache.serializer` is a static
