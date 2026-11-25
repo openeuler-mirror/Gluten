@@ -17,6 +17,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.gluten.config.GlutenConfig
+import org.apache.gluten.vectorized.OmniPassthroughCopy
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -96,18 +97,36 @@ class OmniColumnarCachedBatchSerializer extends CachedBatchSerializer with Loggi
       default.convertColumnarBatchToCachedBatch(input, schema, storageLevel, conf)
     } else {
       val batchSize = glutenBatchSize(conf)
-      input.mapPartitions { batches =>
-        batches.flatMap { batch =>
-          val rows = ArrayBuffer[InternalRow]()
-          try {
-            val iterator = batch.rowIterator()
-            while (iterator.hasNext) {
-              rows += iterator.next().copy()
+      val directWrite = conf.getConf(GlutenConfig.OMNI_COLUMNAR_CACHE_DIRECT_WRITE_ENABLED) &&
+        structType.fields.forall(field => OmniPassthroughCopy.supportsScalar(field.dataType))
+      if (directWrite) {
+        input.mapPartitions { batches =>
+          batches.flatMap { batch =>
+            try {
+              // Copy all ranges before advancing the input iterator, which may reuse its vectors.
+              (0 until batch.numRows() by batchSize).map { start =>
+                val count = math.min(batch.numRows() - start, batchSize)
+                OmniColumnarCachedBatch.copyFromBatch(batch, structType, start, count)
+              }
+            } finally {
+              batch.close()
             }
-          } finally {
-            batch.close()
           }
-          OmniColumnarCachedBatch.fromRows(rows.iterator, structType, batchSize)
+        }
+      } else {
+        input.mapPartitions { batches =>
+          batches.flatMap { batch =>
+            val rows = ArrayBuffer[InternalRow]()
+            try {
+              val iterator = batch.rowIterator()
+              while (iterator.hasNext) {
+                rows += iterator.next().copy()
+              }
+            } finally {
+              batch.close()
+            }
+            OmniColumnarCachedBatch.fromRows(rows.iterator, structType, batchSize)
+          }
         }
       }
     }
@@ -246,8 +265,7 @@ class OmniColumnarCachedBatch(
   }
 
   /**
-   * Exposes the cached vectors. The batch is not owned by the caller: `ColumnarBatch.close()`
-   * would release vectors that belong to the cached block, so consumers must not close it.
+   * Exposes a borrowed view. The cached block owns the vectors.
    */
   def toColumnarBatch(columnIndices: Array[Int]): ColumnarBatch = {
     val cached = vectors
@@ -259,7 +277,9 @@ class OmniColumnarCachedBatch(
       } else {
         columnIndices.map(i => cached(i): ColumnVector)
       }
-    new ColumnarBatch(selected, numRows)
+    new ColumnarBatch(selected, numRows) {
+      override def close(): Unit = ()
+    }
   }
 
   def toRows(columnIndices: Array[Int]): Iterator[InternalRow] =
@@ -294,6 +314,19 @@ class OmniColumnarCachedBatch(
 }
 
 private object OmniColumnarCachedBatch {
+  def copyFromBatch(
+      batch: ColumnarBatch,
+      schema: StructType,
+      start: Int,
+      count: Int): CachedBatch = {
+    val columns: Array[WritableColumnVector] =
+      OnHeapColumnVector.allocateColumns(count, schema).map(c => c: WritableColumnVector)
+    columns.indices.foreach { ordinal =>
+      OmniPassthroughCopy.copyScalar(batch.column(ordinal), columns(ordinal), start, count)
+    }
+    new OmniColumnarCachedBatch(schema, columns, count)
+  }
+
   def fromRows(
       rows: Iterator[InternalRow],
       schema: StructType,

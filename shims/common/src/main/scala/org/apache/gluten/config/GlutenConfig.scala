@@ -2710,6 +2710,13 @@ object GlutenConfig {
       .booleanConf
       .createWithDefault(true)
 
+  val OMNI_COLUMNAR_CACHE_DIRECT_WRITE_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.omni.columnarCache.directWrite.enabled")
+      .internal()
+      .doc("Copy scalar columnar input directly into Omni on-heap cached batches.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COLUMNAR_OMNI_MAX_BATCH_SIZE_IN_BYTES = buildConf("spark.gluten.sql.columnar.backend.omni.maxBatchSizeInBytes")
     .internal()
     .intConf

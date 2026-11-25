@@ -117,30 +117,42 @@ public final class OmniPassthroughCopy {
             }
             return;
         }
+        copyScalar(src, dst, 0, rows, parentNulls);
+    }
+
+    /** Copies a range of scalar values into an independent destination starting at row zero. */
+    public static void copyScalar(ColumnVector src, WritableColumnVector dst, int start, int rows) {
+        copyScalar(src, dst, start, rows, null);
+    }
+
+    private static void copyScalar(
+            ColumnVector src, WritableColumnVector dst, int start, int rows, boolean[] parentNulls) {
+        DataType type = src.dataType();
         for (int row = 0; row < rows; row++) {
-            if (parentNulls[row] || src.isNullAt(row) || type instanceof NullType) {
+            int inputRow = start + row;
+            if ((parentNulls != null && parentNulls[row]) || src.isNullAt(inputRow) || type instanceof NullType) {
                 dst.putNull(row);
             } else if (type instanceof BooleanType) {
-                dst.putBoolean(row, src.getBoolean(row));
+                dst.putBoolean(row, src.getBoolean(inputRow));
             } else if (type instanceof ByteType) {
-                dst.putByte(row, src.getByte(row));
+                dst.putByte(row, src.getByte(inputRow));
             } else if (type instanceof ShortType) {
-                dst.putShort(row, src.getShort(row));
+                dst.putShort(row, src.getShort(inputRow));
             } else if (type instanceof IntegerType || type instanceof DateType) {
-                dst.putInt(row, src.getInt(row));
+                dst.putInt(row, src.getInt(inputRow));
             } else if (type instanceof LongType || type instanceof TimestampType) {
-                dst.putLong(row, src.getLong(row));
+                dst.putLong(row, src.getLong(inputRow));
             } else if (type instanceof FloatType) {
-                dst.putFloat(row, src.getFloat(row));
+                dst.putFloat(row, src.getFloat(inputRow));
             } else if (type instanceof DoubleType) {
-                dst.putDouble(row, src.getDouble(row));
+                dst.putDouble(row, src.getDouble(inputRow));
             } else if (type instanceof StringType || type instanceof BinaryType) {
                 byte[] bytes = type instanceof StringType
-                        ? src.getUTF8String(row).getBytes() : src.getBinary(row);
+                        ? src.getUTF8String(inputRow).getBytes() : src.getBinary(inputRow);
                 dst.putByteArray(row, bytes);
             } else if (type instanceof DecimalType) {
                 DecimalType decimal = (DecimalType) type;
-                dst.putDecimal(row, src.getDecimal(row, decimal.precision(), decimal.scale()),
+                dst.putDecimal(row, src.getDecimal(inputRow, decimal.precision(), decimal.scale()),
                         decimal.precision());
             } else {
                 throw new IllegalArgumentException("Unsupported scalar copy type: " + type);
