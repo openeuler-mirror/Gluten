@@ -1293,8 +1293,14 @@ object GlutenConfig {
   val UI_PLAN_JOB_DESCRIPTION_MAX_LENGTH = buildConf("spark.gluten.sql.ui.planJobDescription.maxLength")
     .internal().intConf.createWithDefault(10000)
 
-  val SQL_LOG_ENABLED = buildConf("spark.gluten.sql.log.enable")
-    .internal().booleanConf.createWithDefault(true)
+  val SQL_LOG_ENABLED =
+    buildConf("spark.gluten.sql.log.enable")
+      .internal()
+      .doc(
+        "When true, the SQL text of each statement is logged at parse time. Mirrors the " +
+          "spark.sql.omnimv.log.enable flag of OmniMVExtensionSqlParser.")
+      .booleanConf
+      .createWithDefault(false)
 
   val COLUMNAR_ARROW_UDF_ENABLED =
     buildConf("spark.gluten.sql.columnar.arrowUdf")

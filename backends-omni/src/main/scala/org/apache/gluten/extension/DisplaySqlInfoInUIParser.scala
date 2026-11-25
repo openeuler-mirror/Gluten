@@ -27,7 +27,7 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
 /**
  * The SQL text is only available at the parse phase; by the time the optimizer runs it is already
  * lost. On parsePlan this wrapper does, mirroring OmniMVExtensionSqlParser#parsePlan:
- *  - `spark.gluten.sql.log.enable` (default true): log the SQL text, so production can verify
+ *  - `spark.gluten.sql.log.enable` (default false): log the SQL text, so production can verify
  *    from the driver log that queries reach this parser and inspect what was submitted;
  *  - `spark.gluten.sql.ui.planJobDescription`: set the SQL text as the Spark job description.
  *    SQLExecution.start reads the thread-local `spark.job.description` before the query runs,
