@@ -160,7 +160,7 @@ class OmniHiveFileFormat(fileSinkConf: OmniFileSinkDesc)
                                   path: String,
                                   dataSchema: StructType,
                                   context: TaskAttemptContext): OutputWriter = {
-          new HiveOutputWriter(path, fileSinkConfSer, jobConf.value, dataSchema)
+          new OmniHiveOutputWriter(path, fileSinkConfSer, jobConf.value, dataSchema)
         }
       }
     }
@@ -231,7 +231,7 @@ object OmniHiveFileFormat {
   }
 }
 
-class HiveOutputWriter(
+class OmniHiveOutputWriter(
                         val path: String,
                         fileSinkConf: OmniFileSinkDesc,
                         jobConf: JobConf,
