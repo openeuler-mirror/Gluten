@@ -38,6 +38,7 @@
 #include "compute/OmniBackend.h"
 #include "JniUdf.h"
 #include "shuffle/omni_rss_push_client.h"
+#include "reader/orc/OrcHistoricalTimeZones.h"
 
 using namespace spark;
 using namespace google::protobuf::io;
@@ -664,6 +665,18 @@ JNIEXPORT jobject JNICALL Java_org_apache_gluten_metrics_OmniIteratorMetricsJniW
             longArray[omniruntime::OmniMetrics::kLookupOutputRows], longArray[omniruntime::OmniMetrics::kLookupNumOutputVecBatches],
             longArray[omniruntime::OmniMetrics::kLookupAddInputTime], longArray[omniruntime::OmniMetrics::kLookupGetOutputTime]);
     JNI_FUNC_END(runtimeExceptionClass)
+}
+
+JNIEXPORT void JNICALL Java_org_apache_gluten_init_OmniNativeBackendInitializer_initializeOrcHistoricalTimeZones(
+    JNIEnv *env, jobject, jbyteArray orcTimeZones)
+{
+    JNI_FUNC_START
+        const auto length = env->GetArrayLength(orcTimeZones);
+        std::string zones(length, '\0');
+        env->GetByteArrayRegion(orcTimeZones, 0, length, reinterpret_cast<jbyte *>(zones.data()));
+        CheckException(env);
+        omniruntime::reader::SetOrcHistoricalTimeZones(zones);
+    JNI_FUNC_END_VOID(runtimeExceptionClass)
 }
 
 JNIEXPORT void JNICALL Java_org_apache_gluten_init_OmniNativeBackendInitializer_initialize(JNIEnv *env, jclass,
