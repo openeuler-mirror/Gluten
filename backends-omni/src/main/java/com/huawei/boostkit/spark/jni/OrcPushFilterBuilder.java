@@ -196,7 +196,7 @@ public class OrcPushFilterBuilder {
 
     private void addJulianGregorianInfo(JSONObject job) {
         TimestampUtil instance = TimestampUtil.getInstance();
-        JulianGregorianRebase julianObject = instance.getJulianObject(TimeZone.getDefault().getID());
+        JulianGregorianRebase julianObject = instance.getOrcReadRebase(TimeZone.getDefault().getID());
         if (julianObject == null) {
             return;
         }
