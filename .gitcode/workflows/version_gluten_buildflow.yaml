@@ -1,0 +1,44 @@
+name: Gluten Version BuildFlow
+
+on:
+  workflow_dispatch:
+    inputs:
+      componentVersion:
+        required: false
+        default: '26.3.0.B001'
+        type: string
+      Gluten_branch:
+        required: true
+        default: 'master'
+        type: string
+
+env:
+  docker_img_openeuler2203: swr.cn-north-4.myhuaweicloud.com/cloud_boostkit/openeuler_22.03_lts_sp3:omnioperator_arm_02
+  docker_img_openeuler2403: swr.cn-north-4.myhuaweicloud.com/cloud_boostkit/openeuler_24.03_lts_sp3:omnioperator_arm_02
+
+stages:
+  stage1:
+    name: 全量编译
+    select: selected_by_default
+    jobs:
+      native_reader_openEuler2203_JDK8:
+        name: native reader openEuler22.03 JDK8
+        if: ${{ inputs.Gluten_branch == 'master' }}
+        uses: .gitcode/workflows/version_build_native-reader.yaml
+        with:
+          docker_img: ${{ env.docker_img_openeuler2203 }}
+          module: openEuler22.03_JDK8
+          Gluten_branch: ${{ inputs.Gluten_branch }}
+  stage2:
+    name: Gluten release
+    select: selected_by_default
+    jobs:
+      Gluten_openEuler2203_JDK8:
+        name: gluten openEuler22.03 JDK8
+        uses: .gitcode/workflows/version_build_gluten.yaml
+        with:
+          docker_img: ${{ env.docker_img_openeuler2203 }}
+          module: openEuler22.03_JDK8
+          jdk_version: '8'
+          Gluten_branch: ${{ inputs.Gluten_branch }}
+          componentVersion: ${{ inputs.componentVersion }}

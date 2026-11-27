@@ -1,0 +1,52 @@
+name: Gluten Version Schedule
+
+on:
+  schedule:
+    - cron: '55 22 * * 1-7'
+
+env:
+  docker_img_openeuler2203: swr.cn-north-4.myhuaweicloud.com/cloud_boostkit/openeuler_22.03_lts_sp3:omnioperator_arm_02
+
+stages:
+  stage1:
+    name: native reader
+    select: selected_by_default
+    jobs:
+      native_reader_master:
+        name: native reader master
+        uses: .gitcode/workflows/version_build_native-reader.yaml
+        with:
+          docker_img: ${{ env.docker_img_openeuler2203 }}
+          module: openEuler22.03_JDK8
+          Gluten_branch: master
+  stage2:
+    name: Gluten release
+    select: selected_by_default
+    jobs:
+      gluten_master:
+        name: gluten master
+        uses: .gitcode/workflows/version_build_gluten.yaml
+        with:
+          docker_img: ${{ env.docker_img_openeuler2203 }}
+          module: openEuler22.03_JDK8
+          jdk_version: '8'
+          Gluten_branch: master
+          componentVersion: '26.3.0.B001'
+      gluten_omni_commercial_1230:
+        name: gluten omni_commercial_1230
+        uses: .gitcode/workflows/version_build_gluten.yaml
+        with:
+          docker_img: ${{ env.docker_img_openeuler2203 }}
+          module: openEuler22.03_JDK8
+          jdk_version: '8'
+          Gluten_branch: omni_commercial_1230
+          componentVersion: '26.3.0.B001'
+      gluten_gluten_1.3.0_velox_930:
+        name: gluten gluten_1.3.0_velox_930
+        uses: .gitcode/workflows/version_build_gluten.yaml
+        with:
+          docker_img: ${{ env.docker_img_openeuler2203 }}
+          module: openEuler22.03_JDK8
+          jdk_version: '8'
+          Gluten_branch: gluten_1.3.0_velox_930
+          componentVersion: '26.3.0.B001'

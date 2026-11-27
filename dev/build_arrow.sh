@@ -29,6 +29,7 @@ function prepare_arrow_build() {
   cd arrow_ep
   patch -p1 < $CURRENT_DIR/../ep/build-velox/src/modify_arrow.patch
   patch -p1 < $CURRENT_DIR/../ep/build-velox/src/modify_arrow_dataset_scan_option.patch
+  sed -i 's#<artifactId>apache-rat-plugin</artifactId>#<artifactId>apache-rat-plugin</artifactId>\n        <version>0.13</version>#' java/maven/pom.xml
   popd
 }
 
