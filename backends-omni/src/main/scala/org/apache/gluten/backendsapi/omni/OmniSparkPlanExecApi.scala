@@ -454,6 +454,64 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     }
   }
 
+  override def genArraySortTransformer(
+      substraitExprName: String,
+      argument: ExpressionTransformer,
+      function: ExpressionTransformer,
+      expr: ArraySort): ExpressionTransformer = {
+    val elementType = expr.dataType.elementType
+    if (!isArraySortScalarType(elementType)) {
+      throw new GlutenNotSupportException(s"Unsupported array_sort element type: $elementType")
+    }
+    expr.function match {
+      case lambda @ LambdaFunction(
+            body,
+            Seq(left: NamedLambdaVariable, right: NamedLambdaVariable),
+            false)
+          if left.exprId != right.exprId && left.name != right.name &&
+            left.dataType == elementType && right.dataType == elementType &&
+            body.dataType == IntegerType =>
+        if (body == ArraySort.comparator(left, right)) {
+          GenericExpressionTransformer(substraitExprName, Seq(argument), expr)
+        } else {
+          if (expr.allowNullComparisonResult ||
+              !isArraySortComparatorSupported(body, Set(left.exprId, right.exprId))) {
+            throw new GlutenNotSupportException("Unsupported array_sort comparator")
+          }
+          // Compare through Spark-compatible equality, including NaN == NaN.
+          val comparator = if (body.exists(_.isInstanceOf[EqualNullSafe])) {
+            val normalized = body.transformUp {
+              case EqualNullSafe(l, r) =>
+                If(IsNull(l), IsNull(r), If(IsNull(r), Literal.FalseLiteral, EqualTo(l, r)))
+            }
+            replaceWithExpressionTransformer(lambda.copy(function = normalized), Seq.empty)
+          } else {
+            function
+          }
+          GenericExpressionTransformer(substraitExprName, Seq(argument, comparator), expr)
+        }
+      case _ => throw new GlutenNotSupportException("Invalid array_sort comparator signature")
+    }
+  }
+
+  private def isArraySortScalarType(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
+        StringType | BinaryType | DateType | TimestampType | _: DecimalType => true
+    case _ => false
+  }
+
+  private def isArraySortComparatorSupported(expr: Expression, parameters: Set[ExprId]): Boolean = {
+    isArraySortScalarType(expr.dataType) && (expr match {
+      case variable: NamedLambdaVariable => parameters.contains(variable.exprId)
+      case _: Literal => true
+      case _: EqualTo | _: EqualNullSafe | _: LessThan | _: LessThanOrEqual | _: GreaterThan |
+          _: GreaterThanOrEqual | _: IsNull | _: IsNotNull | _: And | _: Or | _: Not | _: If |
+          _: CaseWhen =>
+        expr.children.forall(isArraySortComparatorSupported(_, parameters))
+      case _ => false
+    })
+  }
+
   override def genArrayExistsTransformer(
       substraitExprName: String,
       argument: ExpressionTransformer,
