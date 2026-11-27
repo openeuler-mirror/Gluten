@@ -16,6 +16,7 @@
  */
 
 #include "SubstraitToOmniExpr.h"
+#include "compute/OmniBackend.h"
 #include "expression/parserhelper.h"
 #include "codegen/func_registry.h"
 #include "codegen/bloom_filter.h"
@@ -196,6 +197,8 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(
     const auto &outputType = SubstraitParser::ParseType(substraitFunc.output_type());
     auto type = omniFunction.first;
     auto funcName = omniFunction.second;
+    const auto *scopeChars = funcName == "parse_url_spark_with_scope"
+        ? &gluten::OmniBackend::sparkUriExtraScopeChars() : nullptr;
     expressions::Operator op = StringToOperator(funcName);
     std::vector<Expr *> args;
     args.reserve(substraitFunc.arguments().size());
@@ -239,6 +242,10 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(
         }
         return new BinaryExpr(op, args[0], args[1], std::move(outputType));
     } else if (type == FUNCTION_OMNI_EXPR_TYPE) {
+        if (scopeChars != nullptr) {
+            // This is a native-only argument from the JVM in the current process.
+            args.emplace_back(new LiteralExpr(new std::string(*scopeChars), VarcharType(scopeChars->size())));
+        }
         if (funcName == "concat") {
             return UnfoldConcatStringFunc(args, outputType);
         }

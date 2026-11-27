@@ -11,6 +11,8 @@ import org.apache.spark.util.SparkShutdownManagerUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,10 +55,22 @@ public final class OmniNativeBackendInitializer {
             MemoryManager.setGlobalMemoryLimit(offHeapSize);
             OmniOperatorFactoryContext.setDefaultNeedCacheValue(conf.getOrElse("spark.gluten.sql.columnar.backend.omni.operator.factory.cache.enabled", () -> true));
             Map<String, String> nativeConfMap = GlutenConfig.getNativeBackendConf(backendName, conf);
+            // Detect URI behavior in this JVM: JDK vendors and updates differ on these characters.
+            String scopeChars = (acceptsUriScopeCharacter('_') ? "_" : "")
+                    + (acceptsUriScopeCharacter('.') ? "." : "");
+            nativeConfMap.put("omni.internal.spark.uri.extraScopeChars", scopeChars);
             initialize(ConfigUtil.serialize(nativeConfMap));
         } catch (Exception e) {
             LOG.error("Failed to call native backend's initialize method", e);
             throw e;
+        }
+    }
+
+    private static boolean acceptsUriScopeCharacter(char c) {
+        try {
+            return new URI("http://[fe80::1%eth" + c + "0]/").getHost() != null;
+        } catch (URISyntaxException e) {
+            return false;
         }
     }
 

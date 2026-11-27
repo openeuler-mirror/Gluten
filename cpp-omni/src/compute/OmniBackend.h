@@ -22,6 +22,7 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <filesystem>
+#include <optional>
 
 #include "util/config/ConfigBase.h"
 
@@ -36,6 +37,7 @@ public:
     ~OmniBackend() {}
 
     static void create(const std::unordered_map<std::string, std::string> &conf);
+    static const std::string &sparkUriExtraScopeChars();
 
 private:
     explicit OmniBackend(const std::unordered_map<std::string, std::string> &conf)
@@ -50,6 +52,7 @@ private:
     static std::unique_ptr<OmniBackend> instance_;
     std::string cachePathPrefix_;
     std::string cacheFilePrefix_;
+    std::optional<std::string> sparkUriExtraScopeChars_;
 
     std::shared_ptr<omniruntime::config::ConfigBase> backendConf_;
 };
