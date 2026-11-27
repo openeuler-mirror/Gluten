@@ -32,6 +32,8 @@ import org.apache.spark.sql.types.ByteType;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.DateType;
+import org.apache.spark.sql.types.DayTimeIntervalType;
+import org.apache.spark.sql.types.YearMonthIntervalType;
 import org.apache.spark.sql.types.Decimal;
 import org.apache.spark.sql.types.DecimalType;
 import org.apache.spark.sql.types.DoubleType;
@@ -291,13 +293,13 @@ public class OmniColumnVector extends WritableColumnVector {
             return dictionaryData;
         }
 
-        if (type instanceof LongType || type instanceof TimestampType) {
+        if (type instanceof DayTimeIntervalType || type instanceof LongType || type instanceof TimestampType) {
             return longDataVec;
         } else if (type instanceof BooleanType || type instanceof NullType) {
             return booleanDataVec;
         } else if (type instanceof ShortType) {
             return shortDataVec;
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             return intDataVec;
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -345,7 +347,7 @@ public class OmniColumnVector extends WritableColumnVector {
         }
         if (vec instanceof DictionaryVec) {
             dictionaryData = (DictionaryVec) vec;
-        } else if (type instanceof LongType || type instanceof TimestampType) {
+        } else if (type instanceof DayTimeIntervalType || type instanceof LongType || type instanceof TimestampType) {
             this.longDataVec = (LongVec) vec;
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -357,7 +359,7 @@ public class OmniColumnVector extends WritableColumnVector {
             this.booleanDataVec = (BooleanVec) vec;
         } else if (type instanceof ShortType) {
             this.shortDataVec = (ShortVec) vec;
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             this.intDataVec = (IntVec) vec;
         } else if (type instanceof DoubleType) {
             this.doubleDataVec = (DoubleVec) vec;
@@ -495,7 +497,7 @@ public class OmniColumnVector extends WritableColumnVector {
             return byteDataVec.hasNull();
         } else if (type instanceof ShortType) {
             return shortDataVec.hasNull();
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             return intDataVec.hasNull();
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -503,7 +505,7 @@ public class OmniColumnVector extends WritableColumnVector {
             } else {
                 return decimal128DataVec.hasNull();
             }
-        } else if (type instanceof LongType
+        } else if (type instanceof DayTimeIntervalType || type instanceof LongType
                 || DecimalType.is64BitDecimalType(type)
                 || type instanceof TimestampType) {
             return longDataVec.hasNull();
@@ -547,7 +549,7 @@ public class OmniColumnVector extends WritableColumnVector {
             byteDataVec.setNull(rowId);
         } else if (type instanceof ShortType) {
             shortDataVec.setNull(rowId);
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             intDataVec.setNull(rowId);
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -555,7 +557,7 @@ public class OmniColumnVector extends WritableColumnVector {
             } else {
                 decimal128DataVec.setNull(rowId);
             }
-        } else if (type instanceof LongType
+        } else if (type instanceof DayTimeIntervalType || type instanceof LongType
                 || DecimalType.is64BitDecimalType(type)
                 || type instanceof TimestampType) {
             longDataVec.setNull(rowId);
@@ -592,7 +594,7 @@ public class OmniColumnVector extends WritableColumnVector {
             byteDataVec.setNulls(rowId, nullValue, 0, count);
         } else if (type instanceof ShortType) {
             shortDataVec.setNulls(rowId, nullValue, 0, count);
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             intDataVec.setNulls(rowId, nullValue, 0, count);
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -600,7 +602,7 @@ public class OmniColumnVector extends WritableColumnVector {
             } else {
                 decimal128DataVec.setNulls(rowId, nullValue, 0, count);
             }
-        } else if (type instanceof LongType
+        } else if (type instanceof DayTimeIntervalType || type instanceof LongType
                 || DecimalType.is64BitDecimalType(type)
                 || type instanceof TimestampType) {
             longDataVec.setNulls(rowId, nullValue, 0, count);
@@ -634,7 +636,7 @@ public class OmniColumnVector extends WritableColumnVector {
             charsTypeDataVec.setNulls(rowId, nullValue, 0, count);
         } else if (type instanceof ShortType) {
             shortDataVec.setNulls(rowId, nullValue, 0, count);
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             intDataVec.setNulls(rowId, nullValue, 0, count);
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -642,7 +644,8 @@ public class OmniColumnVector extends WritableColumnVector {
             } else {
                 decimal128DataVec.setNulls(rowId, nullValue, 0, count);
             }
-        } else if (type instanceof LongType || DecimalType.is64BitDecimalType(type) || type instanceof TimestampType) {
+        } else if (type instanceof DayTimeIntervalType || type instanceof LongType
+                || DecimalType.is64BitDecimalType(type) || type instanceof TimestampType) {
             longDataVec.setNulls(rowId, nullValue, 0, count);
         } else if (type instanceof FloatType) {
             return;
@@ -680,7 +683,7 @@ public class OmniColumnVector extends WritableColumnVector {
             return byteDataVec.isNull(rowId);
         } else if (type instanceof ShortType) {
             return shortDataVec.isNull(rowId);
-        } else if (type instanceof IntegerType) {
+        } else if (type instanceof IntegerType || type instanceof YearMonthIntervalType) {
             return intDataVec.isNull(rowId);
         } else if (type instanceof DecimalType) {
             if (DecimalType.is64BitDecimalType(type)) {
@@ -688,8 +691,8 @@ public class OmniColumnVector extends WritableColumnVector {
             } else {
                 return decimal128DataVec.isNull(rowId);
             }
-        } else if (type instanceof LongType || DecimalType.is64BitDecimalType(type)
-                || type instanceof TimestampType) {
+        } else if (type instanceof DayTimeIntervalType || type instanceof LongType
+                || DecimalType.is64BitDecimalType(type) || type instanceof TimestampType) {
             return longDataVec.isNull(rowId);
         } else if (type instanceof FloatType) {
             return floatDataVec.isNull(rowId);
@@ -1296,6 +1299,8 @@ public class OmniColumnVector extends WritableColumnVector {
             byteDataVec = new ByteVec(newCapacity);
         } else if (type instanceof ShortType) {
             shortDataVec = new ShortVec(newCapacity);
+        } else if (type instanceof YearMonthIntervalType || type instanceof DayTimeIntervalType) {
+            reserveInterval(newCapacity);
         } else if (type instanceof IntegerType) {
             intDataVec = new IntVec(newCapacity);
         } else if (type instanceof DecimalType) {
@@ -1335,6 +1340,19 @@ public class OmniColumnVector extends WritableColumnVector {
             throw new UnsupportedOperationException("reserveInternal is not supported for type:" + type);
         }
         capacity = newCapacity;
+    }
+
+    private void reserveInterval(int newCapacity) {
+        Vec intervalVec = VecFactory.createFlatVec(newCapacity,
+                OmniExpressionAdaptor.sparkTypeToOmniTypeWithComplex(type, Metadata.empty()));
+        if (type instanceof YearMonthIntervalType && intervalVec instanceof IntVec) {
+            intDataVec = (IntVec) intervalVec;
+        } else if (type instanceof DayTimeIntervalType && intervalVec instanceof LongVec) {
+            longDataVec = (LongVec) intervalVec;
+        } else {
+            intervalVec.close();
+            throw new IllegalStateException("Unexpected vector for " + type);
+        }
     }
 
     @Override

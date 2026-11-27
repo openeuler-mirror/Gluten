@@ -16,10 +16,11 @@
  */
 package org.apache.gluten.expression
 
+import org.apache.gluten.backendsapi.BackendsApiManager
 import org.apache.gluten.substrait.expression.{ExpressionBuilder, ExpressionNode}
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, DayTimeIntervalType, YearMonthIntervalType}
 
 import scala.collection.JavaConverters._
 
@@ -92,7 +93,12 @@ object GenericExpressionTransformer {
 case class LiteralTransformer(original: Literal) extends LeafExpressionTransformer {
   override def substraitExprName: String = "literal"
   override def doTransform(args: java.lang.Object): ExpressionNode = {
-    ExpressionBuilder.makeLiteral(original.value, original.dataType, original.nullable)
+    original.dataType match {
+      case _: YearMonthIntervalType | _: DayTimeIntervalType =>
+        BackendsApiManager.getTransformerApiInstance.ansiIntervalLiteralNode(original).getOrElse(
+          ExpressionBuilder.makeLiteral(original.value, original.dataType, original.nullable))
+      case _ => ExpressionBuilder.makeLiteral(original.value, original.dataType, original.nullable)
+    }
   }
 }
 object LiteralTransformer {

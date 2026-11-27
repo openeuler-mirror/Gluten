@@ -636,6 +636,9 @@ PlanNodePtr SubstraitToOmniPlanConverter::ToOmniPlan(const ::substrait::Aggregat
     std::vector<DataTypePtr> nodeOutputTypes;
     DataTypesPtr outputType;
     uint32_t groupByNum = 0;
+#if GLUTEN_OMNI_HAS_PERCENTILE
+    op::PercentileOptionsByMeasure percentileOptions;
+#endif
 
     for (const auto &grouping : aggRel.groupings()) {
         for (const auto &groupingExpr : grouping.grouping_expressions()) {
@@ -660,9 +663,18 @@ PlanNodePtr SubstraitToOmniPlanConverter::ToOmniPlan(const ::substrait::Aggregat
         const auto &aggFunction = measure.measure();
         auto baseFuncName = SubstraitParser::FindOmniFunction(functionMap, aggFunction.function_reference());
         std::vector<substrait::Expression> expressionNodes;
-        for (const auto &arg : aggFunction.arguments()) {
-            auto argValue = arg.value();
-            expressionNodes.emplace_back(argValue);
+        int inputCount = aggFunction.arguments_size();
+#if GLUTEN_OMNI_HAS_PERCENTILE
+        if (baseFuncName.second == "percentile") {
+            OMNI_CHECK(!mixedInputExpected && !mixedOutputEnabled, "Unsupported mixed Spark percentile state");
+            percentileOptions.emplace(aggFuncTypes.size(), SubstraitParser::ParsePercentileOptions(aggFunction));
+            inputCount = SubstraitParser::PercentileInputCount(aggFunction);
+        }
+#else
+        OMNI_CHECK(baseFuncName.second != "percentile", "OmniOperator SDK does not support Spark percentile");
+#endif
+        for (int i = 0; i < inputCount; ++i) {
+            expressionNodes.emplace_back(aggFunction.arguments(i).value());
         }
         const auto &mode = aggFunction.phase();
 
@@ -729,9 +741,14 @@ PlanNodePtr SubstraitToOmniPlanConverter::ToOmniPlan(const ::substrait::Aggregat
     int aggFunIndex = 0;
     for (const auto &measure : aggRel.measures()) {
         const auto &aggFunction = measure.measure();
-        for (const auto &arg : aggFunction.arguments()) {
-            auto argValue = arg.value();
-            auto tempExpr = exprConverter->ToOmniExpr(argValue, sourceDataTypes);
+        int inputCount = aggFunction.arguments_size();
+#if GLUTEN_OMNI_HAS_PERCENTILE
+        if (percentileOptions.count(aggFunIndex) != 0) {
+            inputCount = SubstraitParser::PercentileInputCount(aggFunction);
+        }
+#endif
+        for (int i = 0; i < inputCount; ++i) {
+            auto tempExpr = exprConverter->ToOmniExpr(aggFunction.arguments(i).value(), sourceDataTypes);
             aggsKeys[aggFunIndex].emplace_back(tempExpr);
         }
         aggFunIndex++;
@@ -747,7 +764,12 @@ PlanNodePtr SubstraitToOmniPlanConverter::ToOmniPlan(const ::substrait::Aggregat
     outputType = std::make_shared<DataTypes>(std::move(nodeOutputTypes));
     auto aggregationNode = std::make_shared<AggregationNode>(NextPlanNodeId(), groupingExprs, groupByNum, aggsKeys,
         sourceDataTypes, outPutDataTypes, aggFuncTypes, aggFilterExprs, maskColumns, inputRaws, outputPartial,
-        isStatisticalAggregate, outputType, childNode, aggStep, mixedInputExpected, mixedOutputEnabled, aggUdafNames);
+        isStatisticalAggregate, outputType, childNode, aggStep, mixedInputExpected, mixedOutputEnabled,
+#if GLUTEN_OMNI_HAS_PERCENTILE
+        aggUdafNames, percentileOptions);
+#else
+        aggUdafNames);
+#endif
     if (expandPlanNode) {
         if (auto expandNode = std::dynamic_pointer_cast<const ExpandNode>(expandPlanNode)) {
             return std::make_shared<GroupingNode>(NextPlanNodeId(), expandNode, aggregationNode);

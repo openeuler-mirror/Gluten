@@ -60,6 +60,83 @@ type::DataTypePtr SubstraitParser::ParseKStructType(const ::substrait::Type &sub
     return std::make_shared<type::RowType>(std::move(types), std::move(names));
 }
 
+#if GLUTEN_OMNI_HAS_PERCENTILE
+int SubstraitParser::PercentileInputCount(const ::substrait::AggregateFunction &function)
+{
+    switch (function.phase()) {
+        case ::substrait::AGGREGATION_PHASE_INITIAL_TO_INTERMEDIATE:
+        case ::substrait::AGGREGATION_PHASE_INITIAL_TO_RESULT:
+            return 2;
+        case ::substrait::AGGREGATION_PHASE_INTERMEDIATE_TO_INTERMEDIATE:
+        case ::substrait::AGGREGATION_PHASE_INTERMEDIATE_TO_RESULT:
+            return 1;
+        default:
+            OMNI_FAIL("Invalid Spark percentile aggregation phase");
+    }
+}
+
+op::PercentileOptions SubstraitParser::ParsePercentileOptions(const ::substrait::AggregateFunction &function)
+{
+    const int inputs = PercentileInputCount(function);
+    OMNI_CHECK(function.arguments_size() == inputs + 3, "Invalid Spark percentile argument count");
+    for (int i = 0; i < inputs; ++i) {
+        OMNI_CHECK(function.arguments(i).has_value(), "Expected Spark percentile input expression");
+    }
+    const auto &value = function.arguments(inputs);
+    const auto &p = function.arguments(inputs + 1);
+    const auto &reverse = function.arguments(inputs + 2);
+    OMNI_CHECK(value.has_type() && p.has_value() && p.value().has_literal() &&
+        reverse.has_value() && reverse.value().has_literal() && reverse.value().literal().has_boolean(),
+        "Invalid Spark percentile measure metadata");
+
+    op::PercentileOptions options;
+    options.valueType = ParseType(value.type());
+    const auto kind = options.valueType->GetId();
+    switch (kind) {
+        case type::OMNI_BYTE: case type::OMNI_SHORT: case type::OMNI_INT: case type::OMNI_LONG:
+        case type::OMNI_FLOAT: case type::OMNI_DOUBLE: case type::OMNI_DECIMAL64: case type::OMNI_DECIMAL128:
+        case type::OMNI_INTERVAL_MONTHS: case type::OMNI_INTERVAL_DAY_TIME:
+            break;
+        default:
+            OMNI_FAIL("Unsupported Spark percentile value type");
+    }
+    options.reverse = reverse.value().literal().boolean();
+    const auto &points = p.value().literal();
+    options.returnArray = points.has_list();
+    if (options.returnArray) {
+        for (const auto &point : points.list().values()) {
+            OMNI_CHECK(point.has_fp64(), "Invalid Spark percentile array element");
+            options.percentages.push_back(point.fp64());
+        }
+    } else {
+        OMNI_CHECK(points.has_fp64(), "Invalid Spark percentile parameter");
+        options.percentages.push_back(points.fp64());
+    }
+    for (double point : options.percentages) {
+        OMNI_CHECK(!(point < 0.0 || point > 1.0), "Spark percentile parameter is out of range");
+    }
+    const bool partial = function.phase() == ::substrait::AGGREGATION_PHASE_INITIAL_TO_INTERMEDIATE ||
+        function.phase() == ::substrait::AGGREGATION_PHASE_INTERMEDIATE_TO_INTERMEDIATE;
+    const auto &output = function.output_type();
+    if (partial) {
+        OMNI_CHECK(output.has_struct_() && output.struct_().types_size() == 1 &&
+            output.struct_().types(0).has_binary(), "Invalid Spark percentile buffer output");
+    } else {
+        const auto result = ParseType(output);
+        const auto expected = kind == type::OMNI_INTERVAL_MONTHS || kind == type::OMNI_INTERVAL_DAY_TIME
+            ? kind : type::OMNI_DOUBLE;
+        if (options.returnArray) {
+            OMNI_CHECK(result->GetId() == type::OMNI_ARRAY &&
+                static_cast<const type::ArrayType &>(*result).ElementType()->GetId() == expected,
+                "Invalid Spark percentile array output");
+        } else {
+            OMNI_CHECK(result->GetId() == expected, "Invalid Spark percentile scalar output");
+        }
+    }
+    return options;
+}
+#endif
+
 type::DataTypePtr SubstraitParser::ParseType(const ::substrait::Type &substraitType, bool asLowerCase, bool isNest)
 {
     switch (substraitType.kind_case()) {
@@ -80,6 +157,10 @@ type::DataTypePtr SubstraitParser::ParseType(const ::substrait::Type &substraitT
             return type::FloatType();
         case ::substrait::Type::KindCase::kString:
             return type::VarcharType();
+        case ::substrait::Type::KindCase::kIntervalYear:
+            return std::make_shared<type::IntervalMonthsDataType>();
+        case ::substrait::Type::KindCase::kIntervalDay:
+            return std::make_shared<type::IntervalDayTimeDataType>();
         case ::substrait::Type::KindCase::kDate:
             return type::Date32Type();
         case ::substrait::Type::KindCase::kTimestamp:
@@ -497,6 +578,10 @@ op::FunctionType SubstraitParser::ParseFunctionType(
         return op::OMNI_AGGREGATION_TYPE_SKEWNESS;
     } else if (funcName == "kurtosis") {
         return op::OMNI_AGGREGATION_TYPE_KURTOSIS;
+#if GLUTEN_OMNI_HAS_PERCENTILE
+    } else if (funcName == "percentile") {
+        return op::OMNI_AGGREGATION_TYPE_PERCENTILE;
+#endif
     } else if (funcName == "approx_percentile") {
         return op::OMNI_AGGREGATION_TYPE_APPROX_PERCENTILE;
     } else {
@@ -782,6 +867,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"make_date", {FUNCTION_OMNI_EXPR_TYPE, "make_date"}},
     {"make_timestamp", {FUNCTION_OMNI_EXPR_TYPE, "make_timestamp"}},
     {"last_day", {FUNCTION_OMNI_EXPR_TYPE, "last_day"}},
+    {"percentile", {FUNCTION_OMNI_EXPR_TYPE, "percentile"}},
     {"approx_percentile", {FUNCTION_OMNI_EXPR_TYPE, "approx_percentile"}},
     {"str_to_map", {FUNCTION_OMNI_EXPR_TYPE, "str_to_map"}},
     {"map_entries", {FUNCTION_OMNI_EXPR_TYPE, "map_entries"}},

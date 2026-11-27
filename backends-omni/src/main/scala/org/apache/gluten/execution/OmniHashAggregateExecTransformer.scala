@@ -18,7 +18,7 @@ package org.apache.gluten.execution
 
 import com.google.protobuf.StringValue
 import org.apache.gluten.backendsapi.BackendsApiManager
-import org.apache.gluten.expression.{OmniExpressionAdaptor, OmniRegrMeasureBuilder}
+import org.apache.gluten.expression.{OmniExpressionAdaptor, OmniIntervalTypeSupport, OmniRegrMeasureBuilder}
 import org.apache.gluten.expression.OmniExpressionAdaptor.{sparkTypeToOmniTypeWithComplex, toOmniAggFunType}
 import org.apache.gluten.expression.aggregate.{OmniHLLAdapter,OmniCollectSet, OmniCollectList}
 import org.apache.gluten.expression.{AggregateFunctionsBuilder, ConverterUtils, ExpressionConverter}
@@ -153,6 +153,7 @@ abstract class HashAggregateExecTransformer(
       classOf[BitAndAgg], classOf[BitOrAgg], classOf[BitXorAgg], classOf[OmniHLLAdapter],
       classOf[Corr], classOf[CovPopulation], classOf[CovSample], classOf[CollectSet], classOf[OmniCollectSet],
       classOf[CollectList], classOf[OmniCollectList], classOf[Skewness], classOf[Kurtosis], classOf[ApproximatePercentile],
+      classOf[Percentile],
       classOf[RegrReplacement],
       classOf[RegrCount], classOf[RegrSlope], classOf[RegrIntercept], classOf[RegrR2],
       classOf[RegrSXY],
@@ -160,7 +161,7 @@ abstract class HashAggregateExecTransformer(
 
     var completeOnlySupported = Set(
       classOf[Sum], classOf[Min], classOf[Max], classOf[Count],
-      classOf[Average], classOf[First], classOf[Last], classOf[ApproximatePercentile],
+      classOf[Average], classOf[First], classOf[Last], classOf[ApproximatePercentile], classOf[Percentile],
     )
 
     val supported = mode match {
@@ -184,6 +185,7 @@ abstract class HashAggregateExecTransformer(
     if (supported.exists(_.isInstance(agg.aggregateFunction)) ||
       SparkShimLoader.getSparkShims.isTrySum(agg.aggregateFunction)) {
       agg.aggregateFunction match {
+        case p: Percentile => OmniPercentileMeasureBuilder.supports(p)
         case ap: ApproximatePercentile =>
           if (!OmniExpressionAdaptor.isApproxPercentileValueTypeSupportedByOmni(ap.children.head)) {
             false
@@ -207,7 +209,13 @@ abstract class HashAggregateExecTransformer(
     }
   }
 
+  protected def hasPercentile: Boolean = aggregateExpressions.exists(
+    _.aggregateFunction.isInstanceOf[Percentile])
+
   override protected def doValidateInternal(): ValidationResult = {
+    if (hasPercentile && (mixedInputExpected || mixedOutputEnabled)) {
+      return ValidationResult.failed("Spark percentile does not support Omni mixed-state transport")
+    }
     val substraitContext = new SubstraitContext
     val operatorId = substraitContext.nextOperatorId(this.nodeName)
     val aggParams = new AggregationParams
@@ -217,7 +225,8 @@ abstract class HashAggregateExecTransformer(
       var info = ""
       input.map(_.dataType).foreach {
         dataType =>
-          if (BackendsApiManager.getValidatorApiInstance.doSchemaValidate(dataType).isDefined) {
+          if (!(hasPercentile && OmniIntervalTypeSupport.isIntervalResult(dataType)) &&
+            BackendsApiManager.getValidatorApiInstance.doSchemaValidate(dataType).isDefined) {
             info += s"Unsupported expr source datatype: $dataType \n"
           }
       }
@@ -233,7 +242,8 @@ abstract class HashAggregateExecTransformer(
       return inputValidateResult
     }
 
-    val unsupportedAggExprs = aggregateAttributes.filterNot(attr => checkType(attr.dataType))
+    val unsupportedAggExprs = aggregateAttributes.filterNot(attr =>
+      checkType(attr.dataType) || (hasPercentile && OmniIntervalTypeSupport.isIntervalResult(attr.dataType)))
     if (unsupportedAggExprs.nonEmpty) {
       return ValidationResult.failed(
         "Found unsupported data type in aggregation expression: " +
@@ -353,50 +363,56 @@ abstract class HashAggregateExecTransformer(
           aggFilterList.add(null)
         }
         val aggregateFunc = aggExpr.aggregateFunction
-        val regrOverride = OmniRegrMeasureBuilder.getRegrReplacementOverride(aggregateFunc)
-        val childrenNodes = aggExpr.mode match {
-          case Partial | Complete =>
-            regrOverride match {
-              case Some((_, Some(partialExprs))) =>
-                partialExprs.toList.map(
-                  expr =>
-                    ExpressionConverter
-                      .replaceWithExpressionTransformer(expr, originalInputAttributes)
-                      .doTransform(args))
-              case _ =>
-                if (aggregateFunc.isInstanceOf[RegrReplacement]) {
-                  val valueExpr =
-                    OmniRegrMeasureBuilder.extractRegrReplacementPartialValueExpr(
-                      aggregateFunc.children.head)
-                  List(
-                    ExpressionConverter
-                      .replaceWithExpressionTransformer(valueExpr, originalInputAttributes)
-                      .doTransform(args))
-                } else {
-                  aggregateFunc.children.toList.map(
-                    expr =>
-                      ExpressionConverter
-                        .replaceWithExpressionTransformer(expr, originalInputAttributes)
-                        .doTransform(args))
+        aggregateFunc match {
+          case p: Percentile =>
+            aggregateFunctionList.add(OmniPercentileMeasureBuilder.build(
+              args, p, aggExpr.mode, modeToKeyWord(aggExpr.mode), originalInputAttributes))
+          case _ =>
+            val regrOverride = OmniRegrMeasureBuilder.getRegrReplacementOverride(aggregateFunc)
+            val childrenNodes = aggExpr.mode match {
+              case Partial | Complete =>
+                regrOverride match {
+                  case Some((_, Some(partialExprs))) =>
+                    partialExprs.toList.map(
+                      expr =>
+                        ExpressionConverter
+                          .replaceWithExpressionTransformer(expr, originalInputAttributes)
+                          .doTransform(args))
+                  case _ =>
+                    if (aggregateFunc.isInstanceOf[RegrReplacement]) {
+                      val valueExpr =
+                        OmniRegrMeasureBuilder.extractRegrReplacementPartialValueExpr(
+                          aggregateFunc.children.head)
+                      List(
+                        ExpressionConverter
+                          .replaceWithExpressionTransformer(valueExpr, originalInputAttributes)
+                          .doTransform(args))
+                    } else {
+                      aggregateFunc.children.toList.map(
+                        expr =>
+                          ExpressionConverter
+                            .replaceWithExpressionTransformer(expr, originalInputAttributes)
+                            .doTransform(args))
+                    }
                 }
+              case PartialMerge | Final =>
+                aggregateFunc.inputAggBufferAttributes.toList.map(
+                  attr => {
+                    ExpressionConverter
+                      .replaceWithExpressionTransformer(attr, originalInputAttributes)
+                      .doTransform(args)
+                  })
+              case other =>
+                throw new UnsupportedOperationException(s"$other not supported.")
             }
-          case PartialMerge | Final =>
-            aggregateFunc.inputAggBufferAttributes.toList.map(
-              attr => {
-                ExpressionConverter
-                  .replaceWithExpressionTransformer(attr, originalInputAttributes)
-                  .doTransform(args)
-              })
-          case other =>
-            throw new UnsupportedOperationException(s"$other not supported.")
+            addFunctionNode(
+              args,
+              aggregateFunc,
+              childrenNodes.asJava,
+              aggExpr.mode,
+              aggregateFunctionList,
+              regrOverride.map { case (name, _) => name })
         }
-        addFunctionNode(
-          args,
-          aggregateFunc,
-          childrenNodes.asJava,
-          aggExpr.mode,
-          aggregateFunctionList,
-          regrOverride.map { case (name, _) => name })
       })
 
     val extensionNode = getAdvancedExtension(validation, originalInputAttributes)
@@ -463,7 +479,7 @@ case class OmniAdaptiveHashAggregateExecTransformer(
 
   override def withMixedOutputEnabled(enabled: Boolean): HashAggregateExecBaseTransformer = {
     if (!enabled) { return this }
-    val shouldEnable = HashAggEligibility.isMixedStorageEnabled &&
+    val shouldEnable = !hasPercentile && HashAggEligibility.isMixedStorageEnabled &&
       aggregateExpressions.forall(p => p.mode == Partial || p.mode == PartialMerge) &&
       !groupingExpressions.exists(_.dataType.isInstanceOf[MapType]) &&
       !HashAggEligibility.isAggInputAlreadyDistributedWithAggKeys(this)
@@ -512,7 +528,7 @@ case class OmniHashAggregateExecTransformer(
 
   override def withMixedOutputEnabled(enabled: Boolean): HashAggregateExecBaseTransformer = {
     if (!enabled) { return this }
-    val shouldEnable = HashAggEligibility.isMixedStorageEnabled &&
+    val shouldEnable = !hasPercentile && HashAggEligibility.isMixedStorageEnabled &&
       aggregateExpressions.forall(p => p.mode == Partial || p.mode == PartialMerge) &&
       !groupingExpressions.exists(_.dataType.isInstanceOf[MapType]) &&
       !HashAggEligibility.isAggInputAlreadyDistributedWithAggKeys(this)

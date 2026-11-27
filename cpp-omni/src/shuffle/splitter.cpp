@@ -205,6 +205,7 @@ int Splitter::SplitFixedWidthValueBuffer(VectorBatch& vb) {
                     memcpy(constValueBytes, &v, sizeof(v));
                     break;
                 }
+                case OMNI_INTERVAL_MONTHS:
                 case OMNI_INT:
                 case OMNI_DATE32: {
                     auto v = reinterpret_cast<ConstVector<int32_t> *>(vb.Get(col_idx_vb))->GetConstValue();
@@ -216,6 +217,7 @@ int Splitter::SplitFixedWidthValueBuffer(VectorBatch& vb) {
                     memcpy(constValueBytes, &v, sizeof(v));
                     break;
                 }
+                case OMNI_INTERVAL_DAY_TIME:
                 case OMNI_LONG:
                 case OMNI_TIMESTAMP:
                 case OMNI_DATE64:
@@ -503,6 +505,7 @@ void Splitter::SerializeColumn(BaseVector *vector, std::vector<uint32_t> row_ids
             SerializeFlatVector<uint16_t>(vector, row_ids, vec, dataType);
             break;
         }
+        case OMNI_INTERVAL_MONTHS:
         case OMNI_INT:
         case OMNI_DATE32: {
             SerializeFlatVector<uint32_t>(vector, row_ids, vec, dataType);
@@ -516,6 +519,7 @@ void Splitter::SerializeColumn(BaseVector *vector, std::vector<uint32_t> row_ids
             SerializeFlatVector<double>(vector, row_ids, vec, dataType);
             break;
         }
+        case OMNI_INTERVAL_DAY_TIME:
         case OMNI_LONG:
         case OMNI_TIMESTAMP:
         case OMNI_DATE64:
@@ -626,6 +630,7 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
                 fillRow(static_cast<Vector<DictionaryContainer<int16_t>> *>(vector));
                 break;
             }
+            case OMNI_INTERVAL_MONTHS:
             case OMNI_INT:
             case OMNI_DATE32: {
                 fillRow(static_cast<Vector<DictionaryContainer<int32_t>> *>(vector));
@@ -639,6 +644,7 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
                 fillRow(static_cast<Vector<DictionaryContainer<double>> *>(vector));
                 break;
             }
+            case OMNI_INTERVAL_DAY_TIME:
             case OMNI_LONG:
             case OMNI_TIMESTAMP:
             case OMNI_DATE64:
@@ -1302,10 +1308,16 @@ void Splitter::ToSplitterTypeId(int num_cols)
                 CastOmniToShuffleType(OMNI_SHORT, SHUFFLE_2BYTE);
                 break;
             }
+            case OMNI_INTERVAL_MONTHS:
+                CastOmniToShuffleType(OMNI_INTERVAL_MONTHS, SHUFFLE_4BYTE);
+                break;
             case OMNI_INT: {
                 CastOmniToShuffleType(OMNI_INT, SHUFFLE_4BYTE);
                 break;
             }
+            case OMNI_INTERVAL_DAY_TIME:
+                CastOmniToShuffleType(OMNI_INTERVAL_DAY_TIME, SHUFFLE_8BYTE);
+                break;
             case OMNI_LONG: {
                 CastOmniToShuffleType(OMNI_LONG, SHUFFLE_8BYTE);
                 break;
@@ -1649,6 +1661,10 @@ std::shared_ptr<omniruntime::type::DataType> Splitter::ProtoTypeToOmniType(const
     auto omniTypeId = static_cast<omniruntime::type::DataTypeId>(protoType.typeid_());
 
     switch (omniTypeId) {
+        case OMNI_INTERVAL_MONTHS:
+            return std::make_shared<IntervalMonthsDataType>();
+        case OMNI_INTERVAL_DAY_TIME:
+            return std::make_shared<IntervalDayTimeDataType>();
         case OMNI_INT:
             return IntDataType::Instance();
         case OMNI_LONG:

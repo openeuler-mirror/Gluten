@@ -120,7 +120,10 @@ case class OmniMixedStoragePrepRule(session: SparkSession) extends Rule[SparkPla
     case agg: BaseAggregateExec if MixedStorageTags.isDecided(agg) =>
       // Already decided, skip entirely
     case agg: BaseAggregateExec
-        if isIntermediateAgg(agg) && !isRollupOptimizationCandidate(agg) &&
+        if isIntermediateAgg(agg) &&
+          !agg.aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[
+            org.apache.spark.sql.catalyst.expressions.aggregate.Percentile]) &&
+          !isRollupOptimizationCandidate(agg) &&
           !hasUnsupportedComplexTypeKeys(agg) &&
           agg.groupingExpressions.size >= GlutenConfig.get.mixedStorageMinKeys =>
       MixedStorageTags.setMixedOutput(agg, true)

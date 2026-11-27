@@ -35,6 +35,8 @@ import nova.hetu.omniruntime.vector.VarcharVec;
 import nova.hetu.omniruntime.vector.FloatVec;
 import nova.hetu.omniruntime.vector.ByteVec;
 import nova.hetu.omniruntime.vector.Vec;
+import nova.hetu.omniruntime.vector.VecEncoding;
+import nova.hetu.omniruntime.vector.VecFactory;
 import nova.hetu.omniruntime.vector.ComplexVec;
 import nova.hetu.omniruntime.vector.ArrayVec;
 import nova.hetu.omniruntime.vector.MapVec;
@@ -129,6 +131,16 @@ public class ShuffleDataSerializer {
         Vec vec;
         DataType type;
         switch (DataTypeId.fromValue(typeId)) {
+            case OMNI_INTERVAL_MONTHS:
+                type = DataTypes.createYearMonthIntervalType();
+                vec = VecFactory.create(vecNativeId, VecEncoding.OMNI_VEC_ENCODING_FLAT,
+                        new nova.hetu.omniruntime.type.DataType(DataTypeId.OMNI_INTERVAL_MONTHS));
+                break;
+            case OMNI_INTERVAL_DAY_TIME:
+                type = DataTypes.createDayTimeIntervalType();
+                vec = VecFactory.create(vecNativeId, VecEncoding.OMNI_VEC_ENCODING_FLAT,
+                        new nova.hetu.omniruntime.type.DataType(DataTypeId.OMNI_INTERVAL_DAY_TIME));
+                break;
             case OMNI_INT:
                 type = DataTypes.IntegerType;
                 vec = new IntVec(vecNativeId);
@@ -218,8 +230,6 @@ public class ShuffleDataSerializer {
                 break;
             case OMNI_TIME32:
             case OMNI_TIME64:
-            case OMNI_INTERVAL_DAY_TIME:
-            case OMNI_INTERVAL_MONTHS:
             default:
                 throw new IllegalStateException("Unexpected value: " + typeId);
         }
@@ -236,6 +246,10 @@ public class ShuffleDataSerializer {
 
         DataTypeId dataTypeId = omniDataType.getId();
         switch (dataTypeId) {
+            case OMNI_INTERVAL_MONTHS:
+                return DataTypes.createYearMonthIntervalType();
+            case OMNI_INTERVAL_DAY_TIME:
+                return DataTypes.createDayTimeIntervalType();
             case OMNI_INT:
                 return DataTypes.IntegerType;
             case OMNI_DATE32:

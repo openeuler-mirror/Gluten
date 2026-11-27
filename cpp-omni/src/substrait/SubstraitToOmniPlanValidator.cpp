@@ -287,6 +287,11 @@ bool SubstraitToOmniPlanValidator::IsAllowedCast(const DataTypePtr &fromType, co
 {
     auto fromTypeId = fromType->GetId();
     auto toTypeId = toType->GetId();
+    if (fromTypeId == OMNI_INTERVAL_MONTHS || fromTypeId == OMNI_INTERVAL_DAY_TIME ||
+        toTypeId == OMNI_INTERVAL_MONTHS || toTypeId == OMNI_INTERVAL_DAY_TIME) {
+        // The native type retains the interval family, not the Catalyst start/end fields.
+        return false;
+    }
     switch (toTypeId) {
         case OMNI_BOOLEAN:
         case OMNI_BYTE:
@@ -1180,13 +1185,38 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::AggregateRel &agg
 
         // Validate arg expression
         const auto &aggFunction = smea.measure();
-        for (const auto &arg : aggFunction.arguments()) {
-            const auto& argValue = arg.value();
+        const bool isPercentile = exprConverter_->IsPercentileMeasure(aggFunction);
+        auto inputCount = aggFunction.arguments_size();
+#if GLUTEN_OMNI_HAS_PERCENTILE
+        op::PercentileOptions percentile;
+        if (isPercentile) {
+            percentile = SubstraitParser::ParsePercentileOptions(aggFunction);
+            inputCount = SubstraitParser::PercentileInputCount(aggFunction);
+        }
+#else
+        if (isPercentile) {
+            LOG_VALIDATION_MSG("OmniOperator SDK does not support Spark percentile");
+            return false;
+        }
+#endif
+        for (int i = 0; i < inputCount; ++i) {
+            const auto &argValue = aggFunction.arguments(i).value();
             if (!ValidateExpression(argValue, rowType)) {
                 LOG_VALIDATION_MSG("substrait aggFunExpression validation fail!");
                 return false;
             }
             auto omniExpr = exprConverter_->ToOmniExpr(argValue, rowType);
+#if GLUTEN_OMNI_HAS_PERCENTILE
+            if (isPercentile) {
+                const auto expected = inputCount == 1 ? OMNI_VARBINARY
+                    : (i == 0 ? percentile.valueType->GetId() : OMNI_LONG);
+                if (omniExpr->GetReturnType()->GetId() != expected ||
+                    (inputCount == 2 && i == 0 && !(*omniExpr->GetReturnType() == *percentile.valueType))) {
+                    LOG_VALIDATION_MSG("Invalid Spark percentile input type");
+                    return false;
+                }
+            }
+#endif
             if (dynamic_cast<const LiteralExpr *>(omniExpr) != nullptr ||
                 dynamic_cast<const FieldExpr *>(omniExpr) != nullptr) {
                 continue;

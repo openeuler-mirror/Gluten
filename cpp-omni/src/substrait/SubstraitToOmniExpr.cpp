@@ -449,6 +449,19 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             return new LiteralExpr(substraitLit.date(), Date32Type());
         case ::substrait::Expression_Literal::LiteralTypeCase::kTimestamp:
             return new LiteralExpr(substraitLit.timestamp(), TimestampType());
+        case ::substrait::Expression_Literal::LiteralTypeCase::kIntervalYearToMonth: {
+            const auto &interval = substraitLit.interval_year_to_month();
+            const int64_t months = static_cast<int64_t>(interval.years()) * 12 + interval.months();
+            OMNI_CHECK(months >= INT32_MIN && months <= INT32_MAX, "Spark year-month interval overflow");
+            return new LiteralExpr(static_cast<int32_t>(months), std::make_shared<type::IntervalMonthsDataType>());
+        }
+        case ::substrait::Expression_Literal::LiteralTypeCase::kIntervalDayToSecond: {
+            const auto &interval = substraitLit.interval_day_to_second();
+            const auto micros = (static_cast<type::int128_t>(interval.days()) * 86400 + interval.seconds()) *
+                1000000 + interval.microseconds();
+            OMNI_CHECK(micros >= INT64_MIN && micros <= INT64_MAX, "Spark day-time interval overflow");
+            return new LiteralExpr(static_cast<int64_t>(micros), std::make_shared<type::IntervalDayTimeDataType>());
+        }
         case ::substrait::Expression_Literal::LiteralTypeCase::kString: {
             auto *stringVal = new std::string(substraitLit.string());
             return new LiteralExpr(stringVal, VarcharType(stringVal->length()));
@@ -482,6 +495,10 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
                 auto precision = std::dynamic_pointer_cast<DecimalDataType>(dataType)->GetPrecision();
                 auto scale = std::dynamic_pointer_cast<DecimalDataType>(dataType)->GetScale();
                 expr = ParserHelper::GetDefaultValueForType(dataType->GetId(), precision, scale);
+            } else if (dataType->GetId() == OMNI_INTERVAL_MONTHS) {
+                expr = new LiteralExpr(int32_t{0}, dataType);
+            } else if (dataType->GetId() == OMNI_INTERVAL_DAY_TIME) {
+                expr = new LiteralExpr(int64_t{0}, dataType);
             } else if (dataType->GetId() == OMNI_ROW || dataType->GetId() == OMNI_ARRAY || dataType->GetId() == OMNI_MAP) {
                 expr = ParserHelper::GetDefaultValueForComplexType(dataType);
             } else {

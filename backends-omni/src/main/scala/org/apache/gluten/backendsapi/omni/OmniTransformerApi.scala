@@ -18,14 +18,15 @@ package org.apache.gluten.backendsapi.omni
 
 import org.apache.gluten.backendsapi.{BackendsApiManager, TransformerApi}
 import org.apache.gluten.execution.WriteFilesExecTransformer
-import org.apache.gluten.expression.ConverterUtils
+import org.apache.gluten.expression.{ConverterUtils, OmniIntervalTypeSupport}
+import org.apache.gluten.substrait.`type`.TypeNode
 import org.apache.gluten.substrait.expression.{ExpressionBuilder, ExpressionNode}
 import org.apache.gluten.utils.InputPartitionsUtil
 import org.apache.gluten.runtime.OmniRuntimes
 import org.apache.gluten.vectorized.OmniPlanEvaluatorJniWrapper
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, PartitionDirectory}
 import org.apache.spark.sql.sources.DataSourceRegister
@@ -37,6 +38,12 @@ import com.google.protobuf
 import com.google.protobuf.{Any, Message, StringValue}
 
 class OmniTransformerApi extends TransformerApi with Logging {
+
+  override def ansiIntervalTypeNode(dataType: DataType, nullable: Boolean): Option[TypeNode] =
+    Some(OmniIntervalTypeSupport.typeNode(dataType, nullable))
+
+  override def ansiIntervalLiteralNode(literal: Literal): Option[ExpressionNode] =
+    Some(OmniIntervalTypeSupport.literalNode(literal))
 
   /** Generate Seq[InputPartition] for FileSourceScanExecTransformer. */
   override def genInputPartitionSeq(
