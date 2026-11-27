@@ -41,7 +41,7 @@ import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.{GenShuffleWriterParameters, GlutenShuffleWriterWrapper, OmniColumnarBatchSerializer, OmniColumnarShuffleWriter, OmniShuffleUtil}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, ArrayFilter, ArrayForAll, ArrayTransform, Attribute, AttributeReference, BloomFilterMightContain, Cast, DateDiff, ElementAt, Expression, FromUnixTime, Generator, GetMapValue, GetStructField, HashExpression, IsNotNull, LambdaFunction, Like, MapFilter, Md5, NamedExpression, PosExplode, PythonUDF, SortOrder, UnixTimestamp, Uuid}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, ArrayFilter, ArrayForAll, ArrayTransform, Attribute, BloomFilterMightContain, Cast, DateDiff, ElementAt, Expression, FromUnixTime, Generator, GetMapValue, GetStructField, HashExpression, IsNotNull, LambdaFunction, Like, MapFilter, Md5, NamedExpression, PosExplode, PythonUDF, SortOrder, UnixTimestamp, Uuid}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, ApproximatePercentile, CollectList, CollectSet, BloomFilterAggregate, MaxBy, MinBy, BitAndAgg, BitOrAgg, BitXorAgg, Skewness, Kurtosis, RegrCount, RegrSlope, RegrIntercept, RegrR2, RegrSXY, RegrReplacement}
 import org.apache.spark.sql.catalyst.optimizer.BuildSide
 import org.apache.spark.sql.catalyst.plans.JoinType
@@ -53,7 +53,7 @@ import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ShuffleEx
 import org.apache.spark.sql.execution.joins.BuildSideRelation
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.window.WindowGroupLimitMode
-import org.apache.spark.sql.types.{BinaryType, StringType, StructType}
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
@@ -222,28 +222,11 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       expr: Expression,
       attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = expr match {
     case md5: Md5 =>
-      md5.child match {
-        case Cast(inputExpression, outputType, _, _) if outputType == BinaryType =>
-          inputExpression match {
-            case AttributeReference(_, dataType, _, _) if dataType == StringType =>
-              val newCast = Cast(inputExpression, md5.dataType)
-              Some(GenericExpressionTransformer(
-                substraitExprName,
-                newCast.children.map(ExpressionConverter.replaceWithExpressionTransformer(_, attributeSeq)),
-                newCast
-              ))
-            case _ =>
-              throw new GlutenNotSupportException(s"Not supported: $expr.")
-          }
-        case AttributeReference(_, dataType, _, _) if dataType == BinaryType =>
-          Some(GenericExpressionTransformer(
-            substraitExprName,
-            md5.children.map(ExpressionConverter.replaceWithExpressionTransformer(_, attributeSeq)),
-            md5
-          ))
-        case _ =>
-          throw new GlutenNotSupportException(s"Not supported: $expr.")
-      }
+      Some(GenericExpressionTransformer(
+        substraitExprName,
+        md5.children.map(ExpressionConverter.replaceWithExpressionTransformer(_, attributeSeq)),
+        md5
+      ))
     case _ => None
   }
 
