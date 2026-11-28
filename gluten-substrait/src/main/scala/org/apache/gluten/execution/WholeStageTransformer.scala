@@ -71,7 +71,7 @@ trait ValidatablePlan extends GlutenPlan with LogLevelUtil {
    */
   final def doValidate(): ValidationResult = {
     val schemaValidationResult = BackendsApiManager.getValidatorApiInstance
-      .doSchemaValidate(schema)
+      .doSchemaValidate(this)
       .map {
         reason =>
           ValidationResult.failed(s"Found schema check failure for $schema, due to: $reason")

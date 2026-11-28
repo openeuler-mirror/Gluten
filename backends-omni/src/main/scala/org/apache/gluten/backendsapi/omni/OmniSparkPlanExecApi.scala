@@ -68,10 +68,18 @@ import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.hive.{OmniHiveUDFTransformer, OmniScalaUDFTransformer}
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.expression.UserDefinedAggregateFunction
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.unsafe.types.CalendarInterval
+
+import java.time.ZoneOffset
 
 class OmniSparkPlanExecApi extends SparkPlanExecApi {
+
+  override def customExpressionConverterClasses: Set[Class[_]] =
+    OmniSparkPlanExecApi.customExpressionConverterClasses
 
   override def extraExpressionMappings: Seq[Sig] = {
     Seq(
@@ -221,6 +229,12 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       substraitExprName: String,
       expr: Expression,
       attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = expr match {
+    case temporal: TimeZoneAwareExpression if OmniSparkPlanExecApi.hasCustomConverter(temporal) =>
+      Some(
+        OmniSparkPlanExecApi.convertTemporalOverload(
+          substraitExprName,
+          temporal,
+          replaceWithExpressionTransformer(_, attributeSeq)))
     case md5: Md5 =>
       Some(GenericExpressionTransformer(
         substraitExprName,
@@ -806,5 +820,62 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
                                       resultAttrs: Seq[Attribute],
                                       child: SparkPlan): SparkPlan = {
     OmniEvalPythonExecTransformer(udfs, resultAttrs, child)
+  }
+}
+
+object OmniSparkPlanExecApi {
+  // These overloads use Catalyst's operand order and take a trailing zone for temporal inputs.
+  private[omni] val customExpressionConverterClasses: Set[Class[_]] = Set(classOf[Sequence])
+
+  private[omni] def hasCustomConverter(expr: Expression): Boolean =
+    customExpressionConverterClasses.contains(expr.getClass)
+
+  private def safeAfterNullableInput(child: Expression): Boolean = child match {
+    case _: Literal | _: AttributeReference | _: BoundReference => true
+    case c: Cast =>
+      Cast.canUpCast(c.child.dataType, c.dataType) && safeAfterNullableInput(c.child)
+    case _ => false
+  }
+
+  private def convertTemporalOverload(
+      name: String,
+      expr: TimeZoneAwareExpression,
+      transform: Expression => ExpressionTransformer): ExpressionTransformer = {
+    // ExprEval visits every operand over the batch. Spark can skip the remaining operands
+    // of this row after the first NULL, including an ANSI expression that would throw.
+    val firstNullable = expr.children.indexWhere(_.nullable)
+    if (firstNullable >= 0 && !expr.children.drop(firstNullable + 1).forall(safeAfterNullableInput)) {
+      throw new GlutenNotSupportException(
+        s"${expr.prettyName} requires short-circuit evaluation of its operands")
+    }
+    val children = expr.children.map {
+      case lit: Literal if lit.dataType == CalendarIntervalType =>
+        val row = Option(lit.value.asInstanceOf[CalendarInterval])
+          .map(i => InternalRow(i.months, i.days, i.microseconds)).orNull
+        LiteralTransformer(Literal.create(row, OmniStorageTypes.calendar))
+      case child => transform(child)
+    }
+    val temporalType = expr.children.iterator.map(_.dataType).collectFirst {
+      case dataType @ (DateType | TimestampType | TimestampNTZType) => dataType
+    }
+    temporalType match {
+      case None => GenericExpressionTransformer(name, children, expr)
+      case Some(dataType) =>
+        val zoned = expr.timeZoneId.fold(expr.withTimeZone(SQLConf.get.sessionLocalTimeZone))(_ => expr)
+        val zoneId = zoned.zoneIdForType(dataType).normalized() match {
+          case offset: ZoneOffset if offset.getTotalSeconds != 0 => s"offset:${offset.getTotalSeconds}"
+          case zone => zone.getId
+        }
+        val signatureTypes = expr.children.map(_.dataType).map {
+          case _: YearMonthIntervalType => IntegerType
+          case _: DayTimeIntervalType => LongType
+          case dataType => OmniStorageTypes.physical(dataType)
+        }
+        GenericExpressionTransformer(
+          name,
+          children :+ LiteralTransformer(Literal(zoneId)),
+          expr,
+          Some(signatureTypes :+ StringType))
+    }
   }
 }

@@ -23,7 +23,7 @@ import org.apache.gluten.component.Component.BuildInfo
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
-import org.apache.gluten.execution.JoinUtils
+import org.apache.gluten.execution.{JoinUtils, ProjectExecTransformerBase}
 import org.apache.gluten.expression.OmniExpressionAdaptor
 import org.apache.gluten.extension.ValidationResult
 import org.apache.gluten.extension.columnar.transition.Convention
@@ -37,6 +37,7 @@ import org.apache.spark.shuffle.OmniShuffleUtil
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, First, Last, Max, Min, StddevSamp, StddevPop, VarianceSamp, VariancePop, Sum}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, CumeDist, DenseRank, Expression, Lag, Lead, Literal, NamedExpression, NthValue, NTile, ParseUrl, Rank, PercentRank, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, CaseWhen, Coalesce, If, Or}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.SparkPlan
@@ -106,6 +107,7 @@ object OmniBackendSettings extends BackendSettingsApi {
     def checkUnsupportedDataTypes: ValidationResult = {
       //Collect unsupported types
       val unsupportedDataTypes = fields.map(_.dataType).collect {
+        case t if OmniStorageTypes.hasOverride(t) => s"$t requires a Spark reader"
         case m: MapType
           if (!DataTypeUtils.isPrimitiveType(m.keyType) || !DataTypeUtils.isPrimitiveType(m.valueType)) => "nested MapType"
         case a: ArrayType
@@ -315,6 +317,8 @@ object OmniBackendSettings extends BackendSettingsApi {
 
 class OmniValidatorApi extends ValidatorApi {
 
+  import OmniSparkPlanExecApi.hasCustomConverter
+
   override def doExprValidate(substraitExprName: String, expr: Expression): Boolean = expr match {
     case parseUrl: ParseUrl =>
       val args = parseUrl.children
@@ -331,7 +335,30 @@ class OmniValidatorApi extends ValidatorApi {
           }
         case _ => false
       })
-    case _ => super.doExprValidate(substraitExprName, expr)
+    // These operators cannot eagerly evaluate a registered conversion in an unchosen branch.
+    case _: If | _: CaseWhen | _: Coalesce | _: And | _: Or
+        if expr.children.drop(1).exists(_.exists(hasCustomConverter)) =>
+      false
+    // These nodes only carry values. The operator consuming them checks its own support.
+    case _: Alias | _: AttributeReference | _: BoundReference | _: Literal => true
+    case e if hasCustomConverter(e) => true
+    case _ =>
+      !OmniStorageTypes.hasOverride(expr.dataType) &&
+      !expr.children.exists(child => OmniStorageTypes.hasOverride(child.dataType)) &&
+      super.doExprValidate(substraitExprName, expr)
+  }
+
+  override def doSchemaValidate(plan: SparkPlan): Option[String] = plan match {
+    case project: ProjectExecTransformerBase =>
+      // Only registered projections can expose a logical type backed by a different native type.
+      // Keep the Spark output attributes and the schema rules for all other operators.
+      val fields = project.schema.fields.zip(project.list).map {
+        case (field, alias: Alias) if hasCustomConverter(alias.child) =>
+          field.copy(dataType = OmniStorageTypes.physical(field.dataType))
+        case (field, _) => field
+      }
+      doSchemaValidate(StructType(fields))
+    case _ => super.doSchemaValidate(plan)
   }
 
   /** Validate against Substrait plan node in native backend. */

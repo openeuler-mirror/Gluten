@@ -475,6 +475,9 @@ trait SparkPlanExecApi {
   /** Define backend-specific expression mappings. */
   def extraExpressionMappings: Seq[Sig] = Seq.empty
 
+  /** Explicit opt-in for custom converters on the generic expression path. */
+  def customExpressionConverterClasses: Set[Class[_]] = Set.empty
+
   /** Define backend-specific expression converter. */
   def extraExpressionConverter(
       substraitExprName: String,

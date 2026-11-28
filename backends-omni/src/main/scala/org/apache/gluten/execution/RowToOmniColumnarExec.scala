@@ -16,6 +16,7 @@
  */
 package org.apache.gluten.execution
 import org.apache.gluten.config.GlutenConfig
+import org.apache.gluten.backendsapi.omni.OmniStorageTypes
 import org.apache.gluten.utils.SparkMemoryUtils
 import org.apache.gluten.vectorized.OmniColumnVector
 import org.apache.spark.rdd.RDD
@@ -132,6 +133,7 @@ private object OmniRowToColumnConverter {
       case ShortType => ShortConverter
       case IntegerType | DateType | _: YearMonthIntervalType => IntConverter(dataType)
       case LongType | TimestampType | _: DayTimeIntervalType => LongConverter(dataType)
+      case TimestampNTZType => LongConverter(TimestampType)
       case DoubleType => DoubleConverter
       case FloatType => FloatConverter
       case StringType => StringConverter
@@ -753,14 +755,20 @@ private object OmniRowToColumnConverter {
 
     override def add(rows: Seq[SpecializedGetters],
         column: Int, size: Int): WritableColumnVector = {
-      val cv = new OmniColumnVector(size, CalendarIntervalType, true)
+      // Spark reads a CalendarInterval, while Omni allocates the three native fields as a struct.
+      val storageType = OmniStorageTypes.calendar
+      val cv = new OmniColumnVector(size, storageType, true)
+      storageType.fields.zipWithIndex.foreach { case (field, index) =>
+        cv.setChild(new OmniColumnVector(size, field.dataType, true), index)
+      }
       for (row <- rows) {
         if (row == null || row.isNullAt(column)) {
-          cv.appendNull
+          cv.appendStruct(true)
         } else {
           append(row, column, cv)
         }
       }
+      cv.updateVec()
       cv
     }
   }

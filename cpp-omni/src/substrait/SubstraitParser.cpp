@@ -833,6 +833,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"array_max", {FUNCTION_OMNI_EXPR_TYPE, "array_max"}},
     {"array_min", {FUNCTION_OMNI_EXPR_TYPE, "array_min"}},
     {"array_repeat", {FUNCTION_OMNI_EXPR_TYPE, "array_repeat"}},
+    {"sequence", {FUNCTION_OMNI_EXPR_TYPE, "sequence"}},
     {"array_remove", {FUNCTION_OMNI_EXPR_TYPE, "array_remove"}},
     {"array_compact", {FUNCTION_OMNI_EXPR_TYPE, "array_compact"}},
     {"array_contains", {FUNCTION_OMNI_EXPR_TYPE, "array_contains"}},

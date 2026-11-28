@@ -30,7 +30,17 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, PartitionDirectory}
 import org.apache.spark.sql.sources.DataSourceRegister
-import org.apache.spark.sql.types.{DataType, DecimalType, StructType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  CalendarIntervalType,
+  DataType,
+  DecimalType,
+  IntegerType,
+  LongType,
+  MapType,
+  StructType,
+  TimestampNTZType,
+  TimestampType}
 import org.apache.spark.util.collection.BitSet
 import org.apache.spark.task.TaskResources
 
@@ -44,6 +54,9 @@ class OmniTransformerApi extends TransformerApi with Logging {
 
   override def ansiIntervalLiteralNode(literal: Literal): Option[ExpressionNode] =
     Some(OmniIntervalTypeSupport.literalNode(literal))
+
+  override def extraTypeNode(dataType: DataType, nullable: Boolean): Option[TypeNode] =
+    OmniStorageTypes.leafOverride(dataType).map(ConverterUtils.getTypeNode(_, nullable))
 
   /** Generate Seq[InputPartition] for FileSourceScanExecTransformer. */
   override def genInputPartitionSeq(
@@ -114,5 +127,34 @@ class OmniTransformerApi extends TransformerApi with Logging {
         .newBuilder()
         .setValue(writeParametersStr.toString)
         .build())
+  }
+}
+
+private[gluten] object OmniStorageTypes {
+  val calendar: StructType = new StructType()
+    .add("months", IntegerType, nullable = false)
+    .add("days", IntegerType, nullable = false)
+    .add("micros", LongType, nullable = false)
+
+  def leafOverride(dataType: DataType): Option[DataType] = dataType match {
+    case TimestampNTZType => Some(TimestampType)
+    case CalendarIntervalType => Some(calendar)
+    case _ => None
+  }
+
+  def hasOverride(dataType: DataType): Boolean = dataType match {
+    case ArrayType(element, _) => hasOverride(element)
+    case MapType(key, value, _) => hasOverride(key) || hasOverride(value)
+    case StructType(fields) => fields.exists(field => hasOverride(field.dataType))
+    case leaf => leafOverride(leaf).isDefined
+  }
+
+  def physical(dataType: DataType): DataType = dataType match {
+    case array: ArrayType => array.copy(elementType = physical(array.elementType))
+    case map: MapType =>
+      map.copy(keyType = physical(map.keyType), valueType = physical(map.valueType))
+    case StructType(fields) =>
+      StructType(fields.map(field => field.copy(dataType = physical(field.dataType))))
+    case leaf => leafOverride(leaf).getOrElse(leaf)
   }
 }
