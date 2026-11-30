@@ -870,6 +870,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"percentile", {FUNCTION_OMNI_EXPR_TYPE, "percentile"}},
     {"approx_percentile", {FUNCTION_OMNI_EXPR_TYPE, "approx_percentile"}},
     {"str_to_map", {FUNCTION_OMNI_EXPR_TYPE, "str_to_map"}},
+    {"parse_url", {FUNCTION_OMNI_EXPR_TYPE, "parse_url_spark_with_scope"}},
     {"map_entries", {FUNCTION_OMNI_EXPR_TYPE, "map_entries"}},
     {"map_concat", {FUNCTION_OMNI_EXPR_TYPE, "map_concat"}},
     {"map", {FUNCTION_OMNI_EXPR_TYPE, "map"}},

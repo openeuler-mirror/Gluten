@@ -36,7 +36,7 @@ import org.apache.gluten.vectorized.OmniNativePlanEvaluator
 import org.apache.spark.shuffle.OmniShuffleUtil
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, First, Last, Max, Min, StddevSamp, StddevPop, VarianceSamp, VariancePop, Sum}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, CumeDist, DenseRank, Expression, Lag, Lead, Literal, NamedExpression, NthValue, NTile, Rank, PercentRank, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, CumeDist, DenseRank, Expression, Lag, Lead, Literal, NamedExpression, NthValue, NTile, ParseUrl, Rank, PercentRank, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.SparkPlan
@@ -46,6 +46,7 @@ import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.hive.execution.HiveFileFormat
 import org.apache.spark.sql.types._
 import org.apache.spark.task.TaskResources
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.SerializableConfiguration
 
 import scala.collection.JavaConverters.asScalaBufferConverter
@@ -313,6 +314,25 @@ object OmniBackendSettings extends BackendSettingsApi {
 }
 
 class OmniValidatorApi extends ValidatorApi {
+
+  override def doExprValidate(substraitExprName: String, expr: Expression): Boolean = expr match {
+    case parseUrl: ParseUrl =>
+      val args = parseUrl.children
+      // failOnError is a Catalyst attribute; it is not a Substrait argument.
+      !parseUrl.failOnError && args.forall(_.dataType == StringType) && (args.size match {
+        case 2 => true
+        case 3 =>
+          args(2) match {
+            case Literal(null, StringType) => true
+            case Literal(key: UTF8String, StringType) =>
+              // Spark embeds the key in a Java regex. Only admit literal-safe keys here.
+              key.toString.matches("[A-Za-z0-9_~%-]*")
+            case _ => false
+          }
+        case _ => false
+      })
+    case _ => super.doExprValidate(substraitExprName, expr)
+  }
 
   /** Validate against Substrait plan node in native backend. */
   override def doNativeValidateWithFailureReason(plan: PlanNode): ValidationResult = {
