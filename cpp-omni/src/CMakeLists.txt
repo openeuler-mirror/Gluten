@@ -4,6 +4,7 @@ set (PROJ_TARGET spark_columnar_plugin)
 
 file(GLOB_RECURSE SOURCE_FILES "*.cpp" "*.cc")
 # UDF/UDAF examples are separate shared libs (see udf/examples/CMakeLists.txt).
+# native_column_cache.cpp is included by this glob.
 list(FILTER SOURCE_FILES EXCLUDE REGEX ".*udf/examples/.*")
 
 #Find required protobuf package

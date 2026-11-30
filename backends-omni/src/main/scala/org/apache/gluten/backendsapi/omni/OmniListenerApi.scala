@@ -27,7 +27,8 @@ import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.api.plugin.PluginContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.expression.UDFResolver
-import org.apache.spark.sql.internal.GlutenConfigUtil
+import org.apache.spark.sql.execution.OmniColumnarCachedBatchSerializer
+import org.apache.spark.sql.internal.{GlutenConfigUtil, StaticSQLConf}
 import org.apache.spark.util.{SparkDirectoryUtil, SparkResourceUtil, SparkShutdownManagerUtil}
 import org.apache.gluten.datasources.OmniOrcFormatWriterInjects
 import org.apache.gluten.datasources.parquet.OmniParquetFormatWriterInjects
@@ -42,6 +43,12 @@ class OmniListenerApi extends ListenerApi with Logging {
   import OmniListenerApi._
 
   override def onDriverStart(sc: SparkContext, pc: PluginContext): Unit = {
+    val conf = pc.conf()
+    if (conf.getBoolean(GlutenConfig.COLUMNAR_TABLE_CACHE_ENABLED.key, defaultValue = false)) {
+      conf.set(
+        StaticSQLConf.SPARK_CACHE_SERIALIZER.key,
+        classOf[OmniColumnarCachedBatchSerializer].getName)
+    }
     // Static initializers for driver.
     if (!driverInitialized.compareAndSet(false, true)) {
       // Make sure we call the static initializers only once.
@@ -50,7 +57,6 @@ class OmniListenerApi extends ListenerApi with Logging {
           " You see this message probably because you are creating a new SparkSession.")
       return
     }
-    val conf = pc.conf()
     SparkDirectoryUtil.init(conf)
     UDFResolver.resolveUdfConf(conf, isDriver = true)
     initialize(conf, isDriver = true)
