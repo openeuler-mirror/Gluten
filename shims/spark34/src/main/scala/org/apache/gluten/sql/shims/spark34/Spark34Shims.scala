@@ -280,6 +280,8 @@ class Spark34Shims extends SparkShims {
     (getLimit(plan.limit, plan.offset), plan.offset)
   }
 
+  override def getCollectLimitOffset(plan: CollectLimitExec): Int = plan.offset
+
   override def getLimitAndOffsetFromTopK(plan: TakeOrderedAndProjectExec): (Int, Int) = {
     (getLimit(plan.limit, plan.offset), plan.offset)
   }

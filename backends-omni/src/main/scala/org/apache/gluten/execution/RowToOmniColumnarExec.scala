@@ -237,10 +237,10 @@ private object OmniRowToColumnConverter {
       }
 
       val elementVector: WritableColumnVector = dataType.elementType match {
-        case innerArrayType: ArrayType =>
+        case innerArrayType: ArrayType if !dataType.containsNull && !innerArrayType.containsNull =>
           buildNestedArrayElementVector(rows, column, totalLen, innerArrayType)
-        case _: MapType | _: StructType =>
-          // Use add() instead of append loop - MapConverter/StructConverter.append not implemented
+        case _: ArrayType | _: MapType | _: StructType =>
+          // The recursive converter keeps null elements and handles complex children via add().
           buildComplexArrayElementVector(rows, column, totalLen, dataType.elementType)
         case _ =>
           val ev = new OmniColumnVector(totalLen, dataType.elementType, true)
@@ -264,10 +264,7 @@ private object OmniRowToColumnConverter {
     }
   }
 
-  /**
-   * Build element vector for Array<Map> or Array<Struct> by flattening elements and using add().
-   * Avoids MapConverter/StructConverter.append() which is not implemented.
-   */
+  /** Build complex array elements by flattening them and delegating to their converter. */
   private def buildComplexArrayElementVector(
       rows: Seq[SpecializedGetters],
       column: Int,
@@ -321,7 +318,7 @@ private object OmniRowToColumnConverter {
       if (ordinal == 0 && !arrayData.isNullAt(index)) arrayData.get(index, dataType) else null
   }
 
-  /** Build element vector for nested array (e.g. Array<Array<Long>>, Array<Array<Int>>, Array<Array<String>>). Only supports 2 levels. */
+  /** Build two levels of non-null arrays with primitive elements. */
   private def buildNestedArrayElementVector(
       rows: Seq[SpecializedGetters],
       column: Int,

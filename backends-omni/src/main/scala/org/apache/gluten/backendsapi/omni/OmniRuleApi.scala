@@ -19,6 +19,7 @@ package org.apache.gluten.backendsapi.omni
 import org.apache.gluten.backendsapi.RuleApi
 import org.apache.gluten.columnarbatch.OmniBatch
 import org.apache.gluten.config.GlutenConfig
+import org.apache.gluten.execution.OmniCollectLimitExec
 import org.apache.gluten.extension.columnar._
 import org.apache.gluten.extension.columnar.MiscColumnarRules.{RemoveGlutenTableCacheColumnarToRow, RemoveTopmostColumnarToRow}
 import org.apache.gluten.extension.columnar.V2WritePostRule
@@ -120,6 +121,7 @@ object OmniRuleApi {
 //    injector.injectPostTransform(c => FlushableHashAggregateRule.apply(c.session))
     injector.injectPostTransform(c => AdaptiveHashAggregateRule.apply(c.session))
     injector.injectPostTransform(_ => OmniCoGroupExec.Offload)
+    injector.injectPostTransform(_ => OmniCollectLimitExec.Offload)
     injector.injectPostTransform(c => InsertTransitions.create(c.outputsColumnar, OmniBatch))
     injector.injectPostTransform(_ => RewriteTopNSort())
     injector.injectPostTransform(_ => CombineWindowSort())
