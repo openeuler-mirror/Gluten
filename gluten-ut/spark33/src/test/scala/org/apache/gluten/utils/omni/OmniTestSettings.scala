@@ -993,8 +993,6 @@ class OmniTestSettings extends BackendTestSettings {
     .exclude("SPARK-32908: maximum target error in percentile_approx")
   enableSuite[GlutenCachedTableSuite]
     .exclude("InMemoryRelation statistics")
-    // Extra ColumnarToRow is needed to transform vanilla columnar data to gluten columnar data.
-    .exclude("SPARK-37369: Avoid redundant ColumnarToRow transition on InMemoryTableScan")
   enableSuite[GlutenFileSourceCharVarcharTestSuite]
   enableSuite[GlutenDSV2CharVarcharTestSuite]
   enableSuite[GlutenColumnExpressionSuite]

@@ -26,7 +26,7 @@ import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
 import org.apache.gluten.execution.JoinUtils
 import org.apache.gluten.expression.OmniExpressionAdaptor
 import org.apache.gluten.extension.ValidationResult
-import org.apache.gluten.extension.columnar.transition.Convention
+import org.apache.gluten.extension.columnar.transition.{Convention, ConventionFunc}
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.plan.PlanNode
 import org.apache.gluten.substrait.rel.LocalFilesNode
@@ -39,7 +39,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, CumeDist, DenseRank, Expression, Lag, Lead, Literal, NamedExpression, NthValue, NTile, ParseUrl, Rank, PercentRank, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.connector.read.Scan
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{OmniColumnarCachedBatchSerializer, SparkPlan}
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
@@ -67,6 +68,15 @@ class OmniBackend extends SubstraitBackend {
   override def listenerApi(): ListenerApi = new OmniListenerApi
   override def ruleApi(): RuleApi = new OmniRuleApi
   override def settings(): BackendSettingsApi = OmniBackendSettings
+
+  override def convFuncOverride(): ConventionFunc.Override = new ConventionFunc.Override {
+    override def batchTypeOf: PartialFunction[SparkPlan, Convention.BatchType] = {
+      case i: InMemoryTableScanExec
+          if i.supportsColumnar &&
+            i.relation.cacheBuilder.serializer.isInstanceOf[OmniColumnarCachedBatchSerializer] =>
+        OmniBatch
+    }
+  }
 }
 
 object OmniBackend {
