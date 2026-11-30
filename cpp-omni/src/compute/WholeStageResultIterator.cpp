@@ -15,6 +15,23 @@ namespace {
 constexpr int64_t NANOS_PER_MILLI = 1000000;
 }
 
+std::unordered_map<std::string, std::string> BuildOmniConnectorConfig(
+    const std::unordered_map<std::string, std::string>& confMap)
+{
+    auto config = confMap;
+    // Defaults tuned for partitioned lakehouse scans: preload small files in one request and
+    // overlap the next row group without allowing unbounded read-ahead. Explicit Spark settings
+    // always win.
+    config.emplace(kDirectorySizeGuess, "1048576");
+    config.emplace(kFilePreloadThreshold, "8388608");
+    config.emplace(kPrefetchRowGroups, "2");
+    config.emplace(kLoadQuantum, "8388608");
+    config.emplace(kMaxCoalescedDistance, "524288");
+    config.emplace(kMaxCoalescedBytes, "67108864");
+    config.emplace(kCachePrefetchMinPct, "0");
+    return config;
+}
+
 std::string BoolToString(const bool value)
 {
     return value ? "true" : "false";
@@ -84,7 +101,7 @@ WholeStageResultIterator::WholeStageResultIterator(MemoryManager *memoryManager,
     const std::vector<std::shared_ptr<SplitInfo>>& scanSplitInfos,
     int32_t partitionId)
     : memoryManager_(memoryManager), omniPlan_(planNode),
-    omniCfg_(std::make_shared<config::ConfigBase>(std::unordered_map<std::string, std::string>(confMap))),
+    omniCfg_(std::make_shared<config::ConfigBase>(BuildOmniConnectorConfig(confMap))),
     scanNodeIds_(scanNodeIds), streamIds_(streamIds), scanInfos_(scanSplitInfos), partitionId_(partitionId)
 {
     // Create task instance.
@@ -163,7 +180,7 @@ void WholeStageResultIterator::ConstructPartitionColumns(
     for (const auto& partitionColumn : map) {
         auto key = partitionColumn.first;
         const auto value = partitionColumn.second;
-        if (value == kHiveDefaultPartition) {
+        if (IsNullPartitionMarker(value)) {
             partitionKeys[key] = std::nullopt;
         } else {
             partitionKeys[key] = value;

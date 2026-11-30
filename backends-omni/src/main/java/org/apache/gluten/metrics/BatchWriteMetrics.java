@@ -18,6 +18,13 @@ public class BatchWriteMetrics {
     private final int numWrittenFiles;
     private final long writeIOTimeNs;
     private final long writeWallNs;
+    private final long routeTimeNs;
+    private final long nativeWriteTimeNs;
+    private final long closeTimeNs;
+    private final long wholeBatchCount;
+    private final long splitRangeCount;
+    private final long inputBatchCount;
+    private final long maxOpenWriters;
 
     /**
      * Constructs batch write metrics.
@@ -29,10 +36,43 @@ public class BatchWriteMetrics {
      */
     public BatchWriteMetrics(
             long numWrittenBytes, int numWrittenFiles, long writeIOTimeNs, long writeWallNs) {
+        this(
+                numWrittenBytes,
+                numWrittenFiles,
+                writeIOTimeNs,
+                writeWallNs,
+                0L,
+                0L,
+                0L,
+                0L,
+                0L,
+                0L,
+                0L);
+    }
+
+    public BatchWriteMetrics(
+            long numWrittenBytes,
+            int numWrittenFiles,
+            long writeIOTimeNs,
+            long writeWallNs,
+            long routeTimeNs,
+            long nativeWriteTimeNs,
+            long closeTimeNs,
+            long wholeBatchCount,
+            long splitRangeCount,
+            long inputBatchCount,
+            long maxOpenWriters) {
         this.numWrittenBytes = numWrittenBytes;
         this.numWrittenFiles = numWrittenFiles;
         this.writeIOTimeNs = writeIOTimeNs;
         this.writeWallNs = writeWallNs;
+        this.routeTimeNs = routeTimeNs;
+        this.nativeWriteTimeNs = nativeWriteTimeNs;
+        this.closeTimeNs = closeTimeNs;
+        this.wholeBatchCount = wholeBatchCount;
+        this.splitRangeCount = splitRangeCount;
+        this.inputBatchCount = inputBatchCount;
+        this.maxOpenWriters = maxOpenWriters;
     }
 
     /**
@@ -46,6 +86,13 @@ public class BatchWriteMetrics {
         customTaskMetrics.add(customTaskMetric("numWrittenFiles", numWrittenFiles));
         customTaskMetrics.add(customTaskMetric("writeIOTimeNs", writeIOTimeNs));
         customTaskMetrics.add(customTaskMetric("writeWallNs", writeWallNs));
+        customTaskMetrics.add(customTaskMetric("routeTimeNs", routeTimeNs));
+        customTaskMetrics.add(customTaskMetric("nativeWriteTimeNs", nativeWriteTimeNs));
+        customTaskMetrics.add(customTaskMetric("closeTimeNs", closeTimeNs));
+        customTaskMetrics.add(customTaskMetric("wholeBatchCount", wholeBatchCount));
+        customTaskMetrics.add(customTaskMetric("splitRangeCount", splitRangeCount));
+        customTaskMetrics.add(customTaskMetric("inputBatchCount", inputBatchCount));
+        customTaskMetrics.add(customTaskMetric("maxOpenWriters", maxOpenWriters));
         return customTaskMetrics.toArray(new CustomTaskMetric[0]);
     }
 

@@ -1232,7 +1232,8 @@ object OmniExpressionAdaptor extends Logging {
       case DoubleType => OMNI_DOUBLE_TYPE
       case FloatType => OMNI_FLOAT_TYPE
       case BooleanType => OMNI_BOOLEAN_TYPE
-      case StringType => OMNI_VARCHAR_TYPE
+      case StringType | _: VarcharType => OMNI_VARCHAR_TYPE
+      case _: CharType => OMNI_CHAR_TYPE
       case BinaryType => OMNI_BINARY_TYPE
       case DateType => OMNI_DATE_TYPE
       case TimestampType => OMNI_TIMESTAMP_TYPE
@@ -1259,6 +1260,14 @@ object OmniExpressionAdaptor extends Logging {
           jsonObject
             .put(jsonAttributeKey, omniTypeIdStr.toInt)
             .put("width", DEFAULT_STRING_TYPE_LENGTH)
+        case v: VarcharType =>
+          jsonObject
+            .put(jsonAttributeKey, omniTypeIdStr.toInt)
+            .put("width", v.length)
+        case c: CharType =>
+          jsonObject
+            .put(jsonAttributeKey, omniTypeIdStr.toInt)
+            .put("width", c.length)
         case dt: DecimalType =>
           jsonObject
             .put(jsonAttributeKey, omniTypeIdStr.toInt)
@@ -1347,6 +1356,10 @@ object OmniExpressionAdaptor extends Logging {
         BooleanDataType.BOOLEAN
       case StringType =>
         new VarcharDataType(getStringLength(metadata))
+      case v: VarcharType =>
+        new VarcharDataType(v.length)
+      case c: CharType =>
+        new CharDataType(c.length)
       case BinaryType =>
         new VarBinaryDataType(getStringLength(metadata))
       case DateType =>
@@ -1362,7 +1375,12 @@ object OmniExpressionAdaptor extends Logging {
       case map: MapType =>
         new MapDataType(sparkTypeToOmniTypeWithComplex(map.keyType), sparkTypeToOmniTypeWithComplex(map.valueType))
       case s: StructType =>
-        val children = s.fields.map(f => sparkTypeToOmniTypeWithComplex(f.dataType, f.metadata))
+        val children: Array[nova.hetu.omniruntime.`type`.DataType] =
+          if (s.fields.isEmpty) {
+            Array[nova.hetu.omniruntime.`type`.DataType](BooleanDataType.BOOLEAN)
+          } else {
+            s.fields.map(f => sparkTypeToOmniTypeWithComplex(f.dataType, f.metadata))
+          }
         new StructDataType(children)
       case NullType => BooleanDataType.BOOLEAN
       case _ =>
@@ -1391,6 +1409,10 @@ object OmniExpressionAdaptor extends Logging {
         BooleanDataType.BOOLEAN
       case StringType =>
         new VarcharDataType(getStringLength(metadata))
+      case v: VarcharType =>
+        new VarcharDataType(v.length)
+      case c: CharType =>
+        new CharDataType(c.length)
       case BinaryType =>
         new VarBinaryDataType(getStringLength(metadata))
       case DateType =>
@@ -1406,8 +1428,18 @@ object OmniExpressionAdaptor extends Logging {
       case m: MapType =>
         new MapDataType(sparkTypeToOmniTypeWithComplex(m.keyType), sparkTypeToOmniTypeWithComplex(m.valueType))
       case s: StructType =>
-        val children = s.fields.map(f => sparkTypeToOmniTypeWithComplex(f.dataType, f.metadata))
-        val names = s.fields.map(_.name)
+        val children: Array[nova.hetu.omniruntime.`type`.DataType] =
+          if (s.fields.isEmpty) {
+            Array[nova.hetu.omniruntime.`type`.DataType](BooleanDataType.BOOLEAN)
+          } else {
+            s.fields.map(f => sparkTypeToOmniTypeWithComplex(f.dataType, f.metadata))
+          }
+        val names =
+          if (s.fields.isEmpty) {
+            Array("__omni_empty_struct")
+          } else {
+            s.fields.map(_.name)
+          }
         new StructDataType(children, names)
       case NullType =>
         BooleanDataType.BOOLEAN
@@ -1455,6 +1487,20 @@ object OmniExpressionAdaptor extends Logging {
           .put("dataType", omniDataType.toInt)
           .put("colVal", colVal)
           .put("width", getStringLength(metadata))
+          .toString
+      case v: VarcharType =>
+        new JsonObject()
+          .put("exprType", "FIELD_REFERENCE")
+          .put("dataType", omniDataType.toInt)
+          .put("colVal", colVal)
+          .put("width", v.length)
+          .toString
+      case c: CharType =>
+        new JsonObject()
+          .put("exprType", "FIELD_REFERENCE")
+          .put("dataType", omniDataType.toInt)
+          .put("colVal", colVal)
+          .put("width", c.length)
           .toString
       case dt: DecimalType =>
         var omniDataType = OMNI_DECIMAL128_TYPE

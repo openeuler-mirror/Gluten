@@ -51,6 +51,16 @@ trait ColumnarV2TableWriteExec extends V2TableWriteExec with ValidatablePlan {
   protected def createStreamingWriterFactory(
       schema: StructType): ColumnarStreamingDataWriterFactory
 
+  /** Hook for table-format integrations that need to translate native task commit messages. */
+  protected def commitBatchWrite(
+      batchWrite: BatchWrite,
+      messages: Array[WriterCommitMessage]): Unit = batchWrite.commit(messages)
+
+  /** Hook paired with commitBatchWrite for table-format-specific orphan cleanup. */
+  protected def abortBatchWrite(
+      batchWrite: BatchWrite,
+      messages: Array[WriterCommitMessage]): Unit = batchWrite.abort(messages)
+
   override protected def run(): Seq[InternalRow] = {
     writeColumnarBatchWithV2(batchWrite)
     refreshCache()
@@ -116,7 +126,7 @@ trait ColumnarV2TableWriteExec extends V2TableWriteExec with ValidatablePlan {
       )
 
       logInfo(s"Data source write support $batchWrite is committing.")
-      batchWrite.commit(messages)
+      commitBatchWrite(batchWrite, messages)
       logInfo(s"Data source write support $batchWrite committed.")
       commitProgress = Some(
         StreamWriterCommitProgressUtil.getStreamWriterCommitProgress(totalNumRowsAccumulator.value))
@@ -124,7 +134,7 @@ trait ColumnarV2TableWriteExec extends V2TableWriteExec with ValidatablePlan {
       case cause: Throwable =>
         logError(s"Data source write support $batchWrite is aborting.")
         try {
-          batchWrite.abort(messages)
+          abortBatchWrite(batchWrite, messages)
         } catch {
           case t: Throwable =>
             logError(s"Data source write support $batchWrite failed to abort.")
