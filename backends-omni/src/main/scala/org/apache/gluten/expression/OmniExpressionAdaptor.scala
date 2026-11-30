@@ -727,20 +727,14 @@ object OmniExpressionAdaptor extends Logging {
           )
 
       case md5: Md5 =>
-        md5.child match {
-          case Cast(inputExpression, outputType, _, _) if outputType == BinaryType =>
-            inputExpression match {
-              case AttributeReference(_, dataType, _, _) if dataType == StringType =>
-                new JsonObject()
-                  .put("exprType", "FUNCTION")
-                  .addOmniExpJsonType("returnType", md5.dataType)
-                  .put("function_name", "Md5")
-                  .put(
-                    "arguments",
-                    new JsonArray().put(
-                      rewriteToOmniJsonExpressionLiteralJsonObject(inputExpression, exprsIndexMap)))
-            }
-        }
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", md5.dataType)
+          .put("function_name", "Md5")
+          .put(
+            "arguments",
+            new JsonArray().put(
+              rewriteToOmniJsonExpressionLiteralJsonObject(md5.child, exprsIndexMap)))
         // TODO: review
       case dateDiff: DateDiff =>
         new JsonObject().put("exprType", "FUNCTION")
