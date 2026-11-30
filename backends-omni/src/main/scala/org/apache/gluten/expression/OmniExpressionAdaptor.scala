@@ -1376,6 +1376,12 @@ object OmniExpressionAdaptor extends Logging {
   def sparkTypeToOmniTypeWithComplex(dataType: DataType, metadata: Metadata = Metadata.empty):
   nova.hetu.omniruntime.`type`.DataType = {
     dataType match {
+      case _: YearMonthIntervalType =>
+        new nova.hetu.omniruntime.`type`.DataType(
+          nova.hetu.omniruntime.`type`.DataType.DataTypeId.OMNI_INTERVAL_MONTHS)
+      case _: DayTimeIntervalType =>
+        new nova.hetu.omniruntime.`type`.DataType(
+          nova.hetu.omniruntime.`type`.DataType.DataTypeId.OMNI_INTERVAL_DAY_TIME)
       case ByteType =>
         ByteDataType.BYTE
       case ShortType =>

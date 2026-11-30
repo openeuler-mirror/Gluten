@@ -203,6 +203,14 @@ object ConverterUtils extends Logging {
 
   def getTypeNode(datatype: DataType, nullable: Boolean): TypeNode = {
     datatype match {
+      case _: YearMonthIntervalType | _: DayTimeIntervalType =>
+        BackendsApiManager.getTransformerApiInstance.ansiIntervalTypeNode(datatype, nullable) match {
+          case Some(node) => return node
+          case None => // Preserve the existing behavior for other backends.
+        }
+      case _ =>
+    }
+    datatype match {
       case BooleanType =>
         TypeBuilder.makeBoolean(nullable)
       case FloatType =>

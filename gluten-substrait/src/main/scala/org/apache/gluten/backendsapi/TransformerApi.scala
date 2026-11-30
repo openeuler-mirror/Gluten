@@ -18,8 +18,9 @@ package org.apache.gluten.backendsapi
 
 import org.apache.gluten.execution.WriteFilesExecTransformer
 import org.apache.gluten.substrait.expression.ExpressionNode
+import org.apache.gluten.substrait.`type`.TypeNode
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, PartitionDirectory}
@@ -31,6 +32,10 @@ import com.google.protobuf.{Any, Message}
 import java.util
 
 trait TransformerApi {
+
+  def ansiIntervalTypeNode(dataType: DataType, nullable: Boolean): Option[TypeNode] = None
+
+  def ansiIntervalLiteralNode(literal: Literal): Option[ExpressionNode] = None
 
   /** Generate Seq[InputPartition] for FileSourceScanExecTransformer. */
   def genInputPartitionSeq(

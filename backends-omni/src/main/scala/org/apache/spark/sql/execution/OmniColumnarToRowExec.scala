@@ -54,7 +54,7 @@ case class OmniColumnarToRowExec(child: SparkPlan) extends ColumnarToRowExecBase
         case _: ArrayType =>
         case _: MapType =>
         case _: StructType =>
-        case YearMonthIntervalType.DEFAULT =>
+        case _: YearMonthIntervalType | _: DayTimeIntervalType =>
         case _: NullType =>
         case _ =>
           throw new GlutenNotSupportException(

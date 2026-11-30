@@ -130,8 +130,8 @@ private object OmniRowToColumnConverter {
       case BooleanType | NullType => BooleanConverter
       case ByteType => ByteConverter
       case ShortType => ShortConverter
-      case IntegerType | DateType => IntConverter(dataType)
-      case LongType | TimestampType => LongConverter(dataType)
+      case IntegerType | DateType | _: YearMonthIntervalType => IntConverter(dataType)
+      case LongType | TimestampType | _: DayTimeIntervalType => LongConverter(dataType)
       case DoubleType => DoubleConverter
       case FloatType => FloatConverter
       case StringType => StringConverter

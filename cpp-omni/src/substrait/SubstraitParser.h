@@ -28,6 +28,13 @@
 #include "util/omni_exception.h"
 
 #include "operator/util/function_type.h"
+// Some Gluten builds use the OmniOperator SDK before exact percentile was added.
+#if __has_include("operator/aggregation/aggregator/percentile_options.h")
+#include "operator/aggregation/aggregator/percentile_options.h"
+#define GLUTEN_OMNI_HAS_PERCENTILE 1
+#else
+#define GLUTEN_OMNI_HAS_PERCENTILE 0
+#endif
 #include "util/type_util.h"
 
 #include "connectors/hive/TableHandle.h"
@@ -61,6 +68,11 @@ public:
     /// from a pre-constructed function map.
     static std::pair<SubstraitToOmniExprType, std::string> FindOmniFunction(
         const std::unordered_map<uint64_t, std::string> &functionMap, uint64_t id);
+
+#if GLUTEN_OMNI_HAS_PERCENTILE
+    static int PercentileInputCount(const ::substrait::AggregateFunction &function);
+    static op::PercentileOptions ParsePercentileOptions(const ::substrait::AggregateFunction &function);
+#endif
 
     /// Parse Substrait Type to Omni type.
     static type::DataTypePtr ParseType(const ::substrait::Type &substraitType, bool asLowerCase = false, bool isNest = false);

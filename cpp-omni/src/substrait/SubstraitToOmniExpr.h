@@ -70,6 +70,12 @@ public:
         : functionMap_(functionMap)
     {}
 
+    bool IsPercentileMeasure(const ::substrait::AggregateFunction &function) const
+    {
+        const auto it = functionMap_.find(function.function_reference());
+        return it != functionMap_.end() && SubstraitParser::GetNameBeforeDelimiter(it->second) == "percentile";
+    }
+
     /// Stores the variant and its type.
     // struct TypedVariant {
     //   variant OmniVariant;
