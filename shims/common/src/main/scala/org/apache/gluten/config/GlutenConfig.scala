@@ -563,6 +563,8 @@ class GlutenConfig(conf: SQLConf) extends Logging {
 
   def enableDedupLeftSemiJoin: Boolean = conf.getConf(ENABLE_DEDUP_LEFT_SEMI_JOIN)
 
+  def enableOmniPaimonNative: Boolean = conf.getConf(ENABLE_OMNI_PAIMON_NATIVE)
+
   def dedupLeftSemiJoinThreshold: Int = conf.getConf(DEDUP_LEFT_SEMI_JOIN_THRESHOLD)
 
   def enablePushOrderedLimitThroughAgg: Boolean =  conf.getConf(PUSH_ORDERED_LIMIT_THROUGH_AGG_ENABLE)
@@ -2698,6 +2700,14 @@ object GlutenConfig {
       "instead of native Omni scan. Leave empty to disable.")
     .stringConf
     .createWithDefault("")
+
+  val ENABLE_OMNI_PAIMON_NATIVE =
+    buildConf("spark.gluten.sql.columnar.backend.omni.paimon.enabled")
+      .doc(
+        "Enable Omni native offload for Paimon scan and write. Set false to keep Paimon " +
+          "BatchScan / AppendData on the Spark side while Gluten remains enabled for other ops.")
+      .booleanConf
+      .createWithDefault(true)
 
   val COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER = buildConf("spark.gluten.sql.columnar.backend.omni.vec.predicate.enabled")
     .internal()
