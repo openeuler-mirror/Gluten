@@ -230,7 +230,7 @@ abstract class HashAggregateExecTransformer(
   override protected def doValidateInternal(): ValidationResult = {
     if (GlutenConfig.get.smallOffHeap && isExpandAggWithVariableLengthKeys) {
       return ValidationResult.failed(
-        "Off-heap at or below the small-memory threshold: aggregation over Expand with " +
+        "Small off-heap fallback enabled: aggregation over Expand with " +
           "variable-length group keys may not fit that pool, fallback to Spark")
     }
     val substraitContext = new SubstraitContext
