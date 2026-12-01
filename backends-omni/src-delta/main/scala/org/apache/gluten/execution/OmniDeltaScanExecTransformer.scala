@@ -100,7 +100,10 @@ case class OmniDeltaScanExecTransformer(
     val optimization =
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         StringValue.newBuilder.setValue("isMergeTree=0\n").build)
-    val filter = pushedDownFilters.reduceOption(org.apache.spark.sql.sources.And(_, _))
+    val filter = SparkShimLoader
+      .getSparkShims
+      .getPushedDownFilters(relation, dataFilters)
+      .reduceOption(org.apache.spark.sql.sources.And(_, _))
 
     val datetimeRebaseModeStr =
       session.sessionState.conf.getConf(SQLConf.PARQUET_REBASE_MODE_IN_READ)

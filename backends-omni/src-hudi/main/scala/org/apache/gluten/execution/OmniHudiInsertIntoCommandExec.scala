@@ -71,12 +71,6 @@ case class OmniHudiInsertIntoCommandExec(command: InsertIntoHoodieTableCommand)
     Nil
   }
 
-  override def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): SparkPlan = {
-    if (newChildren.nonEmpty) {
-      throw new IllegalArgumentException("OmniHudiInsertIntoCommandExec is a leaf node")
-    }
-    this
-  }
 }
 
 object OmniHudiInsertIntoCommandExec extends ProvidesHoodieConfig {
