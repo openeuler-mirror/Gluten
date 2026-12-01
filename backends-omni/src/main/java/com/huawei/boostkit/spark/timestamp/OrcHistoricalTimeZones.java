@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+ *
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
  * this work for additional information regarding copyright ownership.
@@ -30,7 +32,11 @@ import java.util.Locale;
 import java.util.TimeZone;
 import java.util.TreeSet;
 
-/** JVM offset intervals used by native ORC when decoding historical timestamps. */
+/**
+ * JVM offset intervals used by native ORC when decoding historical timestamps.
+ *
+ * @since 2026-11-26
+ */
 public final class OrcHistoricalTimeZones {
     // OpenJDK's java.util.TimeZone uses its raw offset before its transition table starts.
     private static final Instant LEGACY_TABLE_START = Instant.parse("1900-01-01T00:00:00Z");
@@ -39,6 +45,12 @@ public final class OrcHistoricalTimeZones {
 
     private OrcHistoricalTimeZones() {}
 
+    /**
+     * Serializes historical offset tables for the available JVM time zones and the default reader
+     * time zone for use by native ORC.
+     *
+     * @return UTF-8 JSON containing the offset tables and the reader time zone ID
+     */
     public static byte[] serialize() {
         TimeZone reader = TimeZone.getDefault();
         ObjectNode result = JsonNodeFactory.instance.objectNode();
