@@ -135,6 +135,16 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       expr: MapFilter): ExpressionTransformer =
     GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
 
+  override def genProjectExecTransformer(
+      projectList: Seq[NamedExpression],
+      child: SparkPlan): ProjectExecTransformer = {
+    val rewritten = projectList.map(_.transformDown {
+      // TypeOf reads the resolved input type without evaluating the input value.
+      case typeOf: TypeOf => Literal(typeOf.child.dataType.catalogString)
+    }.asInstanceOf[NamedExpression])
+    super.genProjectExecTransformer(rewritten, child)
+  }
+
   /**
    * Generate Alias transformer
    *
