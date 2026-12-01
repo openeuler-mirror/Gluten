@@ -37,6 +37,9 @@ trait TransformerApi {
 
   def ansiIntervalLiteralNode(literal: Literal): Option[ExpressionNode] = None
 
+  /** Encodes backend-specific storage types selected by the shared schema converter. */
+  def extraTypeNode(dataType: DataType, nullable: Boolean): Option[TypeNode] = None
+
   /** Generate Seq[InputPartition] for FileSourceScanExecTransformer. */
   def genInputPartitionSeq(
       relation: HadoopFsRelation,

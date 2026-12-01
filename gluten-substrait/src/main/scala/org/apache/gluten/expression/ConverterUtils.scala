@@ -263,7 +263,9 @@ object ConverterUtils extends Logging {
       case _: NullType =>
         TypeBuilder.makeNothing()
       case unknown =>
-        throw new GlutenNotSupportException(s"Type $unknown not supported.")
+        BackendsApiManager.getTransformerApiInstance.extraTypeNode(unknown, nullable).getOrElse {
+          throw new GlutenNotSupportException(s"Type $unknown not supported.")
+        }
     }
   }
 

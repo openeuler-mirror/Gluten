@@ -56,6 +56,8 @@ trait ValidatorApi {
    */
   def doSchemaValidate(schema: DataType): Option[String] = None
 
+  def doSchemaValidate(plan: SparkPlan): Option[String] = doSchemaValidate(plan.schema)
+
   /** Validate against ColumnarShuffleExchangeExec. */
   def doColumnarShuffleExchangeExecValidate(
       outputAttributes: Seq[Attribute],

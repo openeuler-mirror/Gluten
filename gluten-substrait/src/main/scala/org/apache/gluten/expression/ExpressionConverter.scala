@@ -758,11 +758,18 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           ss
         )
       case expr =>
-        GenericExpressionTransformer(
-          substraitExprName,
-          expr.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
-          expr
-        )
+        val api = BackendsApiManager.getSparkPlanExecApiInstance
+        val extra = if (api.customExpressionConverterClasses.contains(expr.getClass)) {
+          api.extraExpressionConverter(substraitExprName, expr, attributeSeq)
+        } else {
+          None
+        }
+        extra.getOrElse {
+          GenericExpressionTransformer(
+            substraitExprName,
+            expr.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
+            expr)
+        }
     }
   }
 
