@@ -41,10 +41,4 @@ case class OmniPaimonDynamicPartitionOverwriteExec(original: SparkPlan)
     Nil
   }
 
-  override def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): SparkPlan = {
-    if (newChildren.nonEmpty) {
-      throw new IllegalArgumentException("OmniPaimonDynamicPartitionOverwriteExec is a leaf node")
-    }
-    this
-  }
 }
