@@ -82,19 +82,14 @@ class GlutenConfig(conf: SQLConf) extends Logging {
   def forceShuffledHashJoin: Boolean = conf.getConf(COLUMNAR_FORCE_SHUFFLED_HASH_JOIN_ENABLED)
 
   /**
-   * Off-heap is set and at or below the small-memory threshold. Operators that keep a
-   * full hash table in that shared pool should stay on Spark.
+   * Small off-heap fallback is enabled. Operators that keep a full hash table in the
+   * off-heap pool should stay on Spark.
    */
-  def smallOffHeap: Boolean = {
-    val threshold = conf.getConf(COLUMNAR_OMNI_SMALL_OFFHEAP_THRESHOLD)
-    val bytes = offHeapMemorySize
-    threshold > 0 && bytes > 0 && bytes <= threshold
-  }
+  def smallOffHeap: Boolean = conf.getConf(COLUMNAR_OMNI_SMALL_OFFHEAP_FALLBACK_ENABLED)
 
   /**
-   * Off-heap at or below the small-memory threshold. Existence joins are then planned as
-   * sort-merge join, because their shuffled hash join keeps a full build-side table in
-   * that pool.
+   * Small off-heap fallback is enabled. Existence joins are then planned as sort-merge
+   * join, because their shuffled hash join keeps a full build-side table in that pool.
    */
   def preferSortMergeJoinOnSmallOffHeap: Boolean = smallOffHeap
 
@@ -2743,16 +2738,15 @@ object GlutenConfig {
     .booleanConf
     .createWithDefault(false)
 
-  val COLUMNAR_OMNI_SMALL_OFFHEAP_THRESHOLD =
-    buildConf("spark.gluten.sql.columnar.backend.omni.smallOffHeapThreshold")
+  val COLUMNAR_OMNI_SMALL_OFFHEAP_FALLBACK_ENABLED =
+    buildConf("spark.gluten.sql.columnar.backend.omni.smallOffHeapFallback.enabled")
       .internal()
-      .doc("When the off-heap size is at or below this value, keep operators whose hash table " +
-        "may not fit the off-heap pool away from Omni: existence joins are planned as " +
-        "sort-merge join instead of shuffled hash join, and aggregations over Expand " +
-        "(rollup, cube, grouping sets) with variable-length group keys fall back to Spark. " +
-        "0 disables it.")
-      .bytesConf(ByteUnit.BYTE)
-      .createWithDefaultString("10g")
+      .doc("For small off-heap deployments, keep operators whose hash table may not fit the " +
+        "off-heap pool away from Omni: existence joins are planned as sort-merge join instead " +
+        "of shuffled hash join, and aggregations over Expand (rollup, cube, grouping sets) " +
+        "with variable-length group keys fall back to Spark.")
+      .booleanConf
+      .createWithDefault(false)
 
   val COLUMNAR_OMNI_CATALOG_CACHE_SIZE = buildConf("spark.gluten.sql.columnar.backend.omni.catalog.cache.size")
     .internal()
