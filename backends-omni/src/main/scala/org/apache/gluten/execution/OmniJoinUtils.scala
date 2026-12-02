@@ -158,13 +158,11 @@ object OmniJoinUtils {
    * EXPRESSION_NOT_SUPPORT, so the join has to fallback to Spark.
    */
   def isUnsupportedJoinFilter(condition: Option[Expression]): Boolean = {
-    condition.exists(
-      _.exists {
-        expr =>
-          expr.dataType match {
-            case _: ArrayType | _: MapType | _: StructType => true
-            case _ => false
-          }
-      })
+    def containsComplexType(expr: Expression): Boolean = expr.dataType match {
+      case _: ArrayType | _: MapType | _: StructType => true
+      case _ => expr.children.exists(containsComplexType)
+    }
+
+    condition.exists(containsComplexType)
   }
 }
