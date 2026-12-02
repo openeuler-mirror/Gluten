@@ -6,10 +6,12 @@
 #include "SubstraitToOmniPlanValidator.h"
 #include <google/protobuf/wrappers.pb.h>
 #include <re2/re2.h>
+#include <functional>
 #include <string>
 #include "expression/expr_verifier.h"
 #include "expression/expr_printer.h"
 #include "expression/expressions.h"
+#include "util/debug.h"
 
 namespace omniruntime {
 namespace {
@@ -89,7 +91,7 @@ bool ValidatePattern(const std::string &pattern, std::string &error)
     LogValidateMsg(Format("Validation failed at file:{}, line:{}, function:{}, reason:{}", ExtractFileName(__FILE__),  \
         __LINE__, __FUNCTION__, reason))
 
-const std::unordered_set<std::string> kBlackList = {"get_struct_field"};
+const std::unordered_set<std::string> kBlackList = {};
 
 bool NeedCheckInputTypeForWindowAgg(op::FunctionType functionType)
 {
@@ -954,10 +956,18 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::ProjectRel &proje
     }
     // Try to compile the expressions. If there is any unregistered function or
     // mismatched type, exception will be thrown.
-    ExprVerifier ev;
-    for (const auto &expression : expressions) {
+    for (size_t index = 0; index < expressions.size(); ++index) {
+        const auto &expression = expressions[index];
+        // Verifier state belongs to one expression tree, not the whole Project.
+        ExprVerifier ev;
         if (!ev.VisitExpr(*expression)) {
-            LOG_VALIDATION_MSG("OmniExpr validation fail!");
+            ExprPrinter printer;
+            const auto expressionTree = printer.Print(*expression);
+            const auto expressionId = std::to_string(std::hash<std::string>{}(projectExprs[index].SerializeAsString()));
+            LOG_VALIDATION_MSG("OmniExpr validation fail! project expression index=" + std::to_string(index) +
+                ", expression_id=" + expressionId + ", reason=" + ev.GetUnSupportedReason());
+            LogWarn("Full expression tree of failed project expression (index=%d, expression_id=%s):\n%s",
+                static_cast<int>(index), expressionId.c_str(), expressionTree.c_str());
             return false;
         }
     }

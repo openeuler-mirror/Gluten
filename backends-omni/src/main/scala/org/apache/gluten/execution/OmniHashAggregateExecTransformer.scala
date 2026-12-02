@@ -34,6 +34,8 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.expression.UDFResolver
+import org.apache.spark.sql.hive.HiveUDAFInspector
 import org.apache.spark.sql.types._
 
 import java.util.{ArrayList => JArrayList, List => JList}
@@ -100,7 +102,7 @@ abstract class HashAggregateExecTransformer(
           }
           AggregateFunctionsBuilder.createWithName(args, name, inputTypes)
         case None =>
-          AggregateFunctionsBuilder.create(args, aggregateFunction)
+          OmniAggregateFunctionsBuilder.create(args, aggregateFunction, aggregateMode)
       }
       aggregateNodeList.add(
         ExpressionBuilder.makeAggregateFunction(
@@ -125,7 +127,7 @@ abstract class HashAggregateExecTransformer(
             else aggregateFunction.inputAggBufferAttributes.map(_.dataType)
             AggregateFunctionsBuilder.createWithName(args, name, inputTypes)
           case None =>
-            AggregateFunctionsBuilder.create(args, aggregateFunction)
+            OmniAggregateFunctionsBuilder.create(args, aggregateFunction, aggregateMode)
         }
         aggregateNodeList.add(
           ExpressionBuilder.makeAggregateFunction(
@@ -156,8 +158,9 @@ abstract class HashAggregateExecTransformer(
     var completeOnlySupported = Set(
       classOf[Sum], classOf[Min], classOf[Max], classOf[Count],
       classOf[Average], classOf[First], classOf[Last], classOf[ApproximatePercentile],
+      classOf[CollectList], classOf[OmniCollectList],
+      classOf[CollectSet], classOf[OmniCollectSet],
       classOf[OmniCountDistinct],
-      classOf[OmniCollectSet], classOf[OmniCollectList],
     )
 
     val supported = mode match {
@@ -169,6 +172,13 @@ abstract class HashAggregateExecTransformer(
     child.output.zipWithIndex.foreach {
       case (attr, _) =>
         sparkTypeToOmniTypeWithComplex(attr.dataType, attr.metadata)
+    }
+
+    def isRegisteredHiveUdaf: Boolean = {
+      HiveUDAFInspector.getUDAFClassName(agg.aggregateFunction) match {
+        case Some(udafClass) => UDFResolver.UDAFNames.contains(udafClass)
+        case None => false
+      }
     }
 
     if (supported.exists(_.isInstance(agg.aggregateFunction)) ||
@@ -188,6 +198,10 @@ abstract class HashAggregateExecTransformer(
       }
     } else if (OmniExpressionAdaptor.isRegrAggregateByClassName(agg.aggregateFunction)) {
       toOmniAggFunType(agg)
+      true
+    } else if (isRegisteredHiveUdaf) {
+      // Dynamic UDAFs are resolved by OmniAggregateFunctionsBuilder while building Substrait.
+      // They are not part of the static OmniExpressionAdaptor.toOmniAggFunType table.
       true
     } else {
       false
@@ -408,7 +422,8 @@ abstract class HashAggregateExecTransformer(
     }
 
     val allowFlushStr = if (allowFlush) "1" else "0"
-    val str = s"allowFlush=$allowFlushStr\n"
+    val sortedAggStr = if (isSortAggregation) "1" else "0"
+    val str = s"allowFlush=$allowFlushStr\nisSorted=$sortedAggStr\n"
     val optimization =
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         StringValue.newBuilder.setValue(str).build)
@@ -446,7 +461,9 @@ case class OmniAdaptiveHashAggregateExecTransformer(
     s"OmniAdaptive${super.verboseString(maxFields)}"
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExecTransformer = {
-    copy(child = newChild)
+    val newAggregate = copy(child = newChild)
+    newAggregate.setSortAggregation(isSortAggregation)
+    newAggregate
   }
 }
 
@@ -476,6 +493,8 @@ case class OmniHashAggregateExecTransformer(
     s"Omni${super.verboseString(maxFields)}"
 
   override protected def withNewChildInternal(newChild: SparkPlan): HashAggregateExecTransformer = {
-    copy(child = newChild)
+    val newAggregate = copy(child = newChild)
+    newAggregate.setSortAggregation(isSortAggregation)
+    newAggregate
   }
 }

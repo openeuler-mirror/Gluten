@@ -16,6 +16,7 @@
  */
 
 #include "SubstraitParser.h"
+#include "udf/UdfLoader.h"
 #include <string>
 #include "google/protobuf/wrappers.pb.h"
 
@@ -138,7 +139,7 @@ void SubstraitParser::ParseColumnTypes(
                 columnTypes.push_back(ColumnType::kRowIndex);
                 break;
             default:
-                std::cout << "Thread.currentThread() parseColumnTypes" ;
+                OMNI_THROW("PARSE_ERROR", "Unsupported column type.");
         }
     }
     return;
@@ -151,6 +152,10 @@ std::pair<SubstraitToOmniExprType, std::string> SubstraitParser::FindOmniFunctio
     std::string funcName = GetNameBeforeDelimiter(funcSpec);
     if (funcName.find(HIVE_SIMPLE_TAG) == 0) {
         return {HIVE_UDF_FUNCTION_OMNI_EXPR_TYPE, funcName.erase(0, HIVE_SIMPLE_TAG.length())};
+    }
+    // Native plugin names (including JVM class names) are not in the builtin map.
+    if (gluten::UdfLoader::isRegisteredUdf(funcName) || gluten::UdfLoader::isRegisteredUdaf(funcName)) {
+        return {FUNCTION_OMNI_EXPR_TYPE, funcName};
     }
     return MapToOmniFunction(funcName);
 }
@@ -470,8 +475,21 @@ op::FunctionType SubstraitParser::ParseFunctionType(
     } else if (funcName == "approx_percentile") {
         return op::OMNI_AGGREGATION_TYPE_APPROX_PERCENTILE;
     } else {
+        const auto udafName = GetNameBeforeDelimiter(funcName);
+        if (gluten::UdfLoader::isRegisteredUdaf(udafName)) {
+            return op::OMNI_AGGREGATION_TYPE_UDAF;
+        }
         OMNI_THROW("Substrait Error:", "Unsupported aggregate or window function: {}", funcName);
     }
+}
+
+std::string SubstraitParser::ResolveUdafName(const std::string &funcName)
+{
+    const auto udafName = GetNameBeforeDelimiter(funcName);
+    if (gluten::UdfLoader::isRegisteredUdaf(udafName)) {
+        return udafName;
+    }
+    return "";
 }
 
 std::unordered_map<std::string, std::pair<SubstraitToOmniExprType, std::string>>
@@ -504,6 +522,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"cast", {FUNCTION_OMNI_EXPR_TYPE, "CAST"}},
     {"abs", {FUNCTION_OMNI_EXPR_TYPE, "abs"}},
     {"array", {FUNCTION_OMNI_EXPR_TYPE, "array"}},
+    {"get_struct_field", {FUNCTION_OMNI_EXPR_TYPE, "get_struct_field"}},
     {"get_array_item", {FUNCTION_OMNI_EXPR_TYPE, "get_array_item"}},
     {"round", {FUNCTION_OMNI_EXPR_TYPE, "round"}},
     {"rlike", {FUNCTION_OMNI_EXPR_TYPE, "RLike"}},
@@ -627,6 +646,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"kurtosis", {FUNCTION_OMNI_EXPR_TYPE, "kurtosis"}},
     {"zip_with", {FUNCTION_OMNI_EXPR_TYPE, "zip_with"}},
     {"transform", {FUNCTION_OMNI_EXPR_TYPE, "transform"}},
+    {"aggregate", {FUNCTION_OMNI_EXPR_TYPE, "aggregate"}},
     {"transform_keys", {FUNCTION_OMNI_EXPR_TYPE, "transform_keys"}},
     {"transform_values", {FUNCTION_OMNI_EXPR_TYPE, "transform_values"}},
     {"map_filter", {FUNCTION_OMNI_EXPR_TYPE, "map_filter"}},
@@ -636,6 +656,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"lambdafunction", {FUNCTION_OMNI_EXPR_TYPE, "lambdafunction"}},
     {"namedlambdavariable", {FUNCTION_OMNI_EXPR_TYPE, "namedlambdavariable"}},
     {"map_from_arrays", {FUNCTION_OMNI_EXPR_TYPE, "map_from_arrays"}},
+    {"sequence", {FUNCTION_OMNI_EXPR_TYPE, "sequence"}},
     {"map_zip_with", {FUNCTION_OMNI_EXPR_TYPE, "map_zip_with"}},
     {"acosh", {FUNCTION_OMNI_EXPR_TYPE, "acosh"}},
     {"acos", {FUNCTION_OMNI_EXPR_TYPE, "acos"}},
@@ -647,6 +668,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"atan2", {FUNCTION_OMNI_EXPR_TYPE, "atan2"}},
     {"cos", {FUNCTION_OMNI_EXPR_TYPE, "cos"}},
     {"cosh", {FUNCTION_OMNI_EXPR_TYPE, "cosh"}},
+    {"sin", {FUNCTION_OMNI_EXPR_TYPE, "sin"}},
     {"bit_and", {FUNCTION_OMNI_EXPR_TYPE, "bit_and"}},
     {"bit_or", {FUNCTION_OMNI_EXPR_TYPE, "bit_or"}},
     {"bit_xor", {FUNCTION_OMNI_EXPR_TYPE, "bit_xor"}},

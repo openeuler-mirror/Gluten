@@ -335,7 +335,7 @@ object GlutenPaimonSourceUtil extends Logging {
         case _: FloatType => String.valueOf(row.getFloat(index))
         case _: DoubleType => String.valueOf(row.getDouble(index))
         case _: DateType => DateFormatter.apply().format(row.getInt(index))
-        case TimestampType | TimestampNTZType =>
+        case timestamp if isTimestampPartitionType(timestamp) =>
           val ts = row.getTimestamp(index, 6)
           if (ts == null) PaimonNullPartition
           else toOmniTimestampPartitionValue(ts.toString)
@@ -382,9 +382,13 @@ object GlutenPaimonSourceUtil extends Logging {
    */
   private def toNativePartitionValue(value: String, dataType: DataType): String = {
     dataType match {
-      case TimestampType | TimestampNTZType => toOmniTimestampPartitionValue(value)
+      case timestamp if isTimestampPartitionType(timestamp) => toOmniTimestampPartitionValue(value)
       case _ => value
     }
+  }
+
+  private def isTimestampPartitionType(dataType: DataType): Boolean = {
+    dataType == TimestampType || dataType.typeName == "timestamp_ntz"
   }
 
   private def toOmniTimestampPartitionValue(value: String): String = {

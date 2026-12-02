@@ -93,19 +93,23 @@ object ExpressionConverter extends SQLConfHelper with Logging {
       udf: ScalaUDF,
       attributeSeq: Seq[Attribute],
       expressionsMap: Map[Class[_], String]): ExpressionTransformer = {
-    if (udf.udfName.isEmpty) {
-      throw new GlutenNotSupportException("UDF name is not found!")
-    }
-    val substraitExprName = UDFMappings.scalaUDFMap.get(udf.udfName.get)
-    substraitExprName match {
-      case Some(name) =>
-        GenericExpressionTransformer(
-          name,
-          udf.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
-          udf)
-      case _ =>
-        throw new GlutenNotSupportException(s"Not supported scala udf: $udf.")
-    }
+    BackendsApiManager.getSparkPlanExecApiInstance
+      .genNativeScalaUDFTransformer(udf, attributeSeq)
+      .getOrElse {
+        if (udf.udfName.isEmpty) {
+          throw new GlutenNotSupportException("UDF name is not found!")
+        }
+        val substraitExprName = UDFMappings.scalaUDFMap.get(udf.udfName.get)
+        substraitExprName match {
+          case Some(name) =>
+            GenericExpressionTransformer(
+              name,
+              udf.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
+              udf)
+          case _ =>
+            throw new GlutenNotSupportException(s"Not supported scala udf: $udf.")
+        }
+      }
   }
 
   private def genRescaleDecimalTransformer(
@@ -403,13 +407,16 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           m)
       case getStructField: GetStructField =>
         try {
-          val bindRef =
-            bindGetStructField(getStructField, attributeSeq)
+          val ordinal =
+            BackendsApiManager.getSparkPlanExecApiInstance.resolveStructFieldOrdinal(
+              getStructField,
+              attributeSeq,
+              bindGetStructField(getStructField, attributeSeq).ordinal)
           // Different backends may have different result.
           BackendsApiManager.getSparkPlanExecApiInstance.genGetStructFieldTransformer(
             substraitExprName,
             replaceWithExpressionTransformer0(getStructField.child, attributeSeq, expressionsMap),
-            bindRef.ordinal,
+            ordinal,
             getStructField)
         } catch {
           case e: IllegalStateException =>

@@ -366,6 +366,8 @@
               <rules>
                 <banDuplicateClasses>
                   <ignoreClasses>
+                    <!-- Both customer Spark provided dependencies embed this runtime helper. -->
+                    <ignoreClass>org.fusesource.hawtjni.runtime.Library</ignoreClass>
                     <!-- The UnusedStubClass from Spark -->
                     <ignoreClass>org.apache.spark.unused.UnusedStubClass</ignoreClass>
                     <!-- jdo -->

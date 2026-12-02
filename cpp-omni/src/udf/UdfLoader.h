@@ -20,6 +20,8 @@
 #include <boost/container_hash/hash.hpp>
 #include <google/protobuf/arena.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <mutex>
 #include <vector>
 
 #include <expression/HiveTypeParser.h>
@@ -58,23 +60,33 @@ public:
 
     std::unordered_set<std::shared_ptr<UdfSignature>> getRegisteredUdfSignatures();
 
-    void registerUdf() const;
+    void registerUdf();
+
+    std::unordered_set<std::string> getRegisteredUdafNames();
+
+    std::unordered_set<std::string> getRegisteredUdfNames();
+
+    static bool isRegisteredUdf(const std::string &name);
+
+    static bool isRegisteredUdaf(const std::string &name);
+
+    static std::string getRegisteredUdafIntermediateType(const std::string &name);
 
 private:
     void loadUdfLibrariesInternal(const std::vector<std::string> &libPaths);
 
     std::string toSubstraitTypeStr(const std::string &type);
 
-    std::string toSubstraitTypeStr(int32_t numArgs, const char **args);
-
-    fbhive::HiveTypeParser parser_{};
+    std::recursive_mutex stateMutex_;
+    bool signaturesLoaded_{false};
 
     std::unordered_map<std::string, void *> handles_;
     google::protobuf::Arena arena_{};
 
-    OmniToSubstraitTypeConvertor convertor_{};
+    omniruntime::OmniToSubstraitTypeConvertor convertor_{};
 
     std::unordered_set<std::shared_ptr<UdfSignature>> signatures_;
-    std::unordered_set<std::string> names_;
+    std::unordered_set<std::string> udafNames_;
+    std::unordered_set<std::string> udfNames_;
 };
 } // namespace gluten

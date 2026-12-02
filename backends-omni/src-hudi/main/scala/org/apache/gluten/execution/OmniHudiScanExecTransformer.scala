@@ -99,7 +99,10 @@ case class OmniHudiScanExecTransformer(
     val optimization =
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         StringValue.newBuilder.setValue(optimizationContent).build)
-    val filter = pushedDownFilters.reduceOption(org.apache.spark.sql.sources.And(_, _))
+    val filter = SparkShimLoader
+      .getSparkShims
+      .getPushedDownFilters(relation, dataFilters)
+      .reduceOption(org.apache.spark.sql.sources.And(_, _))
     val json = this.fileFormat match {
       case ReadFileFormat.OrcReadFormat =>
         new OrcPushFilterBuilder(relation.dataSchema, requiredSchema).buildPushFilterJson(

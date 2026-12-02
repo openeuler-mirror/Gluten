@@ -62,10 +62,4 @@ case class OmniPaimonOverwriteByExpressionExecV1(original: OverwriteByExpression
     Nil
   }
 
-  override def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): SparkPlan = {
-    if (newChildren.nonEmpty) {
-      throw new IllegalArgumentException("OmniPaimonOverwriteByExpressionExecV1 is a leaf node")
-    }
-    this
-  }
 }

@@ -35,8 +35,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.gluten.expression.OmniExpressionAdaptor;
 import org.apache.orc.impl.writer.TimestampTreeWriter;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils;
 import org.apache.spark.sql.catalyst.util.RebaseDateTime;
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute;
 import org.apache.spark.sql.sources.And;
 import org.apache.spark.sql.sources.EqualTo;
 import org.apache.spark.sql.sources.Filter;
@@ -194,7 +196,7 @@ public class OrcPushFilterBuilder {
 
     private void addJulianGregorianInfo(JSONObject job) {
         TimestampUtil instance = TimestampUtil.getInstance();
-        JulianGregorianRebase julianObject = instance.getJulianObject(TimeZone.getDefault().getID());
+        JulianGregorianRebase julianObject = instance.getOrcReadRebase(TimeZone.getDefault().getID());
         if (julianObject == null) {
             return;
         }
@@ -354,19 +356,63 @@ public class OrcPushFilterBuilder {
     }
 
     private Pair<String, OrcPredicateDataType> getOrcPredicateDataType(String attribute, StructType inputSchema) {
-        if (attribute.contains(".")) {
-            String[] args = attribute.split("\\.");
-            StructField field = inputSchema.apply(args[0]);
-            if (field.dataType() instanceof StructType) {
-                StructType struct = (StructType) field.dataType();
-                return getOrcPredicateDataType(args[1], struct);
-            } else {
-                throw new UnsupportedOperationException("Unsupported orc push down filter data type: "
-                        + field.dataType().getClass().getSimpleName());
+        // ORC permits a top-level field name to contain '.', for example `logHead.neId`.
+        // Resolve the complete field name before interpreting '.' as a nested Struct path.
+        for (StructField field : inputSchema.fields()) {
+            if (field.name().equals(attribute)) {
+                return Pair.of(attribute, getType(field));
             }
         }
-        StructField field = inputSchema.apply(attribute);
-        return Pair.of(attribute, getType(field));
+        String unquotedAttribute = unquoteTopLevelIdentifier(attribute);
+        if (!unquotedAttribute.equals(attribute)) {
+            for (StructField field : inputSchema.fields()) {
+                if (field.name().equals(unquotedAttribute)) {
+                    return Pair.of(unquotedAttribute, getType(field));
+                }
+            }
+        }
+        scala.collection.Seq<String> parts = predicatePath(attribute, inputSchema);
+        StructType schema = inputSchema;
+        StructField field = null;
+        for (int i = 0; i < parts.size(); i++) {
+            field = schema.apply(parts.apply(i));
+            if (i + 1 < parts.size()) {
+                if (!(field.dataType() instanceof StructType)) {
+                    throw new UnsupportedOperationException("Non-struct in predicate path: " + attribute);
+                }
+                schema = (StructType) field.dataType();
+            }
+        }
+        return Pair.of(StringUtils.join(scala.collection.JavaConverters.seqAsJavaList(parts), "."), getType(field));
+    }
+
+    private String unquoteTopLevelIdentifier(String attribute) {
+        if (attribute.length() >= 2 && attribute.startsWith("`") && attribute.endsWith("`")
+                && !attribute.contains("`.`")) {
+            return attribute.substring(1, attribute.length() - 1).replace("``", "`");
+        }
+        return attribute;
+    }
+
+    // The Scala parser throws AnalysisException without a Java throws declaration.
+    private static scala.collection.Seq<String> parseAttributeName(String attribute) throws AnalysisException {
+        return UnresolvedAttribute.parseAttributeName(attribute);
+    }
+
+    private scala.collection.Seq<String> predicatePath(String attribute, StructType schema) {
+        scala.collection.Seq<String> parts;
+        try {
+            parts = parseAttributeName(attribute);
+        } catch (AnalysisException e) {
+            throw new UnsupportedOperationException("Invalid predicate identifier: " + attribute, e);
+        }
+        // Spark can also emit raw names when nested pushdown is disabled. Do not guess if
+        // that raw name could bind a different field than its SQL-quoted interpretation.
+        if (!attribute.contains(".") && Arrays.asList(schema.fieldNames()).contains(attribute)
+                && (parts.size() != 1 || !parts.head().equals(attribute))) {
+            throw new UnsupportedOperationException("Ambiguous predicate identifier: " + attribute);
+        }
+        return parts;
     }
 
     private OrcPredicateDataType getType(StructField field) {
@@ -457,7 +503,8 @@ public class OrcPushFilterBuilder {
         } else if (filterPredicate instanceof LessThanOrEqual) {
             addToJsonExpressionTree("leaf-" + leafIndex, jsonExpressionTree, false);
             addLiteralToJsonLeaves("leaf-" + leafIndex, OrcLeafOperator.LESS_THAN_EQUALS, jsonLeaves,
-                    ((LessThanOrEqual) filterPredicate).attribute(), ((LessThanOrEqual) filterPredicate).value(), null);
+                    ((LessThanOrEqual) filterPredicate).attribute(),
+                    ((LessThanOrEqual) filterPredicate).value(), null);
             leafIndex++;
             // For IsNotNull/IsNull/In, pass literal = "" to native to avoid throwing exception.
         } else if (filterPredicate instanceof IsNotNull) {
@@ -473,7 +520,8 @@ public class OrcPushFilterBuilder {
         } else if (filterPredicate instanceof In) {
             addToJsonExpressionTree("leaf-" + leafIndex, jsonExpressionTree, false);
             addLiteralToJsonLeaves("leaf-" + leafIndex, OrcLeafOperator.IN, jsonLeaves,
-                    ((In) filterPredicate).attribute(), null, Arrays.stream(((In) filterPredicate).values()).toArray());
+                    ((In) filterPredicate).attribute(), null,
+                    Arrays.stream(((In) filterPredicate).values()).toArray());
             leafIndex++;
         } else {
             throw new UnsupportedOperationException("Unsupported orc push down filter operation: "
@@ -572,7 +620,13 @@ public class OrcPushFilterBuilder {
                 + literal.getClass().getSimpleName());
     }
 
-    private String buildVecPredicateCondition(Filter filterPredicate) {
+    /**
+     * Builds the native vector predicate using indexes in the included-column list.
+     *
+     * @param filterPredicate Spark filter to translate
+     * @return serialized vector predicate
+     */
+    public String buildVecPredicateCondition(Filter filterPredicate) {
         Map<String, Integer> nameToIndex = IntStream.range(0, includedColumns.size())
                 .boxed()
                 .collect(Collectors.toMap(includedColumns::get, i -> i));
@@ -619,14 +673,20 @@ public class OrcPushFilterBuilder {
 
     private PredicateCondition buildLeafPredicateCondition(PredicateOperatorType op, String attribute, Object literal,
                                                            Map<String, Integer> nameToIndex) {
-        Integer index = nameToIndex.get(attribute);
+        scala.collection.Seq<String> parts = predicatePath(attribute, requiredSchema);
+        if (parts.size() != 1) {
+            throw new UnsupportedOperationException(
+                    "Nested fields are not supported by orc vec predicates: " + attribute);
+        }
+        String columnName = parts.head();
+        Integer index = nameToIndex.get(columnName);
         if (index == null) {
             throw new UnsupportedOperationException("Attribute is not found in nameToIndex. attribute: " + attribute);
         }
         if (op == PredicateOperatorType.IS_NOT_NULL || op == PredicateOperatorType.IS_NULL) {
             return new LeafPredicateCondition(op, index, DataType.DataTypeId.OMNI_INT, "-1");
         }
-        DataType.DataTypeId dataType = getSupportPredicateDataType(attribute);
+        DataType.DataTypeId dataType = getSupportPredicateDataType(columnName);
         String value = getLiteralValue(literal);
         return new LeafPredicateCondition(op, index, dataType, value);
     }

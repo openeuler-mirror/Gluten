@@ -32,10 +32,4 @@ case class OmniDeltaOverwriteByExpressionExecV1(original: SparkPlan) extends Lea
     }
   }
 
-  override def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): SparkPlan = {
-    if (newChildren.nonEmpty) {
-      throw new IllegalArgumentException("OmniDeltaOverwriteByExpressionExecV1 is a leaf node")
-    }
-    this
-  }
 }

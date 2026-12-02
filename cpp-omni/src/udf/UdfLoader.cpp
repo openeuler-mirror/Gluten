@@ -17,10 +17,15 @@
 
 #include <dlfcn.h>
 #include <google/protobuf/arena.h>
-#include <vector>
 #include <filesystem>
+#include <limits>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <vector>
 
 #include "Udf.h"
+#include "Udaf.h"
 #include "UdfLoader.h"
 #include "type/data_type.h"
 
@@ -32,6 +37,9 @@
 namespace {
 void *loadSymFromLibrary(void *handle, const std::string &libPath, const std::string &func, bool throwIfNotFound = true)
 {
+    if (handle == nullptr) {
+        throw std::runtime_error("Library handle is null for " + libPath + ": " + dlerror());
+    }
     void *sym = dlsym(handle, func.c_str());
     if (!sym && throwIfNotFound) {
         throw std::runtime_error(func + " not found in " + libPath);
@@ -84,6 +92,7 @@ std::vector<std::string> splitPaths(const std::string &s, bool checkExists)
 namespace gluten {
 void UdfLoader::loadUdfLibraries(const std::string &libPaths)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto &paths = splitPaths(libPaths, /*checkExists=*/true);
     loadUdfLibrariesInternal(paths);
 }
@@ -92,32 +101,25 @@ void UdfLoader::loadUdfLibrariesInternal(const std::vector<std::string> &libPath
 {
     for (const auto &libPath : libPaths) {
         if (handles_.find(libPath) == handles_.end()) {
+            dlerror();
             void *handle = dlopen(libPath.c_str(), RTLD_LAZY);
+            if (handle == nullptr) {
+                throw std::runtime_error("Failed to load udf library: " + libPath + ", error: " + dlerror());
+            }
             handles_[libPath] = handle;
+            signaturesLoaded_ = false;
+            signatures_.clear();
+            udfNames_.clear();
+            udafNames_.clear();
         }
-        std::cout << "Successfully loaded udf library: " << libPath;
     }
 }
 
 std::string UdfLoader::toSubstraitTypeStr(const std::string &type)
 {
-    auto returnType = parser_.parse(type);
+    omniruntime::type::fbhive::HiveTypeParser parser;
+    auto returnType = parser.parse(type);
     auto substraitType = convertor_.toSubstraitType(arena_, returnType);
-
-    std::string output;
-    substraitType.SerializeToString(&output);
-    return output;
-}
-
-std::string UdfLoader::toSubstraitTypeStr(int32_t numArgs, const char **args)
-{
-    std::vector<DataTypePtr> argTypes;
-    argTypes.resize(numArgs);
-    for (auto i = 0; i < numArgs; ++i) {
-        argTypes[i] = parser_.parse(args[i]);
-    }
-    auto rowType = std::make_shared<RowType>(argTypes);
-    auto substraitType = convertor_.toSubstraitType(arena_, rowType);
 
     std::string output;
     substraitType.SerializeToString(&output);
@@ -126,52 +128,180 @@ std::string UdfLoader::toSubstraitTypeStr(int32_t numArgs, const char **args)
 
 std::unordered_set<std::shared_ptr<UdfLoader::UdfSignature>> UdfLoader::getRegisteredUdfSignatures()
 {
-    if (!signatures_.empty()) {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+    if (signaturesLoaded_) {
         return signatures_;
     }
+    // Publish only a complete snapshot. A failed entry must not leave a partial
+    // cache that later lookups mistake for successful registration.
+    std::unordered_set<std::shared_ptr<UdfSignature>> signatures;
     for (const auto &item : handles_) {
         const auto &libPath = item.first;
         const auto &handle = item.second;
-
-        // Handle UDFs.
-        void *getNumUdfSym = loadSymFromLibrary(handle, libPath, GLUTEN_TOSTRING(GLUTEN_GET_NUM_UDF), false);
-        if (getNumUdfSym) {
-            auto getNumUdf = reinterpret_cast<int (*)()>(getNumUdfSym);
-            int numUdf = getNumUdf();
-            // allocate
-            auto *udfEntries = static_cast<UdfEntry *>(malloc(sizeof(UdfEntry) * numUdf));
-            if (udfEntries == nullptr) {
-                throw std::runtime_error("malloc failed");
-            }
-
-            void *getUdfEntriesSym = loadSymFromLibrary(handle, libPath, GLUTEN_TOSTRING(GLUTEN_GET_UDF_ENTRIES));
-            auto getUdfEntries = reinterpret_cast<void (*)(UdfEntry *)>(getUdfEntriesSym);
-            getUdfEntries(udfEntries);
-
-            for (auto i = 0; i < numUdf; ++i) {
-                const auto &entry = udfEntries[i];
-                if (entry.dataType == nullptr || (entry.numArgs > 0 && entry.argTypes == nullptr)) {
-                    throw std::runtime_error("Invalid UDF entry: dataType is null, or argTypes is null with numArgs > 0");
+        auto parseEntry = [&](const char *kind, int index, const char *name,
+                              const char *returnType, int numArgs, const char **args,
+                              const char *intermediate) {
+            std::ostringstream raw;
+            raw << "UDF metadata library=" << std::quoted(libPath) << " kind=" << kind
+                << " entry=" << index << " name=" << std::quoted(name ? name : "<null>")
+                << " return=" << std::quoted(returnType ? returnType : "<null>")
+                << " numArgs=" << numArgs;
+            if (numArgs >= 0 && args) {
+                for (int arg = 0; arg < numArgs; ++arg) {
+                    raw << " arg[" << arg << "]=" << std::quoted(args[arg] ? args[arg] : "<null>");
                 }
-                auto dataType = toSubstraitTypeStr(entry.dataType);
-                auto argTypes = toSubstraitTypeStr(entry.numArgs, entry.argTypes);
-                signatures_.insert(std::make_shared<UdfSignature>(entry.name, dataType, argTypes, entry.variableArity,
-                    entry.allowTypeConversion));
             }
-            free(udfEntries);
-        } else {
-            std::cout << "No UDF found in " << libPath;
+            if (intermediate) raw << " intermediate=" << std::quoted(intermediate);
+            const std::string context = raw.str();
+            // Emit the complete raw entry before invoking HiveTypeParser.
+            std::clog << context << std::endl;
+            auto checkedType = [&](const char *value, const std::string &field) {
+                if (!value || value[0] == '\0') {
+                    throw std::runtime_error(context + ": empty/null " + field);
+                }
+                try {
+                    return toSubstraitTypeStr(std::string(value));
+                } catch (const std::exception &e) {
+                    throw std::runtime_error(context + ": failed " + field + ": " + e.what());
+                }
+            };
+            if (!name || name[0] == '\0' || numArgs < 0 || (numArgs > 0 && !args)) {
+                throw std::runtime_error(context + ": invalid name or argument array/count");
+            }
+            auto output = checkedType(returnType, "returnType");
+            // Parse arguments separately so an exception names the exact argument.
+            std::vector<omniruntime::type::DataTypePtr> types;
+            for (int arg = 0; arg < numArgs; ++arg) {
+                const std::string field = "arg[" + std::to_string(arg) + "]";
+                if (!args[arg] || args[arg][0] == '\0') {
+                    throw std::runtime_error(context + ": empty/null " + field);
+                }
+                try {
+                    omniruntime::type::fbhive::HiveTypeParser parser;
+                    types.push_back(parser.parse(std::string(args[arg])));
+                } catch (const std::exception &e) {
+                    throw std::runtime_error(context + ": failed " + field + ": " + e.what());
+                }
+            }
+            auto row = std::make_shared<omniruntime::type::RowType>(types);
+            auto proto = convertor_.toSubstraitType(arena_, row, /*preserveStructNames=*/intermediate == nullptr);
+            std::string inputs;
+            proto.SerializeToString(&inputs);
+            std::string state;
+            if (intermediate) state = checkedType(intermediate, "intermediateType");
+            return std::make_shared<UdfSignature>(name, output, inputs, state, false, false);
+        };
+        auto countUdf = loadSymFromLibrary(handle, libPath, GLUTEN_TOSTRING(GLUTEN_GET_NUM_UDF), false);
+        if (countUdf) {
+            const int count = reinterpret_cast<int (*)()>(countUdf)();
+            if (count < 0) throw std::runtime_error("Negative UDF count in " + libPath);
+            std::vector<UdfEntry> entries(static_cast<size_t>(count));
+            if (count > 0) {
+                auto fill = loadSymFromLibrary(handle, libPath, GLUTEN_TOSTRING(GLUTEN_GET_UDF_ENTRIES));
+                reinterpret_cast<void (*)(UdfEntry *)>(fill)(entries.data());
+            }
+            for (int i = 0; i < count; ++i) {
+                const auto &e = entries[i];
+                auto sig = parseEntry("UDF", i, e.name, e.dataType, e.numArgs, e.argTypes, nullptr);
+                sig->variableArity = e.variableArity;
+                sig->allowTypeConversion = e.allowTypeConversion;
+                signatures.insert(sig);
+            }
+        }
+        auto countUdaf = loadSymFromLibrary(handle, libPath, GLUTEN_TOSTRING(GLUTEN_GET_NUM_UDAF), false);
+        if (countUdaf) {
+            const int count = reinterpret_cast<int (*)()>(countUdaf)();
+            if (count < 0) throw std::runtime_error("Negative UDAF count in " + libPath);
+            std::vector<UdafEntry> entries(static_cast<size_t>(count));
+            if (count > 0) {
+                auto fill = loadSymFromLibrary(handle, libPath, GLUTEN_TOSTRING(GLUTEN_GET_UDAF_ENTRIES));
+                reinterpret_cast<void (*)(UdafEntry *)>(fill)(entries.data());
+            }
+            for (int i = 0; i < count; ++i) {
+                const auto &e = entries[i];
+                auto sig = parseEntry("UDAF", i, e.name, e.dataType, e.numArgs, e.argTypes, e.intermediateType);
+                if (sig->intermediateType.empty()) {
+                    throw std::runtime_error("Missing UDAF intermediateType for " + std::string(e.name));
+                }
+                sig->variableArity = e.variableArity;
+                sig->allowTypeConversion = e.allowTypeConversion;
+                signatures.insert(sig);
+            }
         }
     }
+    signatures_.swap(signatures);
+    signaturesLoaded_ = true;
     return signatures_;
 }
 
-void UdfLoader::registerUdf() const
+std::unordered_set<std::string> UdfLoader::getRegisteredUdafNames()
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+    if (!udafNames_.empty()) {
+        return udafNames_;
+    }
+    if (signatures_.empty()) {
+        getRegisteredUdfSignatures();
+    }
+    for (const auto &sig : signatures_) {
+        if (!sig->intermediateType.empty()) {
+            udafNames_.insert(sig->name);
+        }
+    }
+    return udafNames_;
+}
+
+std::unordered_set<std::string> UdfLoader::getRegisteredUdfNames()
+{
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+    if (!udfNames_.empty()) {
+        return udfNames_;
+    }
+    if (signatures_.empty()) {
+        getRegisteredUdfSignatures();
+    }
+    for (const auto &sig : signatures_) {
+        if (sig->intermediateType.empty()) {
+            udfNames_.insert(sig->name);
+        }
+    }
+    return udfNames_;
+}
+
+bool UdfLoader::isRegisteredUdf(const std::string &name)
+{
+    return getInstance()->getRegisteredUdfNames().count(name) > 0;
+}
+
+bool UdfLoader::isRegisteredUdaf(const std::string &name)
+{
+    return getInstance()->getRegisteredUdafNames().count(name) > 0;
+}
+
+std::string UdfLoader::getRegisteredUdafIntermediateType(const std::string &name)
+{
+    auto loader = getInstance();
+    std::lock_guard<std::recursive_mutex> lock(loader->stateMutex_);
+    if (!loader->signaturesLoaded_) {
+        loader->getRegisteredUdfSignatures();
+    }
+    for (const auto &sig : loader->signatures_) {
+        if (sig->name == name && !sig->intermediateType.empty()) {
+            return sig->intermediateType;
+        }
+    }
+    return "";
+}
+
+void UdfLoader::registerUdf()
+{
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     for (const auto &item : handles_) {
-        void *sym = loadSymFromLibrary(item.second, item.first, GLUTEN_TOSTRING(GLUTEN_REGISTER_UDF));
-        auto registerUdf = reinterpret_cast<void (*)()>(sym);
-        registerUdf();
+        void *sym = loadSymFromLibrary(item.second, item.first, GLUTEN_TOSTRING(GLUTEN_REGISTER_UDF), false);
+        if (sym) {
+            auto registerUdf = reinterpret_cast<void (*)()>(sym);
+            registerUdf();
+        }
     }
 }
 

@@ -19,6 +19,7 @@ package org.apache.gluten.execution
 import com.google.protobuf.Any
 import org.apache.gluten.backendsapi.BackendsApiManager
 import org.apache.gluten.expression.{AggregateFunctionsBuilder, ConverterUtils, ExpressionConverter, OmniExpressionAdaptor, OmniRegrMeasureBuilder}
+import org.apache.gluten.expression.aggregate.{OmniCollectList, OmniCollectSet}
 import org.apache.gluten.extension.ValidationResult
 import org.apache.gluten.substrait.`type`.{TypeBuilder, TypeNode}
 import org.apache.gluten.substrait.expression.{AggregateFunctionNode, ExpressionBuilder, ExpressionNode}
@@ -29,6 +30,8 @@ import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.expression.UDFResolver
+import org.apache.spark.sql.hive.HiveUDAFInspector
 import org.apache.spark.sql.types._
 
 import java.util.{ArrayList => JArrayList, List => JList}
@@ -95,7 +98,7 @@ case class OmniRollUpOptimizeTransformer(
           }
           AggregateFunctionsBuilder.createWithName(args, name, inputTypes)
         case None =>
-          AggregateFunctionsBuilder.create(args, aggregateFunction)
+          OmniAggregateFunctionsBuilder.create(args, aggregateFunction, aggregateMode)
       }
       aggregateNodeList.add(
         ExpressionBuilder.makeAggregateFunction(
@@ -120,7 +123,7 @@ case class OmniRollUpOptimizeTransformer(
             else aggregateFunction.inputAggBufferAttributes.map(_.dataType)
             AggregateFunctionsBuilder.createWithName(args, name, inputTypes)
           case None =>
-            AggregateFunctionsBuilder.create(args, aggregateFunction)
+            OmniAggregateFunctionsBuilder.create(args, aggregateFunction, aggregateMode)
         }
         aggregateNodeList.add(
           ExpressionBuilder.makeAggregateFunction(
@@ -159,13 +162,24 @@ case class OmniRollUpOptimizeTransformer(
       classOf[Average],
       classOf[First],
       classOf[Last],
-      classOf[ApproximatePercentile]
+      classOf[ApproximatePercentile],
+      classOf[CollectList],
+      classOf[CollectSet],
+      classOf[OmniCollectList],
+      classOf[OmniCollectSet]
     )
 
     val supported = mode match {
       case Final | PartialMerge | Partial => alwaysSupported
       case Complete => completeOnlySupported
       case other => Set.empty[Class[_]]
+    }
+
+    def isRegisteredHiveUdaf: Boolean = {
+      HiveUDAFInspector.getUDAFClassName(aggFunc) match {
+        case Some(udafClass) => UDFResolver.UDAFNames.contains(udafClass)
+        case None => false
+      }
     }
 
     if (supported.exists(_.isInstance(aggFunc)) ||
@@ -176,6 +190,8 @@ case class OmniRollUpOptimizeTransformer(
         case _ => true
       }
     } else if (OmniExpressionAdaptor.isRegrAggregateByClassName(aggFunc)) {
+      true
+    } else if (isRegisteredHiveUdaf) {
       true
     } else {
       false

@@ -42,6 +42,9 @@ import scala.collection.mutable.ArrayBuffer
 
 object OmniExpressionAdaptor extends Logging {
 
+  // Keep compatibility with OmniOperator jars that predate the exported Java constant.
+  private val OmniAggregationTypeCountDistinct = new FunctionType(52)
+
   def getRealExprId(expr: Expression): ExprId = {
     expr match {
       case alias: Alias => getRealExprId(alias.child)
@@ -246,6 +249,28 @@ object OmniExpressionAdaptor extends Logging {
           .put("operator", "MODULUS")
           .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(mod.left, exprsIndexMap))
           .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(mod.right, exprsIndexMap))
+
+      case bitwiseAnd: BitwiseAnd =>
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", bitwiseAnd.dataType)
+          .put("function_name", "bitwise_and")
+          .put(
+            "arguments",
+            new JsonArray()
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseAnd.left, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseAnd.right, exprsIndexMap)))
+
+      case bitwiseOr: BitwiseOr =>
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", bitwiseOr.dataType)
+          .put("function_name", "bitwise_or")
+          .put(
+            "arguments",
+            new JsonArray()
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseOr.left, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseOr.right, exprsIndexMap)))
 
       case greaterThan: GreaterThan =>
         new JsonObject()
@@ -1178,7 +1203,7 @@ object OmniExpressionAdaptor extends Logging {
       case _: OmniHLLAdapter => OMNI_AGGREGATION_TYPE_APPROX_COUNT_DISTINCT
       case _: CollectSet => OMNI_AGGREGATION_TYPE_COLLECT_SET
       case _: OmniCollectSet => OMNI_AGGREGATION_TYPE_COLLECT_SET
-      case _: OmniCountDistinct => OMNI_AGGREGATION_TYPE_COUNT_DISTINCT
+      case _: OmniCountDistinct => OmniAggregationTypeCountDistinct
       case _: CollectList => OMNI_AGGREGATION_TYPE_COLLECT_LIST
       case _: OmniCollectList => OMNI_AGGREGATION_TYPE_COLLECT_LIST
       case _: Skewness => OMNI_AGGREGATION_TYPE_SKEWNESS

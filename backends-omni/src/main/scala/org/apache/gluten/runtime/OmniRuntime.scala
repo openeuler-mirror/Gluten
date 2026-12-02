@@ -26,6 +26,7 @@ import org.apache.spark.task.TaskResource
 
 import org.slf4j.LoggerFactory
 
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 
 trait OmniRuntime {
@@ -40,12 +41,20 @@ object OmniRuntime {
   private class RuntimeImpl(backendName: String, name: String) extends OmniRuntime with TaskResource {
     private val LOGGER = LoggerFactory.getLogger(classOf[OmniRuntime])
 
+    private def nativeSessionConf(): Array[Byte] = {
+      val conf = GlutenConfig
+        .getOmniConf(backendName, GlutenConfigUtil.parseConfig(SQLConf.get.getAllConfs))
+      // Spark's legacy parser rebases timestamps in the executor JVM's default time zone.
+      val jvmTimeZone = TimeZone.getDefault
+      conf.put("spark.gluten.sql.omni.jvmTimeZone", jvmTimeZone.toZoneId.getId)
+      conf.put("spark.gluten.sql.omni.jvmRawOffsetSeconds", (jvmTimeZone.getRawOffset / 1000).toString)
+      ConfigUtil.serialize(conf)
+    }
+
     private val handle = OmniRuntimeJniWrapper.createRuntime(
       backendName,
       -1,
-      ConfigUtil.serialize(
-        GlutenConfig
-          .getOmniConf(backendName, GlutenConfigUtil.parseConfig(SQLConf.get.getAllConfs)))
+      nativeSessionConf()
     )
 
     private val released: AtomicBoolean = new AtomicBoolean(false)

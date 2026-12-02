@@ -55,12 +55,6 @@ case class OmniPaimonAppendDataExecV1(original: SparkPlan) extends LeafV2Command
     Nil
   }
 
-  override def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): SparkPlan = {
-    if (newChildren.nonEmpty) {
-      throw new IllegalArgumentException("OmniPaimonAppendDataExecV1 is a leaf node")
-    }
-    this
-  }
 }
 
 object OmniPaimonAppendDataExecV1 {

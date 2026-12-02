@@ -17,7 +17,9 @@
 package org.apache.gluten.backendsapi.omni
 
 import org.apache.commons.lang3.StringUtils
+import org.apache.gluten.GlutenBuildInfo._
 import org.apache.gluten.backendsapi.ListenerApi
+import org.apache.gluten.component.Component
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.expression.UDFMappings
 import org.apache.gluten.init.OmniNativeBackendInitializer
@@ -31,6 +33,7 @@ import org.apache.spark.sql.internal.GlutenConfigUtil
 import org.apache.spark.util.{SparkDirectoryUtil, SparkResourceUtil, SparkShutdownManagerUtil}
 import org.apache.gluten.datasources.OmniOrcFormatWriterInjects
 import org.apache.gluten.datasources.parquet.OmniParquetFormatWriterInjects
+import org.apache.gluten.datasources.text.OmniTextFormatWriterInjects
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.vectorized.OmniNativePlanEvaluator.destroyNative
 import org.apache.spark.sql.execution.datasources.OmniGlutenWriterColumnarRules
@@ -42,6 +45,7 @@ class OmniListenerApi extends ListenerApi with Logging {
   import OmniListenerApi._
 
   override def onDriverStart(sc: SparkContext, pc: PluginContext): Unit = {
+    setBuildInfoConfigs(pc.conf())
     // Static initializers for driver.
     if (!driverInitialized.compareAndSet(false, true)) {
       // Make sure we call the static initializers only once.
@@ -55,6 +59,22 @@ class OmniListenerApi extends ListenerApi with Logging {
     UDFResolver.resolveUdfConf(conf, isDriver = true)
     initialize(conf, isDriver = true)
     UdfJniWrapper.registerFunctionSignatures()
+  }
+
+  private def setBuildInfoConfigs(conf: SparkConf): Unit = {
+    conf.set("spark.gluten.branch", BRANCH)
+    conf.set("spark.gluten.revision", REVISION)
+    conf.set("spark.gluten.revisionTime", REVISION_TIME)
+    conf.set("spark.gluten.buildTime", BUILD_DATE)
+
+    Component.sorted().foreach {
+      component =>
+        val buildInfo = component.buildInfo()
+        val prefix = s"spark.gluten.${buildInfo.name}"
+        conf.set(s"$prefix.branch", buildInfo.branch)
+        conf.set(s"$prefix.revision", buildInfo.revision)
+        conf.set(s"$prefix.revisionTime", buildInfo.revisionTime)
+    }
   }
 
   override def onExecutorStart(pc: PluginContext): Unit = {
@@ -77,6 +97,7 @@ class OmniListenerApi extends ListenerApi with Logging {
     }
 
     SparkDirectoryUtil.init(conf)
+    UDFResolver.resolveUdfConf(conf, isDriver = false)
     initialize(conf, isDriver = false)
   }
 
@@ -114,7 +135,9 @@ class OmniListenerApi extends ListenerApi with Logging {
     // Inject backend-specific implementations to override spark classes.
     GlutenFormatFactory.register(
       new OmniOrcFormatWriterInjects(),
-      new OmniParquetFormatWriterInjects())
+      new OmniParquetFormatWriterInjects(),
+      new OmniTextFormatWriterInjects(),
+      new org.apache.gluten.datasources.text.OmniCsvFormatWriterInjects())
     GlutenFormatFactory.injectPostRuleFactory(
       session => OmniGlutenWriterColumnarRules.NativeWritePostRule(session))
     OmniNativeBackendInitializer.forBackend(OmniBackend.BACKEND_NAME).initialize(parsed)

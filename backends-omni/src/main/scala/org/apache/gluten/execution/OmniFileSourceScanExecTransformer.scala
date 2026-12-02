@@ -21,6 +21,9 @@ import com.huawei.boostkit.spark.jni.{OrcPushFilterBuilder, ParquetPushFilterBui
 import org.apache.gluten.backendsapi.BackendsApiManager
 import org.apache.gluten.config.GlutenConfig.COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER
 import org.apache.gluten.expression.{ConverterUtils, ExpressionConverter}
+import org.apache.gluten.datasources.orc.OmniOrcFileFormat
+import org.apache.gluten.datasources.text.OmniTextOptionsAdapter
+import org.apache.gluten.extension.PushDownFilterToOmniScan
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.SubstraitContext
 import org.apache.gluten.substrait.`type`.ColumnTypeNode
@@ -31,10 +34,12 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
+import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.collection.BitSet
 import io.substrait.proto.NamedStruct
 import org.apache.spark.sql.internal.SQLConf
+import org.json.JSONObject
 import scala.Option
 
 import scala.collection.JavaConverters._
@@ -78,6 +83,58 @@ case class OmniFileSourceScanExecTransformer(
     )
   }
 
+  override def getProperties: Map[String, String] = relation.fileFormat match {
+    case _: org.apache.spark.sql.execution.datasources.csv.CSVFileFormat =>
+      OmniTextOptionsAdapter.fromSparkCsv(relation.options, relation.dataSchema, requiredSchema)
+    case _: TextFileFormat =>
+      OmniTextOptionsAdapter
+        .fromSparkText(relation.options, relation.dataSchema, requiredSchema)
+        .toProperties
+    case _ => super.getProperties
+  }
+
+  // Phase-one TextReader does not evaluate predicates while decoding. Keep Text data filters in
+  // the ordinary Filter transformer instead of marking them as consumed by the native scan.
+  override def filterExprs(): Seq[Expression] = relation.fileFormat match {
+    case _: OmniOrcFileFormat => pushedOrcFilters
+    case _: org.apache.spark.sql.execution.datasources.csv.CSVFileFormat => Seq.empty
+    case _: TextFileFormat => Seq.empty
+    case _ => super.filterExprs()
+  }
+
+  // Rule removal and ReadRel generation share the exact predicates successfully built here.
+  def pushedOrcFilters: Seq[Expression] = orcPredicatePushdown._1
+
+  @transient private lazy val orcPredicatePushdown: (Seq[Expression], String) = {
+    val translated = dataFilters.flatMap { expression =>
+      SparkShimLoader.getSparkShims.getPushedDownFilters(relation, Seq(expression))
+        .map(expression -> _)
+    }
+    val builder = new OrcPushFilterBuilder(relation.dataSchema, requiredSchema)
+    val pruningFilter = translated.map(_._2).reduceOption(org.apache.spark.sql.sources.And(_, _))
+    val json = new JSONObject(builder.buildPushFilterJson(
+      pruningFilter.orNull, false, session.sessionState.conf.orcFilterPushDown))
+    val supported = PushDownFilterToOmniScan.getPushedFilter(dataFilters).toSet
+    val candidates = translated.filter(p => supported.contains(p._1))
+    val vectorFilter = candidates.map(_._2).reduceOption(org.apache.spark.sql.sources.And(_, _))
+    val vectorPredicate = if (
+      session.sessionState.conf.getConf(COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER) &&
+      vectorFilter.isDefined) {
+      try {
+        Some(builder.buildVecPredicateCondition(vectorFilter.get))
+      } catch {
+        case e @ (_: IllegalArgumentException | _: UnsupportedOperationException) =>
+          logDebug(s"Keeping ORC predicates in Filter: ${e.getMessage}")
+          None
+      }
+    } else {
+      None
+    }
+    vectorPredicate.foreach(predicate => json.put("vecPredicateCondition", predicate))
+    val consumed = if (vectorPredicate.isDefined) candidates.map(_._1) else Seq.empty
+    (consumed, json.toString)
+  }
+
   override protected def doTransform(context: SubstraitContext): TransformContext = {
     val output = outputAttributes()
     val typeNodes = ConverterUtils.collectAttributeTypeNodes(output)
@@ -117,11 +174,7 @@ case class OmniFileSourceScanExecTransformer(
     val json = this.fileFormat match {
       // ORC PushFilterJsonBuilder
       case ReadFileFormat.OrcReadFormat =>
-        val orcBuilder = new OrcPushFilterBuilder(relation.dataSchema, requiredSchema)
-        orcBuilder.buildPushFilterJson(filter.orNull,
-          session.sessionState.conf.getConf(COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER),
-          session.sessionState.conf.orcFilterPushDown
-        )
+        orcPredicatePushdown._2
 
       // Parquet PushFilterJsonBuilder
       case ReadFileFormat.ParquetReadFormat =>

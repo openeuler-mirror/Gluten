@@ -53,6 +53,48 @@ struct SplitRowInfo {
 };
 
 class Splitter {
+    // Borrows partition row indices, or owns coalesced child-element ranges.
+    // Serialization consumes selections before the input batch is released.
+    class RowSelection {
+        struct Range { uint32_t offset; uint32_t count; };
+    public:
+        RowSelection() = default;
+        RowSelection(const uint32_t *indices, uint32_t count) : indices_(indices), count_(count) {}
+
+        uint32_t size() const { return count_; }
+
+        void AddRange(uint32_t offset, uint32_t count)
+        {
+            if (count == 0) return;
+            if (!ranges_.empty() && ranges_.back().offset + ranges_.back().count == offset) {
+                ranges_.back().count += count;
+            } else {
+                ranges_.push_back({offset, count});
+            }
+            count_ += count;
+        }
+
+        template <typename Visit>
+        void ForEach(Visit visit) const
+        {
+            uint32_t index = 0;
+            if (indices_ != nullptr) {
+                for (; index < count_; ++index) visit(index, indices_[index]);
+            } else {
+                for (const auto &range : ranges_) {
+                    for (uint32_t row = 0; row < range.count; ++row) {
+                        visit(index++, range.offset + row);
+                    }
+                }
+            }
+        }
+
+    private:
+        const uint32_t *indices_ = nullptr;
+        uint32_t count_ = 0;
+        std::vector<Range> ranges_;
+    };
+
     virtual int DoSplit(VectorBatch& vb);
 
     int WriteDataFileProto();
@@ -74,39 +116,39 @@ class Splitter {
                                   int curBatch);
 
     void SerializeColumn(BaseVector *vector,
-                         std::vector<uint32_t> rows,
+                         const RowSelection &rows,
                          spark::Vec &vec,
                          DataTypePtr dataType = nullptr);
 
     template<typename T>
     void SerializeFlatVector(BaseVector *vector,
-                             std::vector<uint32_t> row_ids,
+                             const RowSelection &rows,
                              spark::Vec &vec,
                              DataTypePtr dataType = nullptr);
 
     void SerializeStringVector(BaseVector *vector,
-                               std::vector<uint32_t> row_ids,
-                               spark::Vec &vec,
-                               DataTypeId typeId);
+                               const RowSelection &rows,
+                               spark::Vec &vec);
 
     void SerializeArrayVector(BaseVector *vector,
-                              std::vector<uint32_t> row_ids,
+                              const RowSelection &rows,
                               spark::Vec &vec,
                               DataTypePtr dataType = nullptr);
 
     void SerializeMapVector(BaseVector *vector,
-                            std::vector<uint32_t> row_ids,
+                            const RowSelection &rows,
                             spark::Vec &vec,
                             DataTypePtr dataType = nullptr);
 
     void SerializeRowVector(BaseVector *vector,
-                            std::vector<uint32_t> row_ids,
+                            const RowSelection &rows,
                             spark::Vec &vec,
                             DataTypePtr dataType = nullptr);
 
     int SplitComplexColumns(VectorBatch& vb);
 
-    void MergeProtoVec(spark::Vec& dst, const spark::Vec& src);
+    template <typename ListVector>
+    RowSelection AppendListRows(ListVector *vector, const RowSelection &rows, spark::Vec &vec);
 
     int protoSpillPartition(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream);
 
@@ -197,9 +239,10 @@ class Splitter {
 
     /*
      * complex type protobuf vecs:
-     *  partition_complex_type_proto_vecs_[partition_id][col_id]
+     *  partition_complex_type_proto_vecs_[partition_id][col_id][output_batch_id]
+     *  Each chunk already has the final wire batch's row boundaries.
      */
-    std::vector<std::vector<spark::Vec *>> partition_complex_type_proto_vecs_;
+    std::vector<std::vector<std::vector<std::unique_ptr<spark::Vec>>>> partition_complex_type_proto_vecs_;
 
     spark::VecBatch *vecBatchProto = new VecBatch(); // protobuf 序列化对象结构
 

@@ -59,6 +59,8 @@ DataTypePtr GetScalarType(const ::substrait::Expression::Literal &literal)
             return Date32Type();
         case ::substrait::Expression_Literal::LiteralTypeCase::kTimestamp:
             return TimestampType();
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyList:
+            return std::make_shared<type::ArrayType>(SubstraitParser::ParseType(literal.empty_list().type()));
         case ::substrait::Expression_Literal::LiteralTypeCase::kList: {
             const auto &list = literal.list();
             if (list.values().empty()) {
@@ -330,6 +332,9 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(
         std::vector<DataTypeId> argTypes(args.size());
         std::transform(args.begin(), args.end(), argTypes.begin(),
             [](Expr *expr) -> DataTypeId { return expr->GetReturnTypeId(); });
+        if (funcName == "spark_partition_id") {
+            return new FuncExpr(funcName, args, std::move(outputType), queryConfig_);
+        }
         return new FuncExpr(funcName, args, std::move(outputType));
     } else if (type == COALESCE_OMNI_EXPR_TYPE) {
         if (args.size() < 2) {
@@ -509,6 +514,13 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             DataTypePtr arrayType = std::make_shared<type::ArrayType>(elemType);
             return new FuncExpr("array", args, arrayType);
         }
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyList: {
+            // Empty list literals carry their element type in the literal
+            // itself because there are no child values to infer it from.
+            ::substrait::Type arrayType;
+            arrayType.mutable_list()->CopyFrom(substraitLit.empty_list());
+            return new LiteralExpr(0, SubstraitParser::ParseType(arrayType));
+        }
         case ::substrait::Expression_Literal::LiteralTypeCase::kStruct: {
             const auto &structVal = substraitLit.struct_();
             std::vector<Expr *> args;
@@ -557,6 +569,13 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             auto valuesArray = new FuncExpr("array", values, std::move(valueArrayType));
             DataTypePtr mapType = std::make_shared<type::MapType>(keyType, valueType);
             return new FuncExpr("map_from_arrays", {keysArray, valuesArray}, std::move(mapType));
+        }
+        case ::substrait::Expression_Literal::LiteralTypeCase::kEmptyMap: {
+            // As with empty lists, preserve the key and value types encoded by
+            // the Substrait literal when constructing the native map type.
+            ::substrait::Type mapType;
+            mapType.mutable_map()->CopyFrom(substraitLit.empty_map());
+            return new LiteralExpr(0, SubstraitParser::ParseType(mapType));
         }
         default:
             throw omniruntime::exception::OmniException(SUBSTRAIT_PARSE_ERROR,

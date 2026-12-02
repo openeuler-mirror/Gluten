@@ -31,12 +31,14 @@
 #include "compute/WholeStageResultIterator.h"
 #include "compute/Runtime.h"
 #include "config/OmniConfig.h"
+#include "util/config/QueryConfig.h"
 #include "compute/ProtobufUtils.h"
 #include "substrait/SubstraitToOmniPlan.h"
 #include "SparkJniWrapper.hh"
 #include "compute/OmniBackend.h"
 #include "JniUdf.h"
 #include "shuffle/omni_rss_push_client.h"
+#include "reader/orc/OrcHistoricalTimeZones.h"
 
 using namespace spark;
 using namespace google::protobuf::io;
@@ -418,7 +420,10 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWr
 {
     JNI_FUNC_START
         auto ctx = GetRuntime(env, wrapper);
-        auto &conf = ctx->GetConfMap();
+        // Runtime configuration is shared by kernels created from the same native runtime.
+        // Keep the Spark task partition id in a per-kernel copy to avoid leaking it across tasks.
+        auto conf = ctx->GetConfMap();
+        conf[omniruntime::config::QueryConfig::kSparkPartitionId] = std::to_string(partitionId);
 
         auto buf = getByteArrayElementsSafe(env, planArr);
         auto planSize = env->GetArrayLength(planArr);
@@ -660,6 +665,18 @@ JNIEXPORT jobject JNICALL Java_org_apache_gluten_metrics_OmniIteratorMetricsJniW
             longArray[omniruntime::OmniMetrics::kLookupOutputRows], longArray[omniruntime::OmniMetrics::kLookupNumOutputVecBatches],
             longArray[omniruntime::OmniMetrics::kLookupAddInputTime], longArray[omniruntime::OmniMetrics::kLookupGetOutputTime]);
     JNI_FUNC_END(runtimeExceptionClass)
+}
+
+JNIEXPORT void JNICALL Java_org_apache_gluten_init_OmniNativeBackendInitializer_initializeOrcHistoricalTimeZones(
+    JNIEnv *env, jobject, jbyteArray orcTimeZones)
+{
+    JNI_FUNC_START
+        const auto length = env->GetArrayLength(orcTimeZones);
+        std::string zones(length, '\0');
+        env->GetByteArrayRegion(orcTimeZones, 0, length, reinterpret_cast<jbyte *>(zones.data()));
+        CheckException(env);
+        omniruntime::reader::SetOrcHistoricalTimeZones(zones);
+    JNI_FUNC_END_VOID(runtimeExceptionClass)
 }
 
 JNIEXPORT void JNICALL Java_org_apache_gluten_init_OmniNativeBackendInitializer_initialize(JNIEnv *env, jclass,

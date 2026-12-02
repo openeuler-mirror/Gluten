@@ -31,10 +31,4 @@ case class OmniDeltaAppendDataExecV1(original: SparkPlan) extends LeafV2CommandE
     }
   }
 
-  override def withNewChildrenInternal(newChildren: IndexedSeq[SparkPlan]): SparkPlan = {
-    if (newChildren.nonEmpty) {
-      throw new IllegalArgumentException("OmniDeltaAppendDataExecV1 is a leaf node")
-    }
-    this
-  }
 }

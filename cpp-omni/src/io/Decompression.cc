@@ -298,7 +298,6 @@ int32_t DecompressionStream::rowShuffleParseBatch(JNIEnv *env, spark::ProtoRowBa
     int32_t vecCount = protoRowBatch->veccnt();
     int32_t rowCount = protoRowBatch->rowcnt();
     omniruntime::vec::BaseVector* vecs[vecCount];
-    std::vector<omniruntime::type::DataTypeId> omniDataTypeIds(vecCount);
 
     jint typeIdArrayElements[vecCount];
     jint precisionArrayElements[vecCount];
@@ -310,7 +309,6 @@ int32_t DecompressionStream::rowShuffleParseBatch(JNIEnv *env, spark::ProtoRowBa
         scaleArrayElements[i] = protoTypeId.scale();
         precisionArrayElements[i] = protoTypeId.precision();
         typeIdArrayElements[i] = static_cast<jint>(protoTypeId.typeid_());
-        omniDataTypeIds[i] = static_cast<omniruntime::type::DataTypeId>(protoTypeId.typeid_());
 
         // create native vector
         auto vectorDataTypeId = static_cast<omniruntime::type::DataTypeId>(protoTypeId.typeid_());
@@ -323,12 +321,12 @@ int32_t DecompressionStream::rowShuffleParseBatch(JNIEnv *env, spark::ProtoRowBa
         vecNativeIdArrayElements[i] = (jlong)(vecs[i]);
     }
 
-    std::unique_ptr<RowParser> parser = std::make_unique<RowParser>(omniDataTypeIds);
+    RowParser parser(vecs, vecCount);
     char *rows = const_cast<char*>(protoRowBatch->rows().data());
     const int32_t *offsets = reinterpret_cast<const int32_t*>(protoRowBatch->offsets().data());
     for (auto i = 0; i < rowCount; ++i) {
         char *rowPtr = rows + offsets[i];
-        parser->ParseOneRow(reinterpret_cast<uint8_t*>(rowPtr), vecs, i);
+        parser.ParseOneRow(reinterpret_cast<uint8_t*>(rowPtr), i);
     }
 
     return createResult(env, rowCount, vecCount, typeIdArrayElements,

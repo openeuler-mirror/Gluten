@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 using namespace omniruntime::vec;
@@ -30,6 +31,7 @@ using namespace omniruntime::type;
 
 namespace {
 
+// Direct serialization for SplitByRow complex columns.
 bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
 {
     const char *value = std::getenv(name);
@@ -37,6 +39,19 @@ bool IsEnvEnabledOrDefault(const char *name, bool defaultEnabled)
         return defaultEnabled;
     }
     return value[0] == '1' && value[1] == '\0';
+}
+
+bool RowSplitDirectEnabled()
+{
+    static const bool enabled = IsEnvEnabledOrDefault("OMNI_ROW_SPLIT_DIRECT", true);
+    return enabled;
+}
+
+// OMNI_ROW_SPLIT_VERIFY=1 runs both paths per row and memcmp's the serialized bytes.
+bool RowSplitVerifyEnabled()
+{
+    static const bool enabled = IsEnvEnabledOrDefault("OMNI_ROW_SPLIT_VERIFY", false);
+    return enabled;
 }
 
 } // namespace
@@ -500,63 +515,64 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
     }
 }
 
-void Splitter::SerializeColumn(BaseVector *vector, std::vector<uint32_t> row_ids, spark::Vec &vec, DataTypePtr dataType)
+void Splitter::SerializeColumn(BaseVector *vector, const RowSelection &rows, spark::Vec &vec, DataTypePtr dataType)
 {
     if (vector == nullptr) {
         throw std::runtime_error("Splitter::SerializeColumn: vector is nullptr");
     }
 
+    if (!vec.has_vectype()) InitVecType(vec.mutable_vectype(), dataType);
     auto typeId = vector->GetTypeId();
     switch (typeId) {
         case OMNI_BYTE:
         case OMNI_BOOLEAN: {
-            SerializeFlatVector<uint8_t>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<uint8_t>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_SHORT: {
-            SerializeFlatVector<uint16_t>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<uint16_t>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_INT:
         case OMNI_DATE32: {
-            SerializeFlatVector<uint32_t>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<uint32_t>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_FLOAT: {
-            SerializeFlatVector<float>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<float>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_DOUBLE: {
-            SerializeFlatVector<double>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<double>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_LONG:
         case OMNI_TIMESTAMP:
         case OMNI_DATE64:
         case OMNI_DECIMAL64: {
-            SerializeFlatVector<uint64_t>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<uint64_t>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_DECIMAL128: {
-            SerializeFlatVector<uint128_t>(vector, row_ids, vec, dataType);
+            SerializeFlatVector<uint128_t>(vector, rows, vec, dataType);
             break;
         }
         case OMNI_VARBINARY:
         case OMNI_CHAR:
         case OMNI_VARCHAR: {
-            SerializeStringVector(vector, row_ids, vec, typeId);
+            SerializeStringVector(vector, rows, vec);
             break;
         }
         case OMNI_ARRAY: {
-            SerializeArrayVector(vector, row_ids, vec, dataType);
+            SerializeArrayVector(vector, rows, vec, dataType);
             break;
         }
         case OMNI_MAP: {
-            SerializeMapVector(vector, row_ids, vec, dataType);
+            SerializeMapVector(vector, rows, vec, dataType);
             break;
         }
         case OMNI_ROW: {
-            SerializeRowVector(vector, row_ids, vec, dataType);
+            SerializeRowVector(vector, rows, vec, dataType);
             break;
         }
         default: throw std::runtime_error("Unsupported DataTypeId: " + typeId);
@@ -564,35 +580,23 @@ void Splitter::SerializeColumn(BaseVector *vector, std::vector<uint32_t> row_ids
 }
 
 template<typename T>
-void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row_ids, spark::Vec &vec, DataTypePtr dataType)
+void Splitter::SerializeFlatVector(BaseVector *vector, const RowSelection &rows, spark::Vec &vec, DataTypePtr dataType)
 {
-    int num_rows = row_ids.size();
+    const int num_rows = rows.size();
+    const int oldRows = vec.size();
     auto typeId = dataType != nullptr ? dataType->GetId() : vector->GetTypeId();
 
-    // set the type and size of Vec
-    spark::VecType *vt = vec.mutable_vectype();
-    vt->set_typeid_(CastOmniTypeIdToProtoVecType(typeId));
-    vec.set_size(num_rows);
-
-    // set the precision and scale for DECIMAL64 and DECIMAL128
-    if (typeId == OMNI_DECIMAL64 || typeId == OMNI_DECIMAL128) {
-        auto decimalType = std::dynamic_pointer_cast<omniruntime::type::DecimalDataType>(dataType);
-        if (decimalType == nullptr) {
-            throw std::runtime_error("DecimalDataType dynamic cast failed in SerializeFlatVector()");
-        }
-        vt->set_precision(decimalType->GetPrecision());
-        vt->set_scale(decimalType->GetScale());
-    }
+    vec.set_size(oldRows + num_rows);
 
     // initialize nulls of spark::Vec
-    std::string nullsStr;
-    nullsStr.resize(num_rows, 0);
-    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data());
+    auto &nullsStr = *vec.mutable_nulls();
+    nullsStr.resize(oldRows + num_rows, 0);
+    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data()) + oldRows;
 
     // initialize values of spark::Vec
-    std::string valuesStr;
-    valuesStr.resize(num_rows * sizeof(T));
-    auto* valuesData = reinterpret_cast<T*>(valuesStr.data());
+    auto &valuesStr = *vec.mutable_values();
+    valuesStr.resize((oldRows + num_rows) * sizeof(T));
+    auto* valuesData = reinterpret_cast<T*>(valuesStr.data()) + oldRows;
 
     if (vector->GetEncoding() == OMNI_ENCODING_CONST) {
         auto constVec = reinterpret_cast<ConstVector<T> *>(vector);
@@ -608,15 +612,14 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
         }
     } else if (vector->GetEncoding() == OMNI_DICTIONARY) {
         auto fillRow = [&](auto *dictVec) {
-         	for (int32_t i = 0; i < num_rows; ++i) {
-         	    auto rowId = row_ids[i];
-         	    if (dictVec->IsNull(rowId)) {
-         	        nullsData[i] = 1;
-         	        valuesData[i] = T{};
-         	    } else {
-         	        valuesData[i] = static_cast<T>(dictVec->GetValue(rowId));
-         	    }
-         	}
+            rows.ForEach([&](uint32_t i, uint32_t rowId) {
+                if (dictVec->IsNull(rowId)) {
+                    nullsData[i] = 1;
+                    valuesData[i] = T{};
+                } else {
+                    valuesData[i] = static_cast<T>(dictVec->GetValue(rowId));
+                }
+            });
         };
         switch (typeId) {
             case OMNI_BYTE: {
@@ -625,15 +628,14 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
             }
             case OMNI_BOOLEAN: {
                 auto *dv = static_cast<Vector<DictionaryContainer<bool>> *>(vector);
-                for (int32_t i = 0; i < num_rows; ++i) {
-                    auto rowId = row_ids[i];
+                rows.ForEach([&](uint32_t i, uint32_t rowId) {
                     if (dv->IsNull(rowId)) {
                         nullsData[i] = 1;
                         valuesData[i] = T{};
                     } else {
                         valuesData[i] = dv->GetValue(rowId) ? static_cast<T>(1) : static_cast<T>(0);
                     }
-                }
+                });
                 break;
             }
             case OMNI_SHORT: {
@@ -662,8 +664,7 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
             }
             case OMNI_DECIMAL128: {
                 auto *dv = static_cast<Vector<DictionaryContainer<Decimal128>> *>(vector);
-                for (int32_t i = 0; i < num_rows; ++i) {
-                    auto rowId = row_ids[i];
+                rows.ForEach([&](uint32_t i, uint32_t rowId) {
                     if (dv->IsNull(rowId)) {
                         nullsData[i] = 1;
                         valuesData[i] = T{};
@@ -671,7 +672,7 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
                         const Decimal128 &decVal = dv->GetValue(rowId);
                         valuesData[i] = *reinterpret_cast<const uint128_t *>(&decVal);
                     }
-                }
+                });
                 break;
             }
             default:
@@ -683,44 +684,41 @@ void Splitter::SerializeFlatVector(BaseVector *vector, std::vector<uint32_t> row
         if (!typedVec) {
             throw std::runtime_error("SerializeFlatVector: vector is not Vector<T>!");
         }
-        for (int32_t i = 0; i < num_rows; ++i) {
-            auto rowId = row_ids[i];
+        rows.ForEach([&](uint32_t i, uint32_t rowId) {
             if (typedVec->IsNull(rowId)) {
                 nullsData[i] = 1;
                 valuesData[i] = T{}; // default value
             } else {
                 valuesData[i] = typedVec->GetValue(rowId);
             }
-        }
+        });
     } else {
-     	throw std::runtime_error(
-     	    std::string("SerializeFlatVector: unsupported vector encoding ") +
-     	    std::to_string(static_cast<int>(vector->GetEncoding())));
+        throw std::runtime_error(
+            std::string("SerializeFlatVector: unsupported vector encoding ") +
+            std::to_string(static_cast<int>(vector->GetEncoding())));
     }
 
-    vec.set_nulls(std::move(nullsStr));
-    vec.set_values(std::move(valuesStr));
 }
 
-void Splitter::SerializeStringVector(BaseVector *vector, std::vector<uint32_t> row_ids, spark::Vec &vec, DataTypeId typeId)
+void Splitter::SerializeStringVector(BaseVector *vector, const RowSelection &rows, spark::Vec &vec)
 {
-    int num_rows = row_ids.size();
+    const int num_rows = rows.size();
+    const int oldRows = vec.size();
 
-    spark::VecType *vt = vec.mutable_vectype();
-    vt->set_typeid_(CastOmniTypeIdToProtoVecType(typeId));
-    vec.set_size(num_rows);
+    vec.set_size(oldRows + num_rows);
 
-    std::string nullsStr;
-    nullsStr.resize(num_rows, 0);
-    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data());
+    auto &nullsStr = *vec.mutable_nulls();
+    nullsStr.resize(oldRows + num_rows, 0);
+    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data()) + oldRows;
 
-    std::string offsetsStr;
-    offsetsStr.resize((num_rows + 1) * sizeof(int32_t));
-    auto* offsetsData = reinterpret_cast<int32_t*>(offsetsStr.data());
+    auto &offsetsStr = *vec.mutable_offsets();
+    offsetsStr.resize((oldRows + num_rows + 1) * sizeof(int32_t));
+    auto* offsetsData = reinterpret_cast<int32_t*>(offsetsStr.data()) + oldRows;
 
-    std::string valuesStr;
-    int32_t currentOffset = 0;
-    offsetsData[0] = 0;
+    auto &valuesStr = *vec.mutable_values();
+    const size_t oldValuesSize = valuesStr.size();
+    int32_t currentOffset = oldValuesSize;
+    offsetsData[0] = currentOffset;
 
     if (vector->GetEncoding() == OMNI_ENCODING_CONST) {
         auto constVec = reinterpret_cast<ConstVector<std::string_view> *>(vector);
@@ -731,7 +729,7 @@ void Splitter::SerializeStringVector(BaseVector *vector, std::vector<uint32_t> r
         }
 
         int64_t totalSize = constIsNull ? 0 : (int64_t)constValue.size() * num_rows;
-        valuesStr.resize(totalSize);
+        valuesStr.resize(oldValuesSize + totalSize);
         char* valuesDataPtr = valuesStr.data();
 
         for (int32_t i = 0; i < num_rows; ++i) {
@@ -745,48 +743,44 @@ void Splitter::SerializeStringVector(BaseVector *vector, std::vector<uint32_t> r
             }
         }
     } else if (vector->GetEncoding() == OMNI_DICTIONARY) {
-     	auto dictVec = reinterpret_cast<Vector<DictionaryContainer<std::string_view, LargeStringContainer>> *>(vector);
+        auto dictVec = reinterpret_cast<Vector<DictionaryContainer<std::string_view, LargeStringContainer>> *>(vector);
 
-     	int64_t totalSize = 0;
-     	for (int32_t i = 0; i < num_rows; ++i) {
-     	    auto rowId = row_ids[i];
-     	    if (!dictVec->IsNull(rowId)) {
-     	        auto strValue = dictVec->GetValue(rowId);
-     	        totalSize += strValue.size();
-     	    }
-     	}
-     	valuesStr.resize(totalSize);
+        int64_t totalSize = 0;
+        rows.ForEach([&](uint32_t, uint32_t rowId) {
+            if (!dictVec->IsNull(rowId)) {
+                auto strValue = dictVec->GetValue(rowId);
+                totalSize += strValue.size();
+            }
+        });
+        valuesStr.resize(oldValuesSize + totalSize);
 
-     	char* valuesDataPtr = valuesStr.data();
-     	for (int32_t i = 0; i < num_rows; ++i) {
-     	    auto rowId = row_ids[i];
-     	    if (dictVec->IsNull(rowId)) {
-     	        nullsData[i] = 1;
-     	        offsetsData[i + 1] = currentOffset;
-     	    } else {
-     	        auto strValue = dictVec->GetValue(rowId);
-     	        memcpy(valuesDataPtr + currentOffset, strValue.data(), strValue.size());
-     	        currentOffset += strValue.size();
-     	        offsetsData[i + 1] = currentOffset;
-     	    }
-     	}
+        char* valuesDataPtr = valuesStr.data();
+        rows.ForEach([&](uint32_t i, uint32_t rowId) {
+            if (dictVec->IsNull(rowId)) {
+                nullsData[i] = 1;
+                offsetsData[i + 1] = currentOffset;
+            } else {
+                auto strValue = dictVec->GetValue(rowId);
+                memcpy(valuesDataPtr + currentOffset, strValue.data(), strValue.size());
+                currentOffset += strValue.size();
+                offsetsData[i + 1] = currentOffset;
+            }
+        });
     } else if (vector->GetEncoding() == OMNI_FLAT) {
         auto stringVec = reinterpret_cast<Vector<LargeStringContainer<std::string_view>> *>(vector);
 
         // calculate total size of strings
         int64_t totalSize = 0;
-        for (int32_t i = 0; i < num_rows; ++i) {
-            auto rowId = row_ids[i];
+        rows.ForEach([&](uint32_t, uint32_t rowId) {
             if (!stringVec->IsNull(rowId)) {
                 auto strValue = stringVec->GetValue(rowId);
                 totalSize += strValue.size();
             }
-        }
-        valuesStr.resize(totalSize);
+        });
+        valuesStr.resize(oldValuesSize + totalSize);
 
         char* valuesDataPtr = valuesStr.data();
-        for (int32_t i = 0; i < num_rows; ++i) {
-            auto rowId = row_ids[i];
+        rows.ForEach([&](uint32_t i, uint32_t rowId) {
             if (stringVec->IsNull(rowId)) {
                 nullsData[i] = 1;
                 offsetsData[i + 1] = currentOffset;
@@ -796,257 +790,120 @@ void Splitter::SerializeStringVector(BaseVector *vector, std::vector<uint32_t> r
                 currentOffset += strValue.size();
                 offsetsData[i + 1] = currentOffset;
             }
-        }
+        });
     } else {
-     	throw std::runtime_error(
-     	    std::string("SerializeStringVector: unsupported vector encoding ") +
-     	    std::to_string(static_cast<int>(vector->GetEncoding())));
+        throw std::runtime_error(
+            std::string("SerializeStringVector: unsupported vector encoding ") +
+            std::to_string(static_cast<int>(vector->GetEncoding())));
     }
 
-    vec.set_nulls(std::move(nullsStr));
-    vec.set_offsets(std::move(offsetsStr));
-    vec.set_values(std::move(valuesStr));
 }
 
-void Splitter::SerializeArrayVector(BaseVector *vector, std::vector<uint32_t> row_ids, spark::Vec &vec, DataTypePtr dataType)
+template <typename ListVector>
+Splitter::RowSelection Splitter::AppendListRows(ListVector *vector, const RowSelection &rows, spark::Vec &vec)
 {
-    if (dataType == nullptr) {
-        throw runtime_error("dataType is nullptr in SerializeArrayVector()!");
+    const int oldRows = vec.size();
+    vec.set_size(oldRows + rows.size());
+    auto &nulls = *vec.mutable_nulls();
+    nulls.resize(vec.size(), 0);
+    auto &offsets = *vec.mutable_offsets();
+    int32_t currentOffset = 0;
+    if (!offsets.empty()) {
+        memcpy(&currentOffset, offsets.data() + oldRows * sizeof(int32_t), sizeof(int32_t));
     }
+    offsets.resize((vec.size() + 1) * sizeof(int32_t));
+    auto *outputOffsets = reinterpret_cast<int32_t *>(offsets.data()) + oldRows;
+    outputOffsets[0] = currentOffset;
+    RowSelection elements;
+    rows.ForEach([&](uint32_t index, uint32_t row) {
+        if (vector->IsNull(row)) {
+            nulls[oldRows + index] = 1;
+        } else {
+            const auto count = vector->GetSize(row);
+            elements.AddRange(vector->GetOffset(row), count);
+            currentOffset += count;
+        }
+        outputOffsets[index + 1] = currentOffset;
+    });
+    return elements;
+}
+
+void Splitter::SerializeArrayVector(BaseVector *vector, const RowSelection &rows, spark::Vec &vec, DataTypePtr dataType)
+{
     if (vector->GetEncoding() != OMNI_ENCODING_ARRAY) {
-        throw std::runtime_error(
-            std::string("SerializeArrayVector: unsupported vector encoding ") +
-            std::to_string(static_cast<int>(vector->GetEncoding())));
+        throw std::runtime_error("SerializeArrayVector: unsupported vector encoding");
     }
-
-    auto arrayVec = reinterpret_cast<ArrayVector *>(vector);
-    int num_rows = row_ids.size();
-
-    spark::VecType *vt = vec.mutable_vectype();
-    vt->set_typeid_(spark::VecType::VEC_TYPE_ARRAY);
-    vec.set_size(num_rows);
-
-    std::string offsetsStr;
-    offsetsStr.resize((num_rows + 1) * sizeof(int32_t));
-    auto* offsetsData = reinterpret_cast<int32_t*>(offsetsStr.data());
-
-    std::string nullsStr;
-    nullsStr.resize(num_rows, 0);
-    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data());
-
-    // TODO: collect ranges instead of positions
-    std::vector<uint32_t> elementPositions;
-    int64_t currentOffset = 0;
-    offsetsData[0] = 0;
-    for (int32_t i = 0; i < num_rows; ++i) {
-        auto rowId = row_ids[i];
-        if (arrayVec->IsNull(rowId)) {
-            nullsData[i] = 1;
-            offsetsData[i + 1] = currentOffset;
-        } else {
-            int64_t startPos = arrayVec->GetOffset(rowId);
-            int64_t arraySize = arrayVec->GetSize(rowId);
-            for (int64_t j = 0; j < arraySize; ++j) {
-                elementPositions.push_back(startPos + j);
-            }
-            currentOffset += arraySize;
-            offsetsData[i + 1] = currentOffset;
-        }
-    }
-
-    vec.set_offsets(std::move(offsetsStr));
-    vec.set_nulls(std::move(nullsStr));
-
-    auto arrayType = std::dynamic_pointer_cast<omniruntime::type::ArrayType>(dataType);
-    DataTypePtr elementType = arrayType->ElementType();
-
-    // serialize elementVector
-    auto* subVec = vec.add_subvectors();
-    auto* elementsVec = arrayVec->GetElementVector().get();
-    SerializeColumn(elementsVec, elementPositions, *subVec, elementType);
-
-    spark::VecType* childType = vt->add_children();
-    childType->CopyFrom(subVec->vectype());
+    auto *array = static_cast<ArrayVector *>(vector);
+    auto elements = AppendListRows(array, rows, vec);
+    if (vec.subvectors_size() == 0) vec.add_subvectors();
+    SerializeColumn(array->GetElementVector().get(), elements, *vec.mutable_subvectors(0),
+        dataType->asArray().ElementType());
 }
 
-void Splitter::SerializeMapVector(BaseVector *vector, std::vector<uint32_t> row_ids, spark::Vec &vec, DataTypePtr dataType)
+void Splitter::SerializeMapVector(BaseVector *vector, const RowSelection &rows, spark::Vec &vec, DataTypePtr dataType)
 {
-    if (dataType == nullptr) {
-        throw runtime_error("dataType is nullptr in SerializeArrayVector()!");
-    }
     if (vector->GetEncoding() != OMNI_ENCODING_MAP) {
-        throw std::runtime_error(
-            std::string("SerializeMapVector: unsupported vector encoding ") +
-            std::to_string(static_cast<int>(vector->GetEncoding())));
+        throw std::runtime_error("SerializeMapVector: unsupported vector encoding");
     }
-
-    auto mapVec =  reinterpret_cast<MapVector *>(vector);
-    int num_rows = row_ids.size();
-
-    spark::VecType *vt = vec.mutable_vectype();
-    vt->set_typeid_(spark::VecType::VEC_TYPE_MAP);
-    vec.set_size(num_rows);
-
-    std::string offsetsStr;
-    offsetsStr.resize((num_rows + 1) * sizeof(int32_t));
-    auto* offsetsData = reinterpret_cast<int32_t*>(offsetsStr.data());
-
-    std::string nullsStr;
-    nullsStr.resize(num_rows, 0);
-    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data());
-
-    std::vector<uint32_t> keyValuePositions;
-    int64_t currentOffset = 0;
-    offsetsData[0] = 0;
-    for (int32_t i = 0; i < num_rows; ++i) {
-        auto rowId = row_ids[i];
-        if (mapVec->IsNull(rowId)) {
-            nullsData[i] = 1;
-            offsetsData[i + 1] = currentOffset;
-        } else {
-            int64_t startPos = mapVec->GetOffset(rowId);
-            int64_t mapSize = mapVec->GetSize(rowId);
-            for (int64_t j = 0; j < mapSize; ++j) {
-                keyValuePositions.push_back(startPos + j);
-            }
-            currentOffset += mapSize;
-            offsetsData[i + 1] = currentOffset;
-        }
+    auto *map = static_cast<MapVector *>(vector);
+    auto elements = AppendListRows(map, rows, vec);
+    if (vec.subvectors_size() == 0) {
+        vec.add_subvectors();
+        vec.add_subvectors();
     }
-    vec.set_offsets(std::move(offsetsStr));
-    vec.set_nulls(std::move(nullsStr));
-
-    auto mapType = std::dynamic_pointer_cast<omniruntime::type::MapType>(dataType);
-    DataTypePtr keyDataType = mapType->Key();
-    DataTypePtr valueDataType = mapType->Value();
-
-    // serialize keys
-    auto* keysChildVec = vec.add_subvectors();
-    auto* keysVec = mapVec->GetKeyVector().get();
-    SerializeColumn(keysVec, keyValuePositions, *keysChildVec, keyDataType);
-
-    // serialize values
-    auto* valuesChildVec = vec.add_subvectors();
-    auto* valuesVec = mapVec->GetValueVector().get();
-    SerializeColumn(valuesVec, keyValuePositions, *valuesChildVec, valueDataType);
-
-    // set the children of VecType
-    spark::VecType* keyType = vt->add_children();
-    keyType->CopyFrom(keysChildVec->vectype());
-
-    spark::VecType* valueType = vt->add_children();
-    valueType->CopyFrom(valuesChildVec->vectype());
-
+    auto mapType = std::static_pointer_cast<omniruntime::type::MapType>(dataType);
+    SerializeColumn(map->GetKeyVector().get(), elements, *vec.mutable_subvectors(0), mapType->Key());
+    SerializeColumn(map->GetValueVector().get(), elements, *vec.mutable_subvectors(1), mapType->Value());
 }
 
-void Splitter::SerializeRowVector(BaseVector *vector, std::vector<uint32_t> row_ids, spark::Vec &vec, DataTypePtr dataType)
+void Splitter::SerializeRowVector(BaseVector *vector, const RowSelection &rows, spark::Vec &vec, DataTypePtr dataType)
 {
-    if (dataType == nullptr) {
-        throw runtime_error("dataType is nullptr in SerializeArrayVector()!");
-    }
     if (vector->GetEncoding() != OMNI_ENCODING_STRUCT) {
-        throw std::runtime_error(
-            std::string("SerializeRowVector: unsupported vector encoding ") +
-            std::to_string(static_cast<int>(vector->GetEncoding())));
+        throw std::runtime_error("SerializeRowVector: unsupported vector encoding");
     }
-
-    auto rowVec = reinterpret_cast<RowVector *>(vector);
-    int num_rows = row_ids.size();
-
-    spark::VecType *vt = vec.mutable_vectype();
-    vt->set_typeid_(spark::VecType::VEC_TYPE_ROW);
-    vec.set_size(num_rows);
-
-    std::string nullsStr;
-    nullsStr.resize(num_rows, 0);
-    auto* nullsData = reinterpret_cast<uint8_t*>(nullsStr.data());
-
-    for (int32_t i = 0; i < num_rows; ++i) {
-        auto rowId = row_ids[i];
-        if (rowVec->IsNull(rowId)) {
-            nullsData[i] = 1;
-        }
+    auto *row = static_cast<RowVector *>(vector);
+    const int oldRows = vec.size();
+    vec.set_size(oldRows + rows.size());
+    auto &nulls = *vec.mutable_nulls();
+    nulls.resize(vec.size(), 0);
+    rows.ForEach([&](uint32_t index, uint32_t position) {
+        nulls[oldRows + index] = row->IsNull(position);
+    });
+    auto &children = row->Children();
+    if (vec.subvectors_size() == 0) {
+        for (size_t child = 0; child < children.size(); ++child) vec.add_subvectors();
     }
-
-    vec.set_nulls(std::move(nullsStr));
-
-    auto& children = rowVec->Children();
-    auto rowType = std::dynamic_pointer_cast<omniruntime::type::RowType>(dataType);
-
-    for (size_t childIdx = 0; childIdx < children.size(); ++childIdx) {
-        auto* childVec = vec.add_subvectors();
-        DataTypePtr childDataType = rowType->childAt(childIdx);
-        SerializeColumn(children[childIdx].get(), row_ids, *childVec, childDataType);
-
-        spark::VecType* childType = vt->add_children();
-        childType->CopyFrom(childVec->vectype());
+    auto rowType = std::static_pointer_cast<omniruntime::type::RowType>(dataType);
+    for (size_t child = 0; child < children.size(); ++child) {
+        SerializeColumn(children[child].get(), rows, *vec.mutable_subvectors(child), rowType->childAt(child));
     }
 }
 
-int Splitter::SplitComplexColumns(VectorBatch& vb)
+int Splitter::SplitComplexColumns(VectorBatch &vb)
 {
-    for (auto &pid: partition_used_) {
-        auto pos = partition_row_offset_base_[pid];
-        auto end = partition_row_offset_base_[pid + 1];
-        auto num_rows = end - pos;
-        std::vector<uint32_t> row_ids(num_rows);
-        for (int32_t i = 0; pos < end; ++pos, ++i) {
-            row_ids[i] = row_offset_row_id_[pos];
-        }
-
-        for (uint complex_col_idx = 0; complex_col_idx < complex_type_array_idx_.size(); ++complex_col_idx) {
-            auto col_idx_vb = complex_type_array_idx_[complex_col_idx];
-            auto *vector = vb.Get(col_idx_vb);
-            int32_t col_idx_schema = singlePartitionFlag ? col_idx_vb : (col_idx_vb - 1);
-            DataTypePtr dataType = inputDataTypes_[col_idx_schema];
-
-            if (partition_complex_type_proto_vecs_[pid][complex_col_idx] == nullptr) {
-                spark::Vec* proto_vec = new spark::Vec();
-                partition_complex_type_proto_vecs_[pid][complex_col_idx] = proto_vec;
-                SerializeColumn(vector, row_ids, *proto_vec, dataType);
-            } else {
-                spark::Vec tmpVec;
-                SerializeColumn(vector, row_ids, tmpVec, dataType);
-                MergeProtoVec(*partition_complex_type_proto_vecs_[pid][complex_col_idx], tmpVec);
+    for (auto pid : partition_used_) {
+        const auto begin = partition_row_offset_base_[pid];
+        const auto end = partition_row_offset_base_[pid + 1];
+        for (size_t column = 0; column < complex_type_array_idx_.size(); ++column) {
+            const auto inputColumn = complex_type_array_idx_[column];
+            const auto schemaColumn = singlePartitionFlag ? inputColumn : inputColumn - 1;
+            auto &chunks = partition_complex_type_proto_vecs_[pid][column];
+            auto position = begin;
+            while (position < end) {
+                if (chunks.empty() || chunks.back()->size() == options_.spill_batch_row_num) {
+                    chunks.push_back(std::make_unique<spark::Vec>());
+                }
+                const auto count = std::min<uint32_t>(end - position,
+                    options_.spill_batch_row_num - chunks.back()->size());
+                RowSelection rows(row_offset_row_id_.data() + position, count);
+                SerializeColumn(vb.Get(inputColumn), rows, *chunks.back(), inputDataTypes_[schemaColumn]);
+                position += count;
             }
         }
     }
-
     return 0;
 }
 
-void Splitter::MergeProtoVec(spark::Vec& dst, const spark::Vec& src)
-{
-    dst.set_size(dst.size() + src.size());
-
-    dst.mutable_nulls()->append(src.nulls());
-
-    if (!src.values().empty()) {
-        dst.mutable_values()->append(src.values());
-    }
-
-    if (!src.offsets().empty()) {
-        auto* dstOffsetsStr = dst.mutable_offsets();
-        int32_t dstCount = static_cast<int32_t>(dstOffsetsStr->size() / sizeof(int32_t));
-        auto* dstOffsets = reinterpret_cast<const int32_t*>(dstOffsetsStr->data());
-        int32_t baseOffset = dstOffsets[dstCount - 1];
-
-        int32_t srcCount = static_cast<int32_t>(src.offsets().size() / sizeof(int32_t));
-        auto* srcOffsets = reinterpret_cast<const int32_t*>(src.offsets().data());
-
-        std::string adjusted;
-        adjusted.resize((srcCount - 1) * sizeof(int32_t));
-        auto* adjustedData = reinterpret_cast<int32_t*>(adjusted.data());
-        for (int32_t i = 1; i < srcCount; ++i) {
-            adjustedData[i - 1] = srcOffsets[i] + baseOffset;
-        }
-        dstOffsetsStr->append(adjusted);
-    }
-
-    for (int i = 0; i < src.subvectors_size(); ++i) {
-        MergeProtoVec(*dst.mutable_subvectors(i), src.subvectors(i));
-    }
-}
 
 int Splitter::SplitBinaryArray(VectorBatch& vb)
 {
@@ -1425,8 +1282,6 @@ int Splitter::Split_Init(){
     partition_row_batch_count.resize(num_partitions_);
     std::fill(partition_row_batch_count.begin(), partition_row_batch_count.end(), 0);
     partition_rows.resize(num_partitions_);
-    partition_row_views_.resize(num_partitions_);
-    row_info_pool_enabled_ = !singlePartitionFlag && IsEnvEnabledOrDefault("OMNI_ROW_INFO_POOL", true);
     return 0;
 }
 
@@ -1523,13 +1378,38 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
             encodings.push_back(tmpVectorBatch->Get(i)->GetEncoding());
         }
         auto rowBuffer = std::make_unique<RowBuffer>(typeIds, encodings, typeIds.size() - 1);
+        // Legacy twin buffer for OMNI_ROW_SPLIT_VERIFY: serialized twice per row, memcmp'd.
+        std::unique_ptr<RowBuffer> verifyRowBuffer;
+        omniruntime::mem::SimpleArenaAllocator verifyArena;
+        if (RowSplitVerifyEnabled()) {
+            verifyRowBuffer = std::make_unique<RowBuffer>(typeIds, encodings, typeIds.size() - 1);
+        }
+        const bool directEnabled = RowSplitDirectEnabled();
 
         for (auto &pid: partition_used_) {
             auto pos = partition_row_offset_base_[pid];
             auto end = partition_row_offset_base_[pid + 1];
             for (; pos < end; ++pos) {
-                rowBuffer->TransValueFromVectorBatch(tmpVectorBatch, static_cast<int32_t>(row_offset_row_id_[pos]));
-                auto oneRowLen = rowBuffer->FillBuffer(partition_arena_[pid]);
+                const int32_t rowIdx = static_cast<int32_t>(row_offset_row_id_[pos]);
+                int32_t oneRowLen;
+                if (directEnabled) {
+                    oneRowLen = rowBuffer->FillBufferDirect(tmpVectorBatch, rowIdx, partition_arena_[pid]);
+                    if (verifyRowBuffer != nullptr) {
+                        verifyRowBuffer->TransValueFromVectorBatch(tmpVectorBatch, rowIdx);
+                        const int32_t legacyLen = verifyRowBuffer->FillBuffer(verifyArena);
+                        const bool lengthMismatch = legacyLen != oneRowLen;
+                        if (lengthMismatch
+                            || std::memcmp(verifyRowBuffer->GetRowBuffer(), rowBuffer->GetRowBuffer(),
+                                   std::min(oneRowLen, legacyLen)) != 0) {
+                            LogsError("ROW_SPLIT_VERIFY mismatch pid=%d rowIdx=%d directLen=%d legacyLen=%d",
+                                pid, rowIdx, oneRowLen, legacyLen);
+                        }
+                        verifyArena.Reset();
+                    }
+                } else {
+                    rowBuffer->TransValueFromVectorBatch(tmpVectorBatch, rowIdx);
+                    oneRowLen = rowBuffer->FillBuffer(partition_arena_[pid]);
+                }
                 if (row_info_pool_enabled_) {
                     partition_row_views_[pid].push_back({rowBuffer->TakeRowBuffer(), oneRowLen});
                 } else {
@@ -1853,9 +1733,8 @@ int32_t Splitter::ProtoWritePartition(int32_t partition_id, std::unique_ptr<Buff
                 case ShuffleTypeId::SHUFFLE_ARRAY:
                 case ShuffleTypeId::SHUFFLE_MAP:
                 case ShuffleTypeId::SHUFFLE_ROW: {
-                    if (partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp] != nullptr) {
-                        *vec = *partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp];
-                    }
+                    auto &chunks = partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp];
+                    if (!chunks.empty()) vec->Swap(chunks[curBatch].get());
                     complexColIndexTmp++;
                     break;
                 }
@@ -1902,8 +1781,7 @@ int32_t Splitter::ProtoWritePartition(int32_t partition_id, std::unique_ptr<Buff
         vc_partition_array_buffers_[partition_id][col].clear();
     }
     for (size_t complexIdx = 0; complexIdx < complex_type_array_idx_.size(); ++complexIdx) {
-        delete partition_complex_type_proto_vecs_[partition_id][complexIdx];
-        partition_complex_type_proto_vecs_[partition_id][complexIdx] = nullptr;
+        partition_complex_type_proto_vecs_[partition_id][complexIdx].clear();
     }
 
     return 0;
@@ -1956,7 +1834,7 @@ void Splitter::InitVecType(spark::VecType *vt, DataTypePtr dataType)
 }
 
 int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream, void *bufferOut, int32_t &sizeOut) {
-    uint64_t rowCount = CachedRowCount(partition_id);
+    uint64_t rowCount = partition_rows[partition_id].size();
     uint64_t onceCopyRow = 0;
     uint32_t batchCount = 0;
     while (0 < rowCount) {
@@ -1975,15 +1853,16 @@ int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr
 
         int64_t offset = batchCount * options_.spill_batch_row_num;
         std::vector<int32_t> offset_vec(onceCopyRow + 1, 0);
+        auto rowInfoPtr = partition_rows[partition_id].data() + offset;
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            offset_vec[i + 1] = offset_vec[i] + rowInfo.length;
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            offset_vec[i + 1] = offset_vec[i] + rowInfo->length;
         }
         std::string rows;
         rows.reserve(offset_vec[onceCopyRow]);
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            rows.append(reinterpret_cast<const char*>(rowInfo.row), rowInfo.length);
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            rows.append(reinterpret_cast<const char*>(rowInfo->row), rowInfo->length);
         }
         protoRowBatch->set_rows(std::move(rows));
         protoRowBatch->set_offsets(reinterpret_cast<char*>(offset_vec.data()), onceCopyRow * sizeof(int32_t));
@@ -2009,7 +1888,7 @@ int32_t Splitter::ProtoWritePartitionByRow(int32_t partition_id, std::unique_ptr
     uint64_t partitionBatchSize = bufferStream->flush();
     total_bytes_written_ += partitionBatchSize;
     partition_lengths_[partition_id] += partitionBatchSize;
-    ClearCachedRows(partition_id);
+    partition_rows[partition_id].clear();
     LogsDebug(" partitionBatch write length: %lu", partitionBatchSize);
     return 0;
 }
@@ -2056,9 +1935,8 @@ int Splitter::protoSpillPartition(int32_t partition_id, std::unique_ptr<Buffered
                 case ShuffleTypeId::SHUFFLE_ARRAY:
                 case ShuffleTypeId::SHUFFLE_MAP:
                 case ShuffleTypeId::SHUFFLE_ROW: {
-                    if (partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp] != nullptr) {
-                        *vec = *partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp];
-                    }
+                    auto &chunks = partition_complex_type_proto_vecs_[partition_id][complexColIndexTmp];
+                    if (!chunks.empty()) vec->Swap(chunks[curBatch].get());
                     complexColIndexTmp++;
                     break;
                 }
@@ -2109,15 +1987,14 @@ int Splitter::protoSpillPartition(int32_t partition_id, std::unique_ptr<Buffered
         vc_partition_array_buffers_[partition_id][col].clear();
     }
     for (size_t complexIdx = 0; complexIdx < complex_type_array_idx_.size(); ++complexIdx) {
-        delete partition_complex_type_proto_vecs_[partition_id][complexIdx];
-        partition_complex_type_proto_vecs_[partition_id][complexIdx] = nullptr;
+        partition_complex_type_proto_vecs_[partition_id][complexIdx].clear();
     }
 
     return 0;
 }
 
 int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream) {
-    uint64_t rowCount = CachedRowCount(partition_id);
+    uint64_t rowCount = partition_rows[partition_id].size();
     total_spill_row_num_ += rowCount;
 
     uint64_t onceCopyRow = 0;
@@ -2138,15 +2015,16 @@ int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<Buf
 
         int64_t offset = batchCount * options_.spill_batch_row_num;
         std::vector<int32_t> offset_vec(onceCopyRow + 1, 0);
+        auto rowInfoPtr = partition_rows[partition_id].data() + offset;
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            offset_vec[i + 1] = offset_vec[i] + rowInfo.length;
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            offset_vec[i + 1] = offset_vec[i] + rowInfo->length;
         }
         std::string rows;
         rows.reserve(offset_vec[onceCopyRow]);
         for (uint64_t i = 0; i < onceCopyRow; ++i) {
-            auto rowInfo = CachedRowAt(partition_id, offset + i);
-            rows.append(reinterpret_cast<const char*>(rowInfo.row), rowInfo.length);
+            RowInfo *rowInfo = rowInfoPtr[i].get();
+            rows.append(reinterpret_cast<const char*>(rowInfo->row), rowInfo->length);
         }
         protoRowBatch->set_rows(std::move(rows));
         protoRowBatch->set_offsets(reinterpret_cast<char*>(offset_vec.data()), onceCopyRow * sizeof(int32_t));
@@ -2174,7 +2052,7 @@ int Splitter::protoSpillPartitionByRow(int32_t partition_id, std::unique_ptr<Buf
     uint64_t partitionBatchSize = bufferStream->flush();
     total_bytes_spilled_ += partitionBatchSize;
     partition_serialization_size_[partition_id] = partitionBatchSize;
-    ClearCachedRows(partition_id);
+    partition_rows[partition_id].clear();
     LogsDebug(" partitionBatch write length: %lu", partitionBatchSize);
     return 0;
 }
@@ -2476,7 +2354,7 @@ int32_t Splitter::PushProtoPartitionToRss(int32_t pid)
 
 int32_t Splitter::PushProtoPartitionByRowToRss(int32_t pid)
 {
-    if (CachedRowCount(pid) == 0) {
+    if (partition_rows[pid].empty()) {
         return 0;
     }
     if (!rss_push_client_) {

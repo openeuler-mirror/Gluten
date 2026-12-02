@@ -44,8 +44,12 @@ import org.apache.spark.sql.types.{BinaryType, StringType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
+import org.apache.gluten.datasources.text.OmniTextFileFormat
+import org.apache.gluten.datasources.text.OmniCsvFileFormat
+import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.gluten.exception.GlutenNotSupportException
 import org.apache.gluten.expression.ExpressionConverter.replaceWithExpressionTransformer
+import org.apache.gluten.expression.OmniStructFieldBinding
 import org.apache.gluten.expression.aggregate.{OmniCollectList, OmniCollectSet, OmniCountDistinct}
 import org.apache.gluten.extension.PushDownFilterToOmniScan
 import org.apache.spark.sql.hive.OmniHiveTableScanExecTransformer
@@ -53,9 +57,11 @@ import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
-import org.apache.spark.sql.hive.OmniHiveUDFTransformer
+import org.apache.spark.sql.execution.datasources.text.TextFileFormat
+import org.apache.spark.sql.hive.{OmniHiveUDFTransformer, OmniScalaUDFTransformer}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.expression.UserDefinedAggregateFunction
 
 class OmniSparkPlanExecApi extends SparkPlanExecApi {
 
@@ -74,7 +80,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       Sig[OmniCollectList](ExpressionNames.COLLECT_LIST),
       Sig[Skewness](ExpressionNames.SKEWNESS),
       Sig[Kurtosis](ExpressionNames.KURTOSIS),
-      Sig[ApproximatePercentile](ExpressionNames.APPROX_PERCENTILE)
+      Sig[ApproximatePercentile](ExpressionNames.APPROX_PERCENTILE),
+      Sig[UserDefinedAggregateFunction](ExpressionNames.UDAF_PLACEHOLDER)
     ) ++ SparkShimLoader.getSparkShims.bloomFilterExpressionMappings() ++
       SparkShimLoader.getSparkShims.aggregateExpressionMappings
   }
@@ -200,6 +207,13 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
           throw new GlutenNotSupportException(s"Not supported: $expr.")
       }
     case _ => None
+  }
+
+  override def resolveStructFieldOrdinal(
+      structField: GetStructField,
+      input: AttributeSeq,
+      defaultOrdinal: => Int): Int = {
+    OmniStructFieldBinding.resolveOrdinal(structField, input)
   }
 
   /** Generate an ExpressionTransformer to transform GetStructFiled expression. */
@@ -388,7 +402,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       function: ExpressionTransformer,
       expr: ArrayFilter): ExpressionTransformer = {
     expr.function match {
-      case LambdaFunction(IsNotNull(_), arguments, _) if arguments.size == 1 =>
+      case LambdaFunction(IsNotNull(value), arguments, _)
+          if arguments.size == 1 && value.semanticEquals(arguments.head) =>
         GenericExpressionTransformer("array_compact", Seq(argument), expr)
       case _ =>
         GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
@@ -559,6 +574,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       val effectiveFileFormat = (nativeFormat, fileFormat) match {
         case ("orc", _: OrcFileFormat) => new OmniOrcFileFormat()
         case ("parquet", _: ParquetFileFormat) => new OmniParquetFileFormat()
+        case ("text", _: TextFileFormat) => new OmniTextFileFormat()
+        case ("csv", _: CSVFileFormat) => new OmniCsvFileFormat()
         case _ => fileFormat
       }
       OmniColumnarWriteFilesExec(
@@ -702,6 +719,12 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
                                       expr: Expression,
                                       attributeSeq: Seq[Attribute]): ExpressionTransformer = {
     OmniHiveUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq)
+  }
+
+  override def genNativeScalaUDFTransformer(
+      expr: ScalaUDF,
+      attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = {
+    Some(OmniScalaUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq))
   }
 
   override def genHiveTableScanExecTransformer(

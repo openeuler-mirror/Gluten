@@ -67,7 +67,7 @@ std::unordered_map<std::string, std::string> BuildIcebergCustomSplitInfo(
 {
     auto icebergSplitInfo = std::dynamic_pointer_cast<IcebergSplitInfo>(scanInfo);
     if (icebergSplitInfo == nullptr) {
-        return {};
+        return scanInfo->customSplitInfo;
     }
     std::unordered_map<std::string, std::string> customSplitInfo = {
         {"table_format", "iceberg"}
@@ -244,6 +244,12 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
         if (omniCfg_->ValueExists(kSessionTimezone)) {
             configs[config::QueryConfig::kSessionTimezone] = omniCfg_->Get<std::string>(kSessionTimezone, "");
         }
+        configs[config::QueryConfig::kSparkJvmTimezone] =
+            omniCfg_->Get<std::string>("spark.gluten.sql.omni.jvmTimeZone", "");
+        configs[config::QueryConfig::kSparkJvmRawOffsetSeconds] = std::to_string(
+            omniCfg_->Get<int32_t>("spark.gluten.sql.omni.jvmRawOffsetSeconds", 0));
+        configs[config::QueryConfig::kSparkLegacyTimeParserPolicy] =
+            omniCfg_->Get<std::string>(kSparkLegacyTimeParserPolicy, "CORRECTED");
         // Adjust timestamp according to the above configured session timezone.
         configs[config::QueryConfig::kAdjustTimestampToTimezone] = "true";
         configs[config::QueryConfig::KSpillDir] = spillDir;
@@ -301,6 +307,10 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
             omniCfg_->Get<uint64_t>(kSparkMaxBatchRowCount, 0));
         configs[config::QueryConfig::kHdfsReadMode] = std::to_string(
             omniCfg_->Get<int32_t>(kHdfsReadMode, 0));
+        if (omniCfg_->ValueExists(config::QueryConfig::kSparkPartitionId)) {
+            configs[config::QueryConfig::kSparkPartitionId] =
+                omniCfg_->Get<std::string>(config::QueryConfig::kSparkPartitionId, "0");
+        }
         if (omniCfg_->Get<bool>(kSparkShuffleSpillCompress, true)) {
             configs[config::QueryConfig::kSpillCompressionKind] = omniCfg_->Get<std::string>(kSpillCompressionKind,
                 omniCfg_->Get<std::string>(kCompressionKind, "lz4"));

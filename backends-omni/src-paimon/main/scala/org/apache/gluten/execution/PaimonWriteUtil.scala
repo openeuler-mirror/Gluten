@@ -211,7 +211,7 @@ object PaimonWriteUtil {
       takeColumnarChild(plan, unwrapColumnarSource(adapter.child))
     case adaptive: AdaptiveSparkPlanExec =>
       val finalized = Try {
-        if (adaptive.isFinalPlan) adaptive.executedPlan else adaptive.finalPhysicalPlan
+        adaptive.executedPlan
       }.getOrElse(adaptive.inputPlan)
       val next = if (finalized eq adaptive) adaptive.inputPlan else finalized
       log.warn(s"[Gluten][Paimon] adaptive write root -> ${next.nodeName}")

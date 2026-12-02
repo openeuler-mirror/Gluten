@@ -20,7 +20,7 @@ import org.apache.gluten.execution.{DeltaFilterExecTransformer, DeltaProjectExec
 import org.apache.gluten.extension.columnar.transition.RemoveTransitions
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Expression, InputFileBlockLength, InputFileBlockStart, InputFileName}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Expression, InputFileBlockLength, InputFileBlockStart, InputFileName, PlanExpression}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.delta.{DeltaColumnMapping, DeltaParquetFileFormat, NoMapping}
@@ -46,15 +46,26 @@ object DeltaPostTransformRules {
   }
 
   val columnMappingRule: Rule[SparkPlan] = (plan: SparkPlan) =>
-    plan.transformWithSubqueries {
-      // If it enables Delta Column Mapping(e.g. nameMapping and idMapping),
-      // transform the metadata of Delta into Parquet's,
-      // so that gluten can read Delta File using Parquet Reader.
-      case p: DeltaScanTransformer
-          if isDeltaColumnMappingFileFormat(p.relation.fileFormat) && notAppliedColumnMappingRule(
-            p) =>
-        transformColumnMappingPlan(p)
+    applyColumnMapping(plan)
+
+  // Spark 3.2 lacks transformWithSubqueries. Keep the top-down traversal used by Spark 3.5.
+  private def applyColumnMapping(plan: SparkPlan): SparkPlan = {
+    plan.transformDown {
+      case node =>
+        val mapped = node match {
+          // Map Delta metadata to physical Parquet columns before visiting subqueries.
+          case scan: DeltaScanTransformer
+              if isDeltaColumnMappingFileFormat(scan.relation.fileFormat) &&
+                notAppliedColumnMappingRule(scan) =>
+            transformColumnMappingPlan(scan)
+          case _ => node
+        }
+        mapped.transformExpressionsDown {
+          case subquery: PlanExpression[SparkPlan @unchecked] =>
+            subquery.withNewPlan(applyColumnMapping(subquery.plan))
+        }
     }
+  }
 
   val filterRule: Rule[SparkPlan] = (plan: SparkPlan) =>
     plan.transformUp {
