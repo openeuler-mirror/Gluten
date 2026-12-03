@@ -181,6 +181,12 @@ endif()
 
 add_library(velox SHARED ${VELOX_SRCS})
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_options(velox PRIVATE "$<$<CONFIG:Debug>:-ftrapv>")
+  target_link_options(velox PRIVATE -Wl,-z,relro,-z,now
+                      "$<$<CONFIG:Release>:-s>")
+endif()
+
 if(ENABLE_GLUTEN_VCPKG AND NOT CMAKE_SYSTEM_NAME MATCHES "Darwin")
   # Hide some symbols to avoid conflict.
   target_link_options(

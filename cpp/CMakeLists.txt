@@ -42,6 +42,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS
 
 project(gluten)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(CMAKE_SKIP_RPATH TRUE)
+endif()
+
 option(BUILD_VELOX_BACKEND "Build Velox backend" ON)
 option(BUILD_TESTS "Build Tests" OFF)
 option(BUILD_EXAMPLES "Build Examples" OFF)
