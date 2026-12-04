@@ -414,6 +414,23 @@ inline uint8_t *getByteArrayElementsSafe(JNIEnv *env, jbyteArray array)
     return reinterpret_cast<uint8_t*>(nativeArray);
 }
 
+JNIEXPORT jboolean JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeIsRLikePatternSupported(
+    JNIEnv *env, jclass, jbyteArray patternArray)
+{
+    JNI_FUNC_START
+        if (patternArray == nullptr) {
+            return JNI_FALSE;
+        }
+        const auto length = env->GetArrayLength(patternArray);
+        std::string pattern(static_cast<size_t>(length), '\0');
+        env->GetByteArrayRegion(patternArray, 0, length, reinterpret_cast<jbyte *>(pattern.data()));
+        if (env->ExceptionCheck()) {
+            return JNI_FALSE;
+        }
+        return omniruntime::SubstraitToOmniPlanValidator::IsRLikePatternSupported(pattern) ? JNI_TRUE : JNI_FALSE;
+    JNI_FUNC_END(runtimeExceptionClass)
+}
+
 JNIEXPORT jobject JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeValidateWithFailureReason(
     JNIEnv *env, jobject wrapper, jbyteArray planArray)
 {

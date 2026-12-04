@@ -384,7 +384,10 @@ object OmniExpressionAdaptor extends Logging {
               .put(rewriteToOmniJsonExpressionLiteralJsonObject(subString.len, exprsIndexMap))
           )
 
-//      // Cast
+      // The JSON adaptor does not serialize map key/value types.
+      case cast: Cast if cast.dataType == StringType && cast.child.dataType.isInstanceOf[MapType] =>
+        throw new UnsupportedOperationException("Map-to-string cast requires Substrait conversion")
+
       case cast: Cast =>
         cast.child.dataType match {
           case NullType =>
@@ -567,6 +570,7 @@ object OmniExpressionAdaptor extends Logging {
           )
 
       case rlike: RLike =>
+        val pattern = OmniRLikePattern.foldAndValidate(rlike.right)
         new JsonObject()
           .put("exprType", "FUNCTION")
           .addOmniExpJsonType("returnType", rlike.dataType)
@@ -575,7 +579,7 @@ object OmniExpressionAdaptor extends Logging {
             "arguments",
             new JsonArray()
               .put(rewriteToOmniJsonExpressionLiteralJsonObject(rlike.left, exprsIndexMap))
-              .put(rewriteToOmniJsonExpressionLiteralJsonObject(rlike.right, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(pattern, exprsIndexMap))
           )
 
       // for floating numbers normalize

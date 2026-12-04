@@ -31,6 +31,8 @@ public:
     /// Used to validate whether the computing of this Plan is supported.
     bool Validate(const ::substrait::Plan &plan);
 
+    static bool IsRLikePatternSupported(const std::string &pattern);
+
     const std::vector<std::string> &GetValidateLog() const
     {
         return validateLog;

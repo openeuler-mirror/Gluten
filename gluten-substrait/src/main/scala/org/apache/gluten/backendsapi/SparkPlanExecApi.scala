@@ -465,6 +465,9 @@ trait SparkPlanExecApi {
 
   def genCastWithNewChild(c: Cast): Cast = c
 
+  def castThrowsOnFailure(cast: Cast): Boolean =
+    SparkShimLoader.getSparkShims.withAnsiEvalMode(cast)
+
   def genHashExpressionTransformer(
       substraitExprName: String,
       exprs: Seq[ExpressionTransformer],
