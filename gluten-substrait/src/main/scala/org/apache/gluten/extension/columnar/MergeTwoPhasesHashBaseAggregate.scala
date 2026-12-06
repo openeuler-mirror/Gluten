@@ -16,6 +16,7 @@
  */
 package org.apache.gluten.extension.columnar
 
+import org.apache.gluten.utils.SparkAggregateExecCompat
 import org.apache.gluten.config.GlutenConfig
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
@@ -70,10 +71,11 @@ case class MergeTwoPhasesHashBaseAggregate(session: SparkSession)
           // convert to complete mode aggregate expressions
           val completeAggregateExpressions =
             hashAgg.aggregateExpressions.map(_.copy(mode = Complete))
-          hashAgg.copy(
+          SparkAggregateExecCompat.copy(
+            hashAgg,
             groupingExpressions = child.groupingExpressions,
             aggregateExpressions = completeAggregateExpressions,
-            initialInputBufferOffset = 0,
+            initialInputBufferOffset = Some(0),
             child = child.child
           )
         case objectHashAgg: ObjectHashAggregateExec
@@ -83,11 +85,12 @@ case class MergeTwoPhasesHashBaseAggregate(session: SparkSession)
           // convert to complete mode aggregate expressions
           val completeAggregateExpressions =
             objectHashAgg.aggregateExpressions.map(_.copy(mode = Complete))
-          objectHashAgg.copy(
+          SparkAggregateExecCompat.copy(
+            objectHashAgg,
             requiredChildDistributionExpressions = None,
             groupingExpressions = child.groupingExpressions,
             aggregateExpressions = completeAggregateExpressions,
-            initialInputBufferOffset = 0,
+            initialInputBufferOffset = Some(0),
             child = child.child
           )
         case sortAgg: SortAggregateExec
@@ -98,11 +101,12 @@ case class MergeTwoPhasesHashBaseAggregate(session: SparkSession)
           // convert to complete mode aggregate expressions
           val completeAggregateExpressions =
             sortAgg.aggregateExpressions.map(_.copy(mode = Complete))
-          sortAgg.copy(
+          SparkAggregateExecCompat.copy(
+            sortAgg,
             requiredChildDistributionExpressions = None,
             groupingExpressions = child.groupingExpressions,
             aggregateExpressions = completeAggregateExpressions,
-            initialInputBufferOffset = 0,
+            initialInputBufferOffset = Some(0),
             child = child.child
           )
         case plan: SparkPlan => plan

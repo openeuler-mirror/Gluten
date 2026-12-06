@@ -17,6 +17,7 @@
 package org.apache.spark.sql.execution.datasources.parquet
 
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
+import org.apache.gluten.sql.shims.spark32.Spark32Runtime
 
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
@@ -302,7 +303,7 @@ class ParquetFileFormat extends FileFormat with DataSourceRegister with Logging 
       // Try to push down filters when filter push-down is enabled.
       val pushed = if (enableParquetFilterPushDown) {
         val parquetSchema = footerFileMetaData.getSchema
-        val parquetFilters = new ParquetFilters(
+        val parquetFilters = Spark32Runtime.newParquetFilters(
           parquetSchema,
           pushDownDate,
           pushDownTimestamp,
@@ -310,7 +311,7 @@ class ParquetFileFormat extends FileFormat with DataSourceRegister with Logging 
           pushDownStringStartWith,
           pushDownInFilterThreshold,
           isCaseSensitive,
-          datetimeRebasePolicyInRead)
+          datetimeRebasePolicyInRead).asInstanceOf[ParquetFilters]
         filters
           // Collects all converted Parquet filter predicates. Notice that not all predicates can be
           // converted (`ParquetFilters.createFilter` returns an `Option`). That's why a `flatMap`
@@ -347,13 +348,13 @@ class ParquetFileFormat extends FileFormat with DataSourceRegister with Logging 
       }
       val taskContext = Option(TaskContext.get())
       if (enableVectorizedReader) {
-        val vectorizedReader = new VectorizedParquetRecordReader(
+        val vectorizedReader = Spark32Runtime.newVectorizedParquetRecordReader(
           convertTz.orNull,
           datetimeRebaseModeInRead,
           int96RebaseModeInRead,
           enableOffHeapColumnVector && taskContext.isDefined,
           capacity
-        )
+        ).asInstanceOf[VectorizedParquetRecordReader]
         // SPARK-37089: We cannot register a task completion listener to close this iterator here
         // because downstream exec nodes have already registered their listeners. Since listeners
         // are executed in reverse order of registration, a listener registered here would close the
@@ -382,11 +383,10 @@ class ParquetFileFormat extends FileFormat with DataSourceRegister with Logging 
       } else {
         logDebug(s"Falling back to parquet-mr")
         // ParquetRecordReader returns InternalRow
-        val readSupport = new ParquetReadSupport(
+        val readSupport = Spark32Runtime.newParquetReadSupport(
           convertTz,
-          enableVectorizedReader = false,
           datetimeRebasePolicyInRead,
-          int96RebasePolicyInRead)
+          int96RebasePolicyInRead).asInstanceOf[ParquetReadSupport]
         val reader = if (pushed.isDefined && enableRecordFilter) {
           val parquetFilter = FilterCompat.get(pushed.get, null)
           new ParquetRecordReader[InternalRow](readSupport, parquetFilter)

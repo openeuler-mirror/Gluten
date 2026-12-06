@@ -4,6 +4,7 @@
 package org.apache.gluten.execution
 
 import com.huawei.boostkit.spark.jni.{OrcPushFilterBuilder, ParquetPushFilterBuilder}
+import com.huawei.boostkit.spark.timestamp.TimestampUtil
 import org.apache.gluten.config.GlutenConfig.COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.rel.LocalFilesNode.ReadFileFormat
@@ -48,6 +49,44 @@ class OmniPaimonScanExecTransformer(
     : OmniPaimonScanExecTransformer = {
     new OmniPaimonScanExecTransformer(
       output, scan, runtimeFilters, table, keyGroupedPartitioning, commonPartitionValues)
+  }
+
+  override protected def mergePushFilterJson(fileReadJson: String): String = {
+    val merged = super.mergePushFilterJson(fileReadJson)
+    if (fileFormat == ReadFileFormat.OrcReadFormat && spark32OrcCalendar && merged.endsWith("}")) {
+      // Spark 3.2 ORC shows pre-1582 timestamps on the hybrid calendar: the wall
+      // clock stays, and the date moves by whole days (1200-03-25 -> 1200-04-01).
+      appendSpark32LmtRemainder(merged)
+    } else {
+      merged
+    }
+  }
+
+  private def appendSpark32LmtRemainder(json: String): String = {
+    val dayMicros = 86400000000L
+    val rebase = TimestampUtil.getInstance().getJulianObject(SQLConf.get.sessionLocalTimeZone)
+    val withFlag = json.dropRight(1) + ""","orc gregorian to julian":true"""
+    if (rebase == null || rebase.getDiffs == null || rebase.getDiffs.isEmpty ||
+      rebase.getSwitches == null || rebase.getSwitches.isEmpty) {
+      return withFlag + "}"
+    }
+    var subDay = rebase.getDiffs.head % dayMicros
+    if (subDay > dayMicros / 2) {
+      subDay -= dayMicros
+    } else if (subDay < -(dayMicros / 2)) {
+      subDay += dayMicros
+    }
+    val untilMicros = rebase.getSwitches.last
+    withFlag + s""","orc lmt remainder micros":$subDay,"orc lmt until micros":$untilMicros}"""
+  }
+
+  private def spark32OrcCalendar: Boolean = {
+    try {
+      Class.forName("org.apache.spark.sql.catalyst.expressions.Empty2Null")
+      false
+    } catch {
+      case _: ClassNotFoundException => true
+    }
   }
 
   override protected def buildPushFilterJson: String = {

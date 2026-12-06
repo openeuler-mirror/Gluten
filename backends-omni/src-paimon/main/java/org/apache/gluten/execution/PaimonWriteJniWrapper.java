@@ -464,7 +464,9 @@ public class PaimonWriteJniWrapper implements RuntimeAware {
             if (format != FORMAT_ORC) {
                 throw new UnsupportedOperationException("Unsupported Paimon write format: " + format);
             }
-            OrcColumnarBatchWriter writer = new OrcColumnarBatchWriter(true, false);
+            // Spark 3.5 Paimon ORC stores timestamp with local time zone. Spark 3.2 Paimon 1.3
+            // stores a plain timestamp and applies the session timezone in that encoding.
+            OrcColumnarBatchWriter writer = new OrcColumnarBatchWriter(useOrcInstantTimestamp(), false);
             Path output = new Path(path);
             Configuration conf = new Configuration();
             writer.initializeOutputStreamJava(output.toUri());
@@ -480,6 +482,15 @@ public class PaimonWriteJniWrapper implements RuntimeAware {
                 throw new IllegalStateException("Failed to open " + path, ex);
             }
             return writer;
+        }
+
+        private boolean useOrcInstantTimestamp() {
+            try {
+                Class.forName("org.apache.spark.sql.catalyst.expressions.Empty2Null");
+                return true;
+            } catch (ClassNotFoundException ex) {
+                return false;
+            }
         }
 
         private String finalOutputDirectory(String writerKey) {
@@ -731,7 +742,10 @@ public class PaimonWriteJniWrapper implements RuntimeAware {
         }
 
         private int defaultBucket(BinaryRow bucketKey) {
-            return Math.floorMod(bucketKey.hashCode(), numBuckets);
+            // Paimon DefaultBucketFunction uses abs(hash % numBuckets), not floorMod.
+            // A negative remainder (for example hash of id 0) would otherwise land in a
+            // different bucket from Spark.
+            return Math.abs(bucketKey.hashCode() % numBuckets);
         }
 
         private int modBucket(BinaryRow bucketKey, ColumnarBatch batch, int row) {
