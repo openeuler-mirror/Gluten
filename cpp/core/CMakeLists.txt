@@ -135,6 +135,15 @@ file(MAKE_DIRECTORY ${root_directory}/releases)
 add_library(gluten SHARED ${SPARK_COLUMNAR_PLUGIN_SRCS})
 add_dependencies(gluten jni_proto)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_options(gluten PRIVATE -fstack-protector-strong
+                         "$<$<CONFIG:Debug>:-ftrapv>")
+  target_compile_definitions(gluten PRIVATE
+                             "$<$<CONFIG:Release>:_FORTIFY_SOURCE=2>")
+  target_link_options(gluten PRIVATE -Wl,-z,relro,-z,now
+                      "$<$<CONFIG:Release>:-s>")
+endif()
+
 # Hide symbols of some static dependencies. Otherwise, if such dependencies are
 # already statically linked to libvelox.so, a runtime error will be reported:
 # xxx is being linked both statically and dynamically.

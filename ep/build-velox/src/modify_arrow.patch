@@ -124,7 +124,7 @@ index d2d976677..eb4b6d1d2 100644
  #include "arrow/engine/substrait/util.h"
  #include "arrow/engine/substrait/serde.h"
  #include "arrow/engine/substrait/relation.h"
-@@ -622,7 +624,9 @@ JNIEXPORT void JNICALL Java_org_apache_arrow_dataset_jni_JniWrapper_releaseBuffe
+@@ -622,6 +624,8 @@ JNIEXPORT void JNICALL Java_org_apache_arrow_dataset_jni_JniWrapper_releaseBuffe
  JNIEXPORT void JNICALL Java_org_apache_arrow_dataset_jni_JniWrapper_ensureS3Finalized(
      JNIEnv* env, jobject) {
    JNI_METHOD_START
@@ -133,3 +133,22 @@ index d2d976677..eb4b6d1d2 100644
 +#endif
    JNI_METHOD_END()
  }
+diff --git a/java/CMakeLists.txt b/java/CMakeLists.txt
+--- a/java/CMakeLists.txt
++++ b/java/CMakeLists.txt
+@@ -27,6 +27,14 @@
+ project(arrow-java-jni)
+-
++
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  set(CMAKE_SKIP_RPATH TRUE)
++  add_compile_options(-fstack-protector-strong
++                      "$<$<CONFIG:Release>:-D_FORTIFY_SOURCE=2>"
++                      "$<$<CONFIG:Debug>:-ftrapv>")
++  add_link_options(-Wl,-z,relro,-z,now "$<$<CONFIG:Release>:-s>")
++endif()
++
+ if("${CMAKE_CXX_STANDARD}" STREQUAL "")
+   set(CMAKE_CXX_STANDARD 17)
+ endif()
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
