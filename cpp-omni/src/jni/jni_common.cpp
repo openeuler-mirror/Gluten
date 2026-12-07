@@ -115,20 +115,6 @@ spark::CompressionKind GetCompressionType(JNIEnv* env, jstring codec_jstr)
     return compression_type;
 }
 
-jclass CreateGlobalClassReference(JNIEnv* env, const char* class_name)
-{
-    jclass local_class = env->FindClass(class_name);
-    jclass global_class = (jclass)env->NewGlobalRef(local_class);
-    env->DeleteLocalRef(local_class);
-    return global_class;
-}
-
-jmethodID GetMethodID(JNIEnv* env, jclass this_class, const char* name, const char* sig)
-{
-    jmethodID ret = env->GetMethodID(this_class, name, sig);
-    return ret;
-}
-
 jint JNI_OnLoad(JavaVM* vm, void* reserved)
 {
     JNIEnv* env;
@@ -136,70 +122,88 @@ jint JNI_OnLoad(JavaVM* vm, void* reserved)
         return JNI_ERR;
     }
 
+    jclass byteInputStreamClass = nullptr;
     try {
         gluten::initOmniJniUDF(env);
+        runtimeExceptionClass = createGlobalClassReferenceOrError(env, "java/lang/RuntimeException");
+
+        metricsBuilderClass = createGlobalClassReferenceOrError(env, "org/apache/gluten/metrics/Metrics");
+        metricsBuilderConstructor = getMethodIdOrError(
+            env,
+            metricsBuilderClass,
+            "<init>",
+            "([J[J[J[J[J[J[J[J[J[J[J[JJ[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J)V");
+
+        splitResultClass =
+            createGlobalClassReferenceOrError(env, "com/huawei/boostkit/spark/vectorized/SplitResult");
+        splitResultConstructor = getMethodIdOrError(env, splitResultClass, "<init>", "(JJJJJ[J)V");
+
+        jsonClass = createGlobalClassReferenceOrError(env, "org/json/JSONObject");
+        jsonMethodInt = getMethodIdOrError(env, jsonClass, "getInt", "(Ljava/lang/String;)I");
+        jsonMethodLong = getMethodIdOrError(env, jsonClass, "getLong", "(Ljava/lang/String;)J");
+        jsonMethodHas = getMethodIdOrError(env, jsonClass, "has", "(Ljava/lang/String;)Z");
+        jsonMethodString = getMethodIdOrError(env, jsonClass, "getString", "(Ljava/lang/String;)Ljava/lang/String;");
+        jsonMethodJsonObj = getMethodIdOrError(env, jsonClass, "getJSONObject", "(Ljava/lang/String;)Lorg/json/JSONObject;");
+        jsonMethodObj = getMethodIdOrError(env, jsonClass, "get", "(Ljava/lang/String;)Ljava/lang/Object;");
+
+        arrayListClass = createGlobalClassReferenceOrError(env, "java/util/ArrayList");
+        arrayListGet = getMethodIdOrError(env, arrayListClass, "get", "(I)Ljava/lang/Object;");
+        arrayListSize = getMethodIdOrError(env, arrayListClass, "size", "()I");
+
+        threadClass = createGlobalClassReferenceOrError(env, "java/lang/Thread");
+        currentThread = env->GetStaticMethodID(threadClass, "currentThread", "()Ljava/lang/Thread;");
+        if (currentThread == nullptr) {
+            throw std::runtime_error("Unable to find static JNI method java/lang/Thread.currentThread");
+        }
+        threadGetId = getMethodIdOrError(env, threadClass, "getId", "()J");
+
+        vecBatchCls = createGlobalClassReferenceOrError(env, "nova/hetu/omniruntime/vector/VecBatch");
+        vecBatchInitMethodId = getMethodIdOrError(env, vecBatchCls, "<init>", "(J[J[J[J[J[I[III)V");
+
+        runtimeAwareClass = createGlobalClassReferenceOrError(env, "org/apache/gluten/runtime/RuntimeAware");
+        runtimeAwareCtxHandle = getMethodIdOrError(env, runtimeAwareClass, "rtHandle", "()J");
+        infoCls = createGlobalClassReferenceOrError(env, "org/apache/gluten/validate/NativePlanValidationInfo");
+        method = getMethodIdOrError(env, infoCls, "<init>", "(ILjava/lang/String;)V");
+
+        metaInfoClass = createGlobalClassReferenceOrError(env, "com/huawei/boostkit/spark/serialize/SerializerMeta");
+        byteInputStreamClass = env->FindClass("org/apache/gluten/vectorized/JniByteInputStream");
+        if (byteInputStreamClass == nullptr) {
+            throw std::runtime_error("Unable to load JNI class org/apache/gluten/vectorized/JniByteInputStream");
+        }
+        readByteMethod = getMethodIdOrError(env, byteInputStreamClass, "read", "(JJ)J");
+        env->DeleteLocalRef(byteInputStreamClass);
+        byteInputStreamClass = nullptr;
+
+        ctor = getMethodIdOrError(env, metaInfoClass, "<init>", "()V");
+        auto getMetaField = [env](const char* name, const char* signature) {
+            jfieldID field = env->GetFieldID(metaInfoClass, name, signature);
+            if (field == nullptr) {
+                throw std::runtime_error("Unable to find JNI field SerializerMeta." + std::string(name));
+            }
+            return field;
+        };
+        fidTypeIds = getMetaField("typeIdArray", "[I");
+        fidPrec = getMetaField("precisionArray", "[I");
+        fidScales = getMetaField("scaleArray", "[I");
+        fidVecIds = getMetaField("vecNativeIdArray", "[J");
+        fidRowCount = getMetaField("rowCount", "I");
+        fidVecCount = getMetaField("vecCount", "I");
+        fidBatchHandle = getMetaField("batchHandle", "J");
     } catch (const std::exception &e) {
-        LogError("Failed to initialize Omni JNI UDF: %s", e.what());
+        LogError("Failed to initialize Omni JNI: %s", e.what());
         if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
             env->ExceptionClear();
+        }
+        env->DeleteLocalRef(byteInputStreamClass);
+        gluten::finalizeOmniJniUDF(env);
+        for (jclass* cls : {&runtimeExceptionClass, &metricsBuilderClass, &splitResultClass, &jsonClass,
+                            &arrayListClass, &threadClass, &vecBatchCls, &runtimeAwareClass, &infoCls, &metaInfoClass}) {
+            env->DeleteGlobalRef(*cls);
+            *cls = nullptr;
         }
         return JNI_ERR;
     }
-
-    runtimeExceptionClass = CreateGlobalClassReference(env, "Ljava/lang/RuntimeException;");
-
-    metricsBuilderClass = createGlobalClassReferenceOrError(env, "Lorg/apache/gluten/metrics/Metrics;");
-
-    metricsBuilderConstructor = getMethodIdOrError(
-        env,
-        metricsBuilderClass,
-        "<init>",
-        "([J[J[J[J[J[J[J[J[J[J[J[JJ[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J[J)V");
-
-    splitResultClass =
-        CreateGlobalClassReference(env, "Lcom/huawei/boostkit/spark/vectorized/SplitResult;");
-    splitResultConstructor = GetMethodID(env, splitResultClass, "<init>", "(JJJJJ[J)V");
-
-    jsonClass = CreateGlobalClassReference(env, "org/json/JSONObject");
-    jsonMethodInt = env->GetMethodID(jsonClass, "getInt", "(Ljava/lang/String;)I");
-    jsonMethodLong = env->GetMethodID(jsonClass, "getLong", "(Ljava/lang/String;)J");
-    jsonMethodHas = env->GetMethodID(jsonClass, "has", "(Ljava/lang/String;)Z");
-    jsonMethodString = env->GetMethodID(jsonClass, "getString", "(Ljava/lang/String;)Ljava/lang/String;");
-    jsonMethodJsonObj = env->GetMethodID(jsonClass, "getJSONObject", "(Ljava/lang/String;)Lorg/json/JSONObject;");
-    jsonMethodObj = env->GetMethodID(jsonClass, "get", "(Ljava/lang/String;)Ljava/lang/Object;");
-
-    arrayListClass = CreateGlobalClassReference(env, "java/util/ArrayList");
-    arrayListGet = env->GetMethodID(arrayListClass, "get", "(I)Ljava/lang/Object;");
-    arrayListSize = env->GetMethodID(arrayListClass, "size", "()I");
-
-    threadClass = CreateGlobalClassReference(env, "java/lang/Thread");
-    currentThread = env->GetStaticMethodID(threadClass, "currentThread", "()Ljava/lang/Thread;");
-    threadGetId = env->GetMethodID(threadClass, "getId", "()J");
-
-    vecBatchCls = CreateGlobalClassReference(env, "nova/hetu/omniruntime/vector/VecBatch");
-    vecBatchInitMethodId = env->GetMethodID(vecBatchCls, "<init>", "(J[J[J[J[J[I[III)V");
-
-    runtimeAwareClass = CreateGlobalClassReference(env, "Lorg/apache/gluten/runtime/RuntimeAware;");
-    runtimeAwareCtxHandle = getMethodIdOrError(env, runtimeAwareClass, "rtHandle", "()J");
-    infoCls = CreateGlobalClassReference(env, "Lorg/apache/gluten/validate/NativePlanValidationInfo;");
-    if (infoCls == nullptr) {
-        std::string errorMessage = "Unable to CreateGlobalClassReferenceOrError for NativePlanValidationInfo";
-        OMNI_THROW("RUNTIME_ERROR", errorMessage);
-    }
-    method = env->GetMethodID(infoCls, "<init>", "(ILjava/lang/String;)V");
-
-    metaInfoClass = CreateGlobalClassReference(env, "com/huawei/boostkit/spark/serialize/SerializerMeta");
-    jclass jniByteInputStreamClass = CreateGlobalClassReference(env, "org/apache/gluten/vectorized/JniByteInputStream");
-    readByteMethod = env->GetMethodID(jniByteInputStreamClass, "read", "(JJ)J");
-
-    ctor = env->GetMethodID(metaInfoClass, "<init>", "()V");
-    fidTypeIds = env->GetFieldID(metaInfoClass, "typeIdArray", "[I");
-    fidPrec = env->GetFieldID(metaInfoClass, "precisionArray", "[I");
-    fidScales = env->GetFieldID(metaInfoClass, "scaleArray", "[I");
-    fidVecIds = env->GetFieldID(metaInfoClass, "vecNativeIdArray", "[J");
-    fidRowCount = env->GetFieldID(metaInfoClass, "rowCount", "I");
-    fidVecCount = env->GetFieldID(metaInfoClass, "vecCount", "I");
-    fidBatchHandle = env->GetFieldID(metaInfoClass, "batchHandle", "J");
 
     return JNI_VERSION;
 }

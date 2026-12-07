@@ -229,10 +229,22 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       child)
   }
 
+  private def convertSplitPart(
+      elementAt: ElementAt,
+      attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] =
+    OmniSparkPlanExecApi.splitPartArguments(elementAt).map { arguments =>
+      GenericExpressionTransformer(
+        ExpressionNames.SPLIT_PART,
+        arguments.map(replaceWithExpressionTransformer(_, attributeSeq)),
+        elementAt,
+        Some(arguments.map(_.dataType)))
+    }
+
   override def extraExpressionConverter(
       substraitExprName: String,
       expr: Expression,
       attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = expr match {
+    case elementAt: ElementAt => convertSplitPart(elementAt, attributeSeq)
     case temporal: TimeZoneAwareExpression if OmniSparkPlanExecApi.hasCustomConverter(temporal) =>
       Some(
         OmniSparkPlanExecApi.convertTemporalOverload(
@@ -830,11 +842,24 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
 }
 
 object OmniSparkPlanExecApi {
-  // These overloads use Catalyst's operand order and take a trailing zone for temporal inputs.
-  private[omni] val customExpressionConverterClasses: Set[Class[_]] = Set(classOf[Sequence])
+  private[omni] val customExpressionConverterClasses: Set[Class[_]] =
+    Set(classOf[ElementAt], classOf[Sequence])
 
-  private[omni] def hasCustomConverter(expr: Expression): Boolean =
-    customExpressionConverterClasses.contains(expr.getClass)
+  private[omni] def hasCustomConverter(expr: Expression): Boolean = expr match {
+    case elementAt: ElementAt => splitPartArguments(elementAt).isDefined
+    case _ => customExpressionConverterClasses.contains(expr.getClass)
+  }
+
+  private def splitPartArguments(elementAt: ElementAt): Option[Seq[Expression]] = {
+    val shim = SparkShimLoader.getSparkShims
+    // Constant folding can replace the literal-delimiter split with an array literal.
+    if (!elementAt.failOnError && shim.elementAtDefault(elementAt).contains(Literal("")) &&
+        !GlutenConfig.get.expressionBlacklist.contains(ExpressionNames.SPLIT_PART)) {
+      shim.stringSplitSQLChildren(elementAt.left).map(_ :+ elementAt.right)
+    } else {
+      None
+    }
+  }
 
   private def safeAfterNullableInput(child: Expression): Boolean = child match {
     case _: Literal | _: AttributeReference | _: BoundReference => true

@@ -94,6 +94,9 @@ static inline void CheckException(JNIEnv* env) {
 static inline jclass createGlobalClassReference(JNIEnv *env, const char *className)
 {
     jclass localClass = env->FindClass(className);
+    if (localClass == nullptr) {
+        return nullptr;
+    }
     jclass globalClass = (jclass)env->NewGlobalRef(localClass);
     env->DeleteLocalRef(localClass);
     return globalClass;
@@ -103,7 +106,7 @@ static inline jclass createGlobalClassReferenceOrError(JNIEnv *env, const char *
 {
     jclass globalClass = createGlobalClassReference(env, className);
     if (globalClass == nullptr) {
-        std::string errorMessage = "Unable to CreateGlobalClassReferenceOrError for" + std::string(className);
+        std::string errorMessage = "Unable to load JNI class " + std::string(className);
         throw std::runtime_error(errorMessage);
     }
     return globalClass;
@@ -127,10 +130,6 @@ static inline jmethodID getMethodIdOrError(JNIEnv *env, jclass thisClass, const 
 }
 
 spark::CompressionKind GetCompressionType(JNIEnv* env, jstring codec_jstr);
-
-jclass CreateGlobalClassReference(JNIEnv* env, const char* class_name);
-
-jmethodID GetMethodID(JNIEnv* env, jclass this_class, const char* name, const char* sig);
 
 omniruntime::Runtime *GetRuntime(JNIEnv *env, jobject runtimeAware);
 

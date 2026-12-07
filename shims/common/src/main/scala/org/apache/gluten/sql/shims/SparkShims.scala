@@ -26,7 +26,7 @@ import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.csv.CSVOptions
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BinaryExpression, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BinaryExpression, ElementAt, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.TypedImperativeAggregate
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, LogicalPlan, Statistics}
@@ -68,6 +68,10 @@ trait SparkShims {
   def getDistribution(leftKeys: Seq[Expression], rightKeys: Seq[Expression]): Seq[Distribution]
 
   def scalarExpressionMappings: Seq[Sig]
+
+  def elementAtDefault(elementAt: ElementAt): Option[Literal] = None
+
+  def stringSplitSQLChildren(expr: Expression): Option[Seq[Expression]] = None
 
   def aggregateExpressionMappings: Seq[Sig]
 

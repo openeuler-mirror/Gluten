@@ -67,6 +67,14 @@ class Spark33Shims extends SparkShims {
     ClusteredDistribution(leftKeys) :: ClusteredDistribution(rightKeys) :: Nil
   }
 
+  override def elementAtDefault(elementAt: ElementAt): Option[Literal] =
+    elementAt.defaultValueOutOfBound
+
+  override def stringSplitSQLChildren(expr: Expression): Option[Seq[Expression]] = expr match {
+    case split: StringSplitSQL => Some(split.children)
+    case _ => None
+  }
+
   override def scalarExpressionMappings: Seq[Sig] = {
     Seq(
       Sig[SplitPart](ExpressionNames.SPLIT_PART),

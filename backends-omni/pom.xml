@@ -344,6 +344,12 @@
   </profiles>
 
   <dependencies>
+    <!-- Bundle the same JSONObject implementation used by Spark Hive. -->
+    <dependency>
+      <groupId>com.tdunning</groupId>
+      <artifactId>json</artifactId>
+      <version>1.8</version>
+    </dependency>
     <dependency>
       <groupId>io.delta</groupId>
       <artifactId>${delta.package.name}_${scala.binary.version}</artifactId>
