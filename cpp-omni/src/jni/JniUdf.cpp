@@ -50,6 +50,7 @@ void gluten::initOmniJniUDF(JNIEnv *env)
 void gluten::finalizeOmniJniUDF(JNIEnv *env)
 {
     env->DeleteGlobalRef(udfResolverClass);
+    udfResolverClass = nullptr;
 }
 
 void gluten::jniRegisterFunctionSignatures(JNIEnv *env)

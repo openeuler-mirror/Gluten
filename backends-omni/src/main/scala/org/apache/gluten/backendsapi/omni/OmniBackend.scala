@@ -39,7 +39,7 @@ import org.apache.spark.shuffle.OmniShuffleUtil
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, First, Last, Max, Min, StddevSamp, StddevPop, VarianceSamp, VariancePop, Sum}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, CumeDist, DenseRank, Expression, Lag, Lead, Literal, NamedExpression, NthValue, NTile, ParseUrl, Rank, PercentRank, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, CaseWhen, Coalesce, If, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, CaseWhen, Coalesce, ElementAt, If, Or}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.execution.{OmniColumnarCachedBatchSerializer, SparkPlan}
@@ -432,6 +432,10 @@ class OmniValidatorApi extends ValidatorApi {
       false
     // These nodes only carry values. The operator consuming them checks its own support.
     case _: Alias | _: AttributeReference | _: BoundReference | _: Literal => true
+    case elementAt: ElementAt
+        if SparkShimLoader.getSparkShims.elementAtDefault(elementAt).isDefined =>
+      // Only the split_part conversion preserves an out-of-bounds default.
+      hasCustomConverter(elementAt)
     case e if hasCustomConverter(e) => true
     case _ =>
       !OmniStorageTypes.hasOverride(expr.dataType) &&
