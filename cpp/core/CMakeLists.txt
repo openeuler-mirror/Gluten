@@ -140,7 +140,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                          "$<$<CONFIG:Debug>:-ftrapv>")
   target_compile_definitions(gluten PRIVATE
                              "$<$<CONFIG:Release>:_FORTIFY_SOURCE=2>")
-  target_link_options(gluten PRIVATE -Wl,-z,relro,-z,now
+  target_link_options(gluten PRIVATE -Wl,-z,relro,-z,now,-z,defs
                       "$<$<CONFIG:Release>:-s>")
 endif()
 
@@ -244,6 +244,16 @@ endif()
 
 target_link_libraries(gluten PUBLIC Arrow::parquet Arrow::arrow
                                     Arrow::arrow_bundled_dependencies)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # Arrow's static archives may leave codec symbols to system libraries when
+  # Arrow is built with system dependencies. Bundled codecs need no extra library.
+  foreach(codec lz4 zstd z snappy)
+    find_library(GLUTEN_${codec}_LIBRARY NAMES ${codec})
+    if(GLUTEN_${codec}_LIBRARY)
+      target_link_libraries(gluten PRIVATE ${GLUTEN_${codec}_LIBRARY})
+    endif()
+  endforeach()
+endif()
 target_link_libraries(gluten PRIVATE google::glog)
 
 install(TARGETS gluten DESTINATION ${CMAKE_INSTALL_LIBDIR})
