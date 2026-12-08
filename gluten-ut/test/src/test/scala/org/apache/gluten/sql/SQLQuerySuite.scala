@@ -17,12 +17,14 @@
 package org.apache.gluten.sql
 
 import org.apache.gluten.config.GlutenConfig
-import org.apache.gluten.execution.WholeStageTransformerSuite
+import org.apache.gluten.execution.{ProjectExecTransformer, WholeStageTransformerSuite}
 import org.apache.gluten.utils.BackendTestUtils
 import org.apache.gluten.utils.SystemParameters
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.expressions.TypeOf
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.internal.SQLConf
 
 class SQLQuerySuite extends WholeStageTransformerSuite {
@@ -47,6 +49,30 @@ class SQLQuerySuite extends WholeStageTransformerSuite {
         .set(GlutenConfig.GLUTEN_LIB_PATH, SystemParameters.getOmniLibPath)
     }
     conf
+  }
+
+  test("Omni projects typeof on nullable columns with and without constant folding") {
+    assume(BackendTestUtils.isOmniBackendLoaded())
+    withTable("typeof_input") {
+      sql("CREATE TABLE typeof_input (i INT, d DECIMAL(6,2)) USING PARQUET")
+      sql("INSERT INTO typeof_input VALUES (1, 2.30), (NULL, NULL)")
+      for (excluded <- Seq("", ConstantFolding.ruleName)) {
+        withSQLConf(
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excluded,
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          val df = sql("SELECT i, typeof(i) AS ti, typeof(d) AS td FROM typeof_input")
+          if (excluded.nonEmpty) {
+            assert(df.queryExecution.optimizedPlan.exists(
+              _.expressions.exists(_.exists(_.isInstanceOf[TypeOf]))))
+          }
+          checkAnswer(df, Seq(Row(1, "int", "decimal(6,2)"), Row(null, "int", "decimal(6,2)")))
+          assert(df.queryExecution.executedPlan.exists {
+            case p: ProjectExecTransformer => p.output.map(_.name) == Seq("i", "ti", "td")
+            case _ => false
+          })
+        }
+      }
+    }
   }
 
   test("Support run with Vector reader in FileSourceScan or BatchScan") {
