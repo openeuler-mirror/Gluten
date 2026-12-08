@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.datasources.OmniOrcFormatWriterInjects
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.{OmniParquetFileFormat, OmniParquetFormatWriterInjects}
 import org.apache.gluten.datasources.text.{OmniTextFileFormat, OmniTextFormatWriterInjects, OmniTextOptionsAdapter}
 import org.apache.gluten.execution.{DeltaNativeParquetWrite, TransformSupport}
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
+import org.apache.gluten.extension.columnar.transition.Transitions
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.mapreduce._
@@ -49,6 +51,7 @@ import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.gluten.datasources.text.OmniCsvFileFormat
+import org.apache.spark.sql.hive.execution.OmniHiveFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.{SerializableConfiguration, Utils}
@@ -128,8 +131,20 @@ object OmniFileFormatWriter extends Logging {
   : Set[String] = {
     require(partitionColumns.size >= numStaticPartitionCols)
     val writeFilesOpt = V1WritesUtils.getWriteFilesOpt(plan)
+    val textWriteFormat = fileFormat match {
+      case _: TextFileFormat => Some("text")
+      case _: CSVFileFormat => Some("csv")
+      case hive: OmniHiveFileFormat if hive.isSupportedTextWrite => Some("text")
+      case _ => None
+    }
     var nativeEnabled =
       "true" == sparkSession.sparkContext.getLocalProperty("isNativeApplicable")
+
+    if (nativeEnabled && textWriteFormat.exists(format =>
+        !GlutenConfig.get.enableOmniText || !GlutenFormatFactory.isRegistered(format))) {
+      OmniGlutenWriterColumnarRules.injectSparkLocalProperty(sparkSession, None)
+      nativeEnabled = false
+    }
 
     if (writeFilesOpt.isEmpty && nativeEnabled && !(plan.isInstanceOf[TransformSupport] || plan.isInstanceOf[FakeRowAdaptor])) {
       logInfo(
@@ -175,6 +190,7 @@ object OmniFileFormatWriter extends Logging {
         fileFormat.isInstanceOf[CSVFileFormat]) && textNativeFormat.isEmpty) {
       // Keep unsupported Text schemas/options on Spark's writer even if a stale write property is
       // present. This guard is deliberately Text-only; other formats keep their existing path.
+      OmniGlutenWriterColumnarRules.injectSparkLocalProperty(sparkSession, None)
       nativeEnabled = false
     }
     val nativeFormat = textNativeFormat.getOrElse(
@@ -260,9 +276,25 @@ object OmniFileFormatWriter extends Logging {
         committer = committer,
         concurrentOutputWriterSpecFunc = concurrentOutputWriterSpecFunc
       )
-      executeWrite(sparkSession, plan, writeSpec, job, nativeEnabled, textNativeFormat)
+      val writePlan = plan match {
+        case write: OmniColumnarWriteFilesExec if textWriteFormat.nonEmpty && !nativeEnabled =>
+          WriteFilesExec(
+            Transitions.toRowPlan(write.left),
+            fileFormat,
+            write.partitionColumns,
+            write.bucketSpec,
+            write.options,
+            write.staticPartitions)
+        case _ => plan
+      }
+      executeWrite(sparkSession, writePlan, writeSpec, job, nativeEnabled, textNativeFormat)
     } else {
-      executeWrite(sparkSession, plan, job, description, committer, outputSpec,
+      val writePlan = plan match {
+        case FakeRowAdaptor(child) if textWriteFormat.nonEmpty && !nativeEnabled =>
+          Transitions.toRowPlan(child)
+        case _ => plan
+      }
+      executeWrite(sparkSession, writePlan, job, description, committer, outputSpec,
         requiredOrdering, partitionColumns, sortColumns, orderingMatched, nativeEnabled,
         textNativeFormat)
     }

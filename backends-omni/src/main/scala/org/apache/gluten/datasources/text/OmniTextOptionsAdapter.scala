@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.catalyst.csv.CSVOptions
 import org.apache.spark.sql.catalyst.util.{CompressionCodecs, PermissiveMode}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.execution.datasources.FilePartition
+import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.SerializableConfiguration
 
@@ -59,6 +59,7 @@ object OmniTextOptionsAdapter {
   val IgnoreLeadingWhitespaceKey = "text_ignore_leading_whitespace"
   val IgnoreTrailingWhitespaceKey = "text_ignore_trailing_whitespace"
   val CommentKey = "text_comment"
+  val LazySimpleSeparatorsKey = "text_lazy_simple_separators"
 
   val SparkTextSource = "SPARK_TEXT"
   val SparkCsvSource = "SPARK_CSV"
@@ -76,6 +77,7 @@ object OmniTextOptionsAdapter {
   val SnappyCompression = "SNAPPY"
   val Lz4Compression = "LZ4"
   private val supportedTextTimestampTimeZones = Set("GMT+08:00", "Asia/Shanghai")
+  private val supportedLazySimpleTimestampFormats = Set("yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss")
   val CompressionBlockSizeKey = "text_compression_block_size"
   val DefaultCompressionBlockSize = 256 * 1024
   val LazySimpleSerdeClass = "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
@@ -86,6 +88,35 @@ object OmniTextOptionsAdapter {
     "org.apache.hadoop.io.compress.DeflateCodec" -> DeflateCompression,
     "org.apache.hadoop.io.compress.SnappyCodec" -> SnappyCompression,
     "org.apache.hadoop.io.compress.Lz4Codec" -> Lz4Compression)
+
+  // Spark 3.2 has one format getter for reading and writing; Spark 3.3+ separates them.
+  // Resolve only these version-dependent getters here, leaving the native format unchanged.
+  private def csvTemporalFormat(
+      csv: CSVOptions,
+      name: String,
+      writing: Boolean): Option[String] = {
+    val getter = name + (if (writing) "InWrite" else "InRead")
+    try {
+      val value = csv.getClass.getMethod(getter).invoke(csv)
+      if (writing) Some(value.asInstanceOf[String]) else value.asInstanceOf[Option[String]]
+    } catch {
+      case _: NoSuchMethodException =>
+        Some(csv.getClass.getMethod(name).invoke(csv).asInstanceOf[String])
+    }
+  }
+
+  private val partitionedFileSizeGetter = classOf[PartitionedFile].getMethods.find(method =>
+    method.getName == "fileSize" && method.getParameterCount == 0)
+
+  private def inputFileSize(file: PartitionedFile, conf: Configuration): Long = {
+    partitionedFileSizeGetter match {
+      case Some(getter) => getter.invoke(file).asInstanceOf[Long]
+      case None =>
+        // Spark 3.2's PartitionedFile carries the split length but not the full file length.
+        val path = new Path(file.filePath.toString)
+        path.getFileSystem(conf).getFileStatus(path).getLen
+    }
+  }
 
   def resolveCompressionCodec(codecClassName: String): Either[String, String] =
     Option(codecClassName).filter(_.nonEmpty) match {
@@ -206,11 +237,13 @@ object OmniTextOptionsAdapter {
       delimited: DelimitedOptions,
       collectionDelimiter: String,
       mapKeyDelimiter: String,
+      separators: String,
       lastColumnTakesRest: Boolean)
     extends TextDialectOptions {
     override def toProperties: Map[String, String] = delimited.toProperties ++ Map(
       "text_collection_delimiter" -> collectionDelimiter,
       "text_map_key_delimiter" -> mapKeyDelimiter,
+      LazySimpleSeparatorsKey -> separators,
       "text_last_column_takes_rest" -> lastColumnTakesRest.toString)
   }
 
@@ -288,12 +321,20 @@ object OmniTextOptionsAdapter {
   }
 
   private def validateTimestampTimeZone(schema: StructType, timeZone: String): Option[String] = {
-    if (schema.fields.exists(_.dataType == TimestampType) &&
+    if (containsTimestamp(schema) &&
         !supportedTextTimestampTimeZones.contains(timeZone)) {
       Some(s"unsupported timestamp time zone $timeZone")
     } else {
       None
     }
+  }
+
+  private def containsTimestamp(dataType: DataType): Boolean = dataType match {
+    case TimestampType => true
+    case ArrayType(elementType, _) => containsTimestamp(elementType)
+    case MapType(keyType, valueType, _) => containsTimestamp(keyType) || containsTimestamp(valueType)
+    case StructType(fields) => fields.exists(field => containsTimestamp(field.dataType))
+    case _ => false
   }
 
   def fromSparkText(
@@ -334,6 +375,10 @@ object OmniTextOptionsAdapter {
           .getOrElse(Seq.empty)
         if (timestampFormats.exists(_.isEmpty)) {
           return Left("timestamp.formats must not contain an empty format")
+        }
+        if (containsTimestamp(readSchema)) {
+          timestampFormats.find(format => !supportedLazySimpleTimestampFormats.contains(format))
+            .foreach { format => return Left(s"unsupported timestamp.formats pattern $format") }
         }
         val timeZone = TimeZone.getDefault.getID
         validateTimestampTimeZone(readSchema, timeZone) match {
@@ -392,6 +437,7 @@ object OmniTextOptionsAdapter {
                 emitHeader = false),
               collection,
               mapKey,
+              separators.iterator.map(value => f"${value & 0xff}%02x").mkString,
               lastColumnTakesRest = parameters.isLastColumnTakesRest),
             TemporalTextOptions(timestampFormats = timestampFormats)),
           fileSchema,
@@ -472,9 +518,8 @@ object OmniTextOptionsAdapter {
         } else {
           NoCompression
         }
-        val dateFormat = if (writing) Some(csv.dateFormatInWrite) else csv.dateFormatInRead
-        val timestampFormat =
-          if (writing) Some(csv.timestampFormatInWrite) else csv.timestampFormatInRead
+        val dateFormat = csvTemporalFormat(csv, "dateFormat", writing)
+        val timestampFormat = csvTemporalFormat(csv, "timestampFormat", writing)
         if (dateFormat.exists(_.isEmpty) || timestampFormat.exists(_.isEmpty)) {
           return failed("dateFormat and timestampFormat must not be empty")
         }
@@ -495,8 +540,10 @@ object OmniTextOptionsAdapter {
           return failed("non-default lineSep is not supported")
         }
         val emptyValue = if (writing) csv.emptyValueInWrite else csv.emptyValueInRead
-        if (csv.enableDateTimeParsingFallback.getOrElse(false) !=
-            defaultCsv.enableDateTimeParsingFallback.getOrElse(false)) {
+        // Spark 3.2/3.3 do not expose this option. Keep the original gate on all versions:
+        // absent/false is accepted, while true or malformed values cannot enter native parsing.
+        if (normalized.get("enabledatetimeparsingfallback")
+            .exists(value => Try(value.toBoolean).toOption != Some(false))) {
           return failed("non-default enableDateTimeParsingFallback is not supported")
         }
         if (csv.multiLine || !csv.enforceSchema ||
@@ -599,11 +646,23 @@ object OmniTextOptionsAdapter {
       .flatMap(value => Try(DataType.fromJson(value)).toOption)
       .collect { case schema: StructType => schema }
 
-  private def isLazySimpleType(dataType: DataType): Boolean = dataType match {
+  private def isLazySimpleScalar(dataType: DataType): Boolean = dataType match {
     case StringType | BooleanType | ByteType | ShortType | IntegerType | LongType |
-        FloatType | DoubleType | DateType | TimestampType => true
+        FloatType | DoubleType | DateType | TimestampType | BinaryType => true
     case decimal: DecimalType => decimal.scale >= 0
     case _ => false
+  }
+
+  // Hive uses one separator for Array/Struct and two for Map entries and key/value.
+  private def isLazySimpleType(dataType: DataType, separatorsLeft: Int): Boolean = dataType match {
+    case ArrayType(elementType, _) =>
+      separatorsLeft >= 1 && isLazySimpleType(elementType, separatorsLeft - 1)
+    case MapType(StringType, valueType, _) =>
+      separatorsLeft >= 2 && isLazySimpleType(valueType, separatorsLeft - 2)
+    case StructType(fields) =>
+      separatorsLeft >= 1 && fields.nonEmpty &&
+        fields.forall(field => isLazySimpleType(field.dataType, separatorsLeft - 1))
+    case _ => isLazySimpleScalar(dataType)
   }
 
   private def validateRawLineRead(properties: Map[String, String]): ValidationResult = {
@@ -671,10 +730,12 @@ object OmniTextOptionsAdapter {
     val readSchema = parseSchema(properties, ReadSchemaKey).getOrElse {
       return failed("read schema is missing or invalid")
     }
-    fileSchema.fields.find(field => !isLazySimpleType(field.dataType)).foreach {
+    // The descriptor encodes each separator as two hex digits. The first splits the file row.
+    val separatorsLeft = properties.get(LazySimpleSeparatorsKey).fold(0)(_.length / 2 - 1)
+    fileSchema.fields.find(field => !isLazySimpleType(field.dataType, separatorsLeft)).foreach {
       field => return failed(s"unsupported file column type ${field.name}:${field.dataType.catalogString}")
     }
-    readSchema.fields.find(field => !isLazySimpleType(field.dataType)).foreach {
+    readSchema.fields.find(field => !isLazySimpleType(field.dataType, separatorsLeft)).foreach {
       field => return failed(s"unsupported read column type ${field.name}:${field.dataType.catalogString}")
     }
     readSchema.fields.find { field =>
@@ -714,9 +775,16 @@ object OmniTextOptionsAdapter {
     resolveInputCompression(files.map(_.filePath.toString), conf) match {
       case Left(reason) => ValidationResult.failed(s"Unsupported Text scan: $reason")
       case Right(NoCompression) => ValidationResult.succeeded
-      case Right(_) if files.exists(file => file.start != 0 || file.length != file.fileSize) =>
-        ValidationResult.failed("Unsupported Text scan: compressed input must use whole-file splits")
-      case Right(_) => ValidationResult.succeeded
+      case Right(_) =>
+        Try(files.forall(file => file.start == 0 && file.length == inputFileSize(file, conf))) match {
+          case Success(true) => ValidationResult.succeeded
+          case Success(false) =>
+            ValidationResult.failed(
+              "Unsupported Text scan: compressed input must use whole-file splits")
+          case Failure(error) =>
+            ValidationResult.failed(
+              s"Unsupported Text scan: cannot inspect compressed input file: ${error.getMessage}")
+        }
     }
   }
 

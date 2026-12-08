@@ -259,6 +259,9 @@ object OmniBackendSettings extends BackendSettingsApi {
         case "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
           if OmniTextOptionsAdapter.isSupportedHiveSerde(
             tableInfo.getDeserializerClass.getName) =>
+          if (!GlutenConfig.get.enableOmniText) {
+            return Some("Native Text datasource support is disabled")
+          }
           // WriteFiles includes directory partition columns, unlike the file's data schema.
           // Hive encodes their names as a slash-separated list (V1WritesHiveUtils).
           val partitionNames = Option(tableInfo.getProperties.getProperty("partition_columns"))
@@ -295,6 +298,9 @@ object OmniBackendSettings extends BackendSettingsApi {
 
     def validateFileFormat(): Option[String] = {
       format match {
+        case _: TextFileFormat | _: CSVFileFormat | _: OmniTextFileFormat
+            if !GlutenConfig.get.enableOmniText =>
+          Some("Native Text datasource support is disabled")
         case _: CSVFileFormat | _: OmniCsvFileFormat =>
           val properties = OmniTextOptionsAdapter.fromSparkCsv(
             options, StructType(fields), StructType(fields), writing = true)

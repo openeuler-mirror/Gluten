@@ -21,8 +21,10 @@ import java.util.Properties
 import org.apache.hadoop.conf.Configuration
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{
+  ArrayType,
   DateType,
   IntegerType,
+  MapType,
   StringType,
   StructField,
   StructType,
@@ -245,6 +247,42 @@ class OmniTextOptionsAdapterSuite extends AnyFunSuite {
         .toProperties
       assert(!OmniTextOptionsAdapter.validateRead(properties).ok())
     }
+  }
+
+  test("LazySimple validates nested read and write schemas against Hive separators") {
+    val properties = new Properties()
+    properties.setProperty("columns", "a,m,s")
+    properties.setProperty("columns.types", "array<array<int>>:map<string,array<date>>:struct<v:string>")
+    properties.setProperty("field.delim", "|")
+    properties.setProperty(org.apache.hadoop.hive.serde.serdeConstants.COLLECTION_DELIM, ",")
+    properties.setProperty("mapkey.delim", ":")
+    val schema = new StructType()
+      .add("a", ArrayType(ArrayType(IntegerType)))
+      .add("m", MapType(StringType, ArrayType(DateType)))
+      .add("s", new StructType().add("v", StringType))
+    val options = OmniTextOptionsAdapter
+      .fromHiveLazySimple(new Configuration(), properties, schema, schema)
+      .fold(reason => fail(reason), _.toProperties)
+    assert(options(OmniTextOptionsAdapter.LazySimpleSeparatorsKey).startsWith("7c2c3a"))
+    assert(OmniTextOptionsAdapter.validateRead(options).ok())
+    assert(OmniTextOptionsAdapter.validateHiveWrite(options).ok())
+    val tooFewSeparators = options.updated(OmniTextOptionsAdapter.LazySimpleSeparatorsKey, "7c2c3a")
+    val unsupportedKey = options.updated(OmniTextOptionsAdapter.FileSchemaKey,
+      new StructType().add("m", MapType(IntegerType, StringType)).json)
+    Seq(tooFewSeparators, unsupportedKey).foreach { rejected =>
+      assert(!OmniTextOptionsAdapter.validateRead(rejected).ok())
+      assert(!OmniTextOptionsAdapter.validateHiveWrite(rejected).ok())
+    }
+
+    val timestamps = new StructType().add("a", ArrayType(TimestampType))
+    properties.setProperty("columns", "a")
+    properties.setProperty("columns.types", "array<timestamp>")
+    properties.setProperty("timestamp.formats", "millis")
+    val rejectedFormat = OmniTextOptionsAdapter
+      .fromHiveLazySimple(new Configuration(), properties, timestamps, timestamps)
+    assert(rejectedFormat.left.toOption.exists(_.contains("unsupported timestamp.formats pattern millis")))
+    assert(OmniTextOptionsAdapter
+      .fromHiveLazySimple(new Configuration(), properties, timestamps, new StructType()).isRight)
   }
 
   test("write gate accepts supported compression codecs") {

@@ -28,6 +28,8 @@ import org.apache.gluten.substrait.rel.LocalFilesNode.ReadFileFormat
 import org.apache.gluten.substrait.rel.{LocalFilesBuilder, LocalFilesNode, SplitInfo}
 import org.apache.gluten.utils._
 import org.apache.gluten.vectorized.{ColumnarBatchInIterator, OmniColumnarBatchInIterator, OmniColumnarBatchOutIterator, OmniNativePlanEvaluator, VectorTransferUtils}
+
+import org.apache.commons.codec.binary.Base64
 import org.apache.spark.internal.Logging
 import org.apache.spark.softaffinity.SoftAffinity
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils
@@ -51,12 +53,14 @@ import scala.util.Try
 
 class OmniIteratorApiImpl extends IteratorApi with Logging {
 
+  // The Commons Codec versions shipped with Spark accept different Base64 whitespace.
+  private lazy val lazySimpleBinaryExtendedWhitespace = Base64.isBase64(Array[Byte](0x1c))
+
   private def setLazySimpleFileSchema(
       localFilesNode: LocalFilesNode,
-      scan: BasicScanExecTransformer): Unit = {
-    val properties = scan.getProperties
-    if (scan.fileFormat == ReadFileFormat.TextReadFormat &&
-        properties.get(OmniTextOptionsAdapter.CodecKindKey)
+      scan: BasicScanExecTransformer,
+      properties: Map[String, String]): Unit = {
+    if (properties.get(OmniTextOptionsAdapter.CodecKindKey)
           .exists(codec => codec == OmniTextOptionsAdapter.LazySimpleCodec ||
             codec == OmniTextOptionsAdapter.CsvCodec)) {
       val fileSchema = properties
@@ -71,21 +75,27 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
   private def serializeLocalFiles(
       localFilesNode: LocalFilesNode,
       scan: BasicScanExecTransformer): Array[Byte] = {
-    setLazySimpleFileSchema(localFilesNode, scan)
-    val localFiles = localFilesNode.toProtobuf
     if (scan.fileFormat != ReadFileFormat.TextReadFormat) {
-      return localFiles.toByteArray
+      return localFilesNode.toProtobuf.toByteArray
     }
-    val builder = localFiles.toBuilder
+    val properties = scan.getProperties
+    setLazySimpleFileSchema(localFilesNode, scan, properties)
+    val builder = localFilesNode.toProtobuf.toBuilder
     val paths = (0 until builder.getItemsCount).map(builder.getItems(_).getUriFile)
     val conf = scan.serializableHadoopConf.value
     val compression = OmniTextOptionsAdapter
       .resolveInputCompression(paths, conf)
       .fold(reason => throw new IllegalArgumentException(reason), identity)
+    val lazySimpleSeparators = properties.get(OmniTextOptionsAdapter.LazySimpleSeparatorsKey)
     (0 until builder.getItemsCount).foreach { itemIndex =>
       val item = builder.getItemsBuilder(itemIndex)
       if (item.hasText) {
-        item.setText(item.getText.toBuilder.setCompressionCodec(compression))
+        val textOptions = item.getText.toBuilder.setCompressionCodec(compression)
+        lazySimpleSeparators.foreach { separators =>
+          textOptions.setLazySimpleSeparators(separators)
+          textOptions.setLazySimpleBinaryExtendedWhitespace(lazySimpleBinaryExtendedWhitespace)
+        }
+        item.setText(textOptions)
       }
     }
     builder.build().toByteArray
