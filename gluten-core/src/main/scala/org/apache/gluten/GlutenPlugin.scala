@@ -23,7 +23,6 @@ import org.apache.gluten.config.GlutenConfig._
 import org.apache.gluten.events.GlutenBuildInfoEvent
 import org.apache.gluten.exception.GlutenException
 import org.apache.gluten.extension.GlutenSessionExtensions
-import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.task.TaskListener
 
 import org.apache.spark.{SparkConf, SparkContext, TaskFailedReason}
@@ -71,7 +70,6 @@ private[gluten] class GlutenDriverPlugin extends DriverPlugin with Logging {
     setBuildInfoConfigs(conf, componentBuildInfos)
 
     setPredefinedConfigs(conf)
-    SparkShimLoader.getSparkShims.configureExecutorJavaOptions(conf)
 
     // Initialize Backend.
     components.foreach(_.onDriverStart(sc, pluginContext))

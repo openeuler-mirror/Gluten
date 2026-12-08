@@ -35,6 +35,8 @@ import org.apache.spark.util.SerializableConfiguration
 
 trait BackendSettingsApi {
 
+  def reuseInputAttributeIndex: Boolean = false
+
   /** The columnar-batch type this backend is by default using. */
   def primaryBatchType: Convention.BatchType
 

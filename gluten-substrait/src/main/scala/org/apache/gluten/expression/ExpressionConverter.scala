@@ -42,7 +42,8 @@ trait Transformable {
 object ExpressionConverter extends SQLConfHelper with Logging {
 
   private final class InputAttributes(val attrs: Seq[Attribute]) {
-    private val reuseIndex = conf.getConf(GlutenConfig.REUSE_INPUT_ATTRIBUTE_INDEX_ENABLED)
+    private lazy val reuseIndex = BackendsApiManager.getSettings.reuseInputAttributeIndex &&
+      conf.getConf(GlutenConfig.REUSE_INPUT_ATTRIBUTE_INDEX_ENABLED)
 
     // Spark builds its ExprId to ordinal index lazily on the AttributeSeq instance.
     private lazy val sharedIndex = new AttributeSeq(attrs)

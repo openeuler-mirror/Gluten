@@ -92,6 +92,8 @@ object DataTypeUtils {
 }
 
 object OmniBackendSettings extends BackendSettingsApi {
+  override def reuseInputAttributeIndex: Boolean = true
+
   val SHUFFLE_SUPPORTED_CODEC = Set("lz4", "zstd", "snappy", "zlib")
   val GLUTEN_OMNI_UDF_LIB_PATHS = OmniBackend.CONF_PREFIX + ".udfLibraryPaths"
   val GLUTEN_OMNI_DRIVER_UDF_LIB_PATHS = OmniBackend.CONF_PREFIX + ".driver.udfLibraryPaths"

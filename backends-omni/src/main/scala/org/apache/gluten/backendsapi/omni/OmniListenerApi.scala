@@ -37,6 +37,7 @@ import org.apache.gluten.datasources.OmniOrcFormatWriterInjects
 import org.apache.gluten.datasources.parquet.OmniParquetFormatWriterInjects
 import org.apache.gluten.datasources.text.OmniTextFormatWriterInjects
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
+import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.execution.OmniColumnarCachedBatchSerializer
 import org.apache.gluten.vectorized.OmniNativePlanEvaluator.destroyNative
 import org.apache.spark.sql.execution.datasources.OmniGlutenWriterColumnarRules
@@ -50,6 +51,7 @@ class OmniListenerApi extends ListenerApi with Logging {
 
   override def onDriverStart(sc: SparkContext, pc: PluginContext): Unit = {
     val conf = pc.conf()
+    SparkShimLoader.getSparkShims.configureExecutorJavaOptions(conf)
     setBuildInfoConfigs(conf)
     val warmup = GlutenConfig.OMNI_HIVE_METASTORE_WARMUP_ENABLED
     if (conf.getBoolean(warmup.key, warmup.defaultValue.get)) {
