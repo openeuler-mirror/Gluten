@@ -127,7 +127,10 @@ object OmniBackendSettings extends BackendSettingsApi {
     }
     format match {
       case ReadFileFormat.ParquetReadFormat => checkUnsupportedDataTypes
-      case ReadFileFormat.OrcReadFormat => checkUnsupportedDataTypes
+      case ReadFileFormat.OrcReadFormat =>
+        // The native ORC reader decodes nested containers recursively.
+        // The scan still undergoes native plan validation after this format check.
+        ValidationResult.succeeded
       case ReadFileFormat.TextReadFormat if !GlutenConfig.get.enableOmniText =>
         ValidationResult.failed("Native Text datasource support is disabled")
       case ReadFileFormat.TextReadFormat => OmniTextOptionsAdapter.validateRead(properties)

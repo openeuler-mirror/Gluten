@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Literal, N
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, SubqueryExec}
 import org.apache.spark.sql.execution.datasources.FilePartition
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{ArrayType, LongType, StructField, StructType}
 import org.apache.spark.util.SerializableConfiguration
 
 import org.scalatest.funsuite.AnyFunSuite
@@ -38,6 +38,12 @@ class OmniScanInputPartitionValidationSuite extends AnyFunSuite {
     OmniTextOptionsAdapter.SourceKindKey -> OmniTextOptionsAdapter.SparkTextSource,
     OmniTextOptionsAdapter.CodecKindKey -> OmniTextOptionsAdapter.RawLineCodec)
   private val conf = Some(new SerializableConfiguration(new Configuration(false)))
+
+  test("ORC accepts nested arrays while the Parquet schema check still rejects them") {
+    val fields = Array(StructField("neighbors", ArrayType(new StructType().add("cellId", LongType))))
+    assert(settings.validateScanExec(ReadFileFormat.OrcReadFormat, fields, Nil, Map.empty).ok())
+    assert(!settings.validateScanExec(ReadFileFormat.ParquetReadFormat, fields, Nil, Map.empty).ok())
+  }
 
   for (format <- Seq(ReadFileFormat.OrcReadFormat, ReadFileFormat.ParquetReadFormat)) {
     test(s"$format validation must not evaluate an unfinished DPP subquery") {
