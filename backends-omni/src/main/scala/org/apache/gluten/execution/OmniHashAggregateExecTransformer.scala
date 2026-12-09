@@ -169,6 +169,21 @@ abstract class HashAggregateExecTransformer(
       case other => Set.empty[Class[_]]
     }
 
+    // The native collect buffer does not keep the NULL elements of a nested complex value
+    // (array<array<..>>, array<map<..>>, array<struct<..>>); they come back as the element type
+    // default value instead of NULL. Fall back to Spark for such collect aggregates.
+    def isNestedComplexType(dataType: DataType): Boolean = dataType match {
+      case _: ArrayType | _: MapType | _: StructType => true
+      case _ => false
+    }
+
+    agg.aggregateFunction match {
+      case func @ (_: CollectList | _: OmniCollectList | _: CollectSet | _: OmniCollectSet)
+        if func.children.exists(child => isNestedComplexType(child.dataType)) =>
+        return false
+      case _ =>
+    }
+
     child.output.zipWithIndex.foreach {
       case (attr, _) =>
         sparkTypeToOmniTypeWithComplex(attr.dataType, attr.metadata)
@@ -242,6 +257,15 @@ abstract class HashAggregateExecTransformer(
             .map(attr => s"${attr.name}#${attr.exprId.id}:${attr.dataType}")
             .mkString(", "))
     }
+    // The native aggregation rebuilds the group key vectors, which does not keep the NULL
+    // elements of a nested array group key (e.g. array<array<int>>); they come back as the
+    // element type default value. Fall back to Spark for such group keys.
+    val nestedArrayGroupKeys = groupingExpressions.filter(e => hasNestedArrayType(e.dataType))
+    if (nestedArrayGroupKeys.nonEmpty) {
+      return ValidationResult.failed(
+        "Omni hash aggregation does not keep the NULL elements of nested array group keys: " +
+          nestedArrayGroupKeys.map(e => s"${e.name}#${e.exprId.id}:${e.dataType}").mkString(", "))
+    }
     val unsupportedGroupExprs = groupingExpressions.filterNot(attr => checkType(attr.dataType))
     if (unsupportedGroupExprs.nonEmpty) {
       return ValidationResult.failed(
@@ -268,6 +292,18 @@ abstract class HashAggregateExecTransformer(
     }
 
     doNativeValidation(substraitContext, relNode)
+  }
+
+  private def hasNestedArrayType(dataType: DataType): Boolean = dataType match {
+    case ArrayType(elementType, _) =>
+      elementType match {
+        case _: ArrayType | _: MapType | _: StructType => true
+        case other => hasNestedArrayType(other)
+      }
+    case MapType(keyType, valueType, _) =>
+      hasNestedArrayType(keyType) || hasNestedArrayType(valueType)
+    case StructType(fields) => fields.exists(field => hasNestedArrayType(field.dataType))
+    case _ => false
   }
 
   protected override def checkType(dataType: DataType): Boolean = {

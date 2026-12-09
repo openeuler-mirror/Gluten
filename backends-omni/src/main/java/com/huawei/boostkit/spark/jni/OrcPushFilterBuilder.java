@@ -603,6 +603,12 @@ public class OrcPushFilterBuilder {
                 return split[0] + "." + padded + " " + precision + " " + scale;
             }
         }
+        // Spark's data source filters carry dates as java.sql.Date, not LocalDate.
+        if (literal instanceof java.sql.Date) {
+            int epochDay = org.apache.spark.sql.catalyst.util.DateTimeUtils.fromJavaDate((java.sql.Date) literal);
+            int rebased = RebaseDateTime.rebaseGregorianToJulianDays(epochDay);
+            return String.valueOf(rebased);
+        }
         // For Date Type, spark uses Gregorian in default but orc uses Julian, which should be converted.
         if (literal instanceof LocalDate) {
             int epochDay = Math.toIntExact(((LocalDate) literal).toEpochDay());

@@ -16,7 +16,7 @@ import org.apache.gluten.substrait.rel.{RelBuilder, RelNode}
 import org.apache.gluten.utils.SubstraitUtil
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.plans.JoinType
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 
 object OmniJoinUtils {
   private def transformKeys(
@@ -149,5 +149,20 @@ object OmniJoinUtils {
     )
 
     joinRel
+  }
+
+  /**
+   * The native join filter is compiled by the codegen based SimpleFilter, which only supports
+   * scalar expressions. If the residual join condition contains any array / map / struct typed
+   * expression the native join factory cannot build the filter and fails at runtime with
+   * EXPRESSION_NOT_SUPPORT, so the join has to fallback to Spark.
+   */
+  def isUnsupportedJoinFilter(condition: Option[Expression]): Boolean = {
+    def containsComplexType(expr: Expression): Boolean = expr.dataType match {
+      case _: ArrayType | _: MapType | _: StructType => true
+      case _ => expr.children.exists(containsComplexType)
+    }
+
+    condition.exists(containsComplexType)
   }
 }
