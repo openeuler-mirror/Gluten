@@ -14,9 +14,9 @@
 # limitations under the License.
 
 set(_omni_boostkit_libs
-        boostkit-omniop-codegen-2.2.0-aarch64
-        boostkit-omniop-vector-2.2.0-aarch64
-        boostkit-omniop-operator-2.2.0-aarch64)
+        boostkit-omniop-codegen-2.3.0-aarch64
+        boostkit-omniop-vector-2.3.0-aarch64
+        boostkit-omniop-operator-2.3.0-aarch64)
 
 add_library(myudf SHARED "MyUDF.cpp")
 target_link_libraries(myudf ${_omni_boostkit_libs})
