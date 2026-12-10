@@ -76,7 +76,7 @@ object OmniTextOptionsAdapter {
   val DeflateCompression = "DEFLATE"
   val SnappyCompression = "SNAPPY"
   val Lz4Compression = "LZ4"
-  private val supportedTextTimestampTimeZones = Set("GMT+08:00", "Asia/Shanghai")
+  private val supportedTextTimestampTimeZones = Set("GMT+08:00", "Asia/Shanghai", "UTC")
   private val supportedLazySimpleTimestampFormats = Set("yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss")
   val CompressionBlockSizeKey = "text_compression_block_size"
   val DefaultCompressionBlockSize = 256 * 1024

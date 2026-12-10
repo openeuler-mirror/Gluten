@@ -59,7 +59,9 @@
     <scala.version>2.12.15</scala.version>
     <spark.major.version>3</spark.major.version>
     <sparkbundle.version>3.4</sparkbundle.version>
+    <sparkbundle.filename.version>${sparkbundle.version}</sparkbundle.filename.version>
     <spark.version>3.4.3</spark.version>
+    <spark35.file-partitioning.version>3.5.2</spark35.file-partitioning.version>
     <sparkshim.artifactId>spark-sql-columnar-shims-spark34</sparkshim.artifactId>
     <iceberg.version>1.5.0</iceberg.version>
     <delta.package.name>delta-core</delta.package.name>
@@ -827,6 +829,46 @@
         <backend_type>omni</backend_type>
         <omniruntime.version>2.3.0</omniruntime.version>
       </properties>
+    </profile>
+    <profile>
+      <!-- Use with spark-3.5 and backends-omni. -->
+      <id>spark-3.5.6-omni</id>
+      <properties>
+        <spark.version>3.5.6</spark.version>
+        <spark35.file-partitioning.version>3.5.6</spark35.file-partitioning.version>
+        <sparkbundle.filename.version>3.5.6</sparkbundle.filename.version>
+      </properties>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>require-omni-spark-35</id>
+                <inherited>false</inherited>
+                <goals>
+                  <goal>enforce</goal>
+                </goals>
+                <configuration>
+                  <rules>
+                    <requireProperty>
+                      <property>backend_type</property>
+                      <regex>omni</regex>
+                      <message>spark-3.5.6-omni requires the backends-omni profile.</message>
+                    </requireProperty>
+                    <requireProperty>
+                      <property>sparkbundle.version</property>
+                      <regex>3\.5</regex>
+                      <message>spark-3.5.6-omni requires the spark-3.5 profile.</message>
+                    </requireProperty>
+                  </rules>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
     </profile>
     <profile>
       <id>spark-ut</id>

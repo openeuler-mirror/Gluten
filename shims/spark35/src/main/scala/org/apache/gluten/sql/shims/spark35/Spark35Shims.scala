@@ -148,7 +148,7 @@ class Spark35Shims extends SparkShims {
   override def filesGroupedToBuckets(
       selectedPartitions: Array[PartitionDirectory]): Map[Int, Array[PartitionedFile]] = {
     selectedPartitions
-      .flatMap(p => p.files.map(f => PartitionedFileUtil.getPartitionedFile(f, p.values)))
+      .flatMap(p => p.files.map(f => Spark35FilePartitioning.getPartitionedFile(f, p.values)))
       .groupBy {
         f =>
           BucketingUtils
@@ -413,9 +413,10 @@ class Spark35Shims extends SparkShims {
       isSplitable: Boolean,
       maxSplitBytes: Long,
       partitionValues: InternalRow): Seq[PartitionedFile] = {
-    PartitionedFileUtil.splitFiles(
+    Spark35FilePartitioning.splitFiles(
       sparkSession,
       FileStatusWithMetadata(file),
+      filePath,
       isSplitable,
       maxSplitBytes,
       partitionValues)

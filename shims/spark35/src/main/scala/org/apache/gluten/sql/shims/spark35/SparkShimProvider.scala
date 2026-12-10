@@ -16,11 +16,11 @@
  */
 package org.apache.gluten.sql.shims.spark35
 
-import org.apache.gluten.sql.shims.{SparkShimDescriptor, SparkShims}
+import org.apache.gluten.sql.shims.SparkShims
 import org.apache.gluten.sql.shims.spark35.SparkShimProvider.DESCRIPTOR
 
 object SparkShimProvider {
-  val DESCRIPTOR = SparkShimDescriptor(3, 5, 2)
+  val DESCRIPTOR = Spark35FilePartitioning.descriptor
 }
 
 class SparkShimProvider extends org.apache.gluten.sql.shims.SparkShimProvider {
