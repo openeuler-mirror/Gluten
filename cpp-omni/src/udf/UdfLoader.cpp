@@ -17,7 +17,13 @@
 
 #include <dlfcn.h>
 #include <google/protobuf/arena.h>
-#include <filesystem>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstring>
+#include <limits.h>
+#include <stdexcept>
+#include <string>
 #include <limits>
 #include <vector>
 
@@ -32,6 +38,73 @@
 #define GLUTEN_CONCAT(x, y) x##y
 
 namespace {
+bool pathExists(const std::string &p)
+{
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0;
+}
+
+bool isPosixAbsolutePath(const std::string &p)
+{
+    return !p.empty() && p[0] == '/';
+}
+
+std::string getCurrentWorkingDir()
+{
+    std::vector<char> buf(static_cast<std::size_t>(PATH_MAX > 0 ? PATH_MAX : 4096));
+    while (getcwd(buf.data(), buf.size()) == nullptr) {
+        if (errno != ERANGE) {
+            throw std::runtime_error(std::string("getcwd failed: ") + std::strerror(errno));
+        }
+        if (buf.size() > buf.max_size() / 2) {
+            throw std::length_error("Current working directory path is too long");
+        }
+        buf.resize(buf.size() * 2);
+    }
+    return std::string(buf.data());
+}
+
+std::string joinDirAndRelative(const std::string &dir, const std::string &rel)
+{
+    if (dir.empty()) {
+        return rel;
+    }
+    if (!rel.empty() && rel[0] == '/') {
+        return rel;
+    }
+    if (!dir.empty() && dir.back() == '/') {
+        return dir + rel;
+    }
+    return dir + '/' + rel;
+}
+
+// Keep equivalent paths under the same handle without resolving symlinks.
+std::string normalizeAbsolutePath(const std::string &path)
+{
+    std::string result = "/";
+    std::size_t begin = 1;
+    while (begin < path.size()) {
+        const auto slash = path.find('/', begin);
+        const auto component = path.substr(begin, slash - begin);
+        if (component == "..") {
+            if (result.size() > 1) {
+                result.resize(result.find_last_of('/'));
+                if (result.empty()) result = "/";
+            }
+        } else if (!component.empty() && component != ".") {
+            if (result.size() > 1) result += '/';
+            result += component;
+        }
+        if (slash == std::string::npos) {
+            if (result.size() > 1 && (component == "." || component == "..")) result += '/';
+            break;
+        }
+        begin = slash + 1;
+    }
+    if (result.size() > 1 && path.back() == '/') result += '/';
+    return result;
+}
+
 void *loadSymFromLibrary(void *handle, const std::string &libPath, const std::string &func, bool throwIfNotFound = true)
 {
     if (handle == nullptr) {
@@ -70,16 +143,15 @@ std::vector<std::string> splitPaths(const std::string &s, bool checkExists)
     }
     auto splits = splitByDelim(s, ',');
     std::vector<std::string> paths;
-    for (auto i = 0; i < splits.size(); ++i) {
+    for (std::size_t i = 0; i < splits.size(); ++i) {
         if (!splits[i].empty()) {
-            std::filesystem::path path(splits[i]);
-            if (checkExists && !std::filesystem::exists(path)) {
-                throw std::runtime_error("File path not exists: " + splits[i]);
+            const std::string &raw = splits[i];
+            if (checkExists && !pathExists(raw)) {
+                throw std::runtime_error("File path not exists: " + raw);
             }
-            if (path.is_relative()) {
-                path = std::filesystem::current_path() / path;
-            }
-            paths.push_back(path.lexically_normal().generic_string());
+            std::string resolved =
+                isPosixAbsolutePath(raw) ? raw : joinDirAndRelative(getCurrentWorkingDir(), raw);
+            paths.push_back(normalizeAbsolutePath(resolved));
         }
     }
     return paths;

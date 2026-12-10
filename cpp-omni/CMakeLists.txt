@@ -6,7 +6,6 @@ project(spark-thestral-plugin)
 
 # configure cmake
 set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_COMPILER "g++")
 
 set(root_directory ${PROJECT_BINARY_DIR})
 
