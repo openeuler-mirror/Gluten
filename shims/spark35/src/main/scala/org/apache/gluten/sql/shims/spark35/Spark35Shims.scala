@@ -287,6 +287,8 @@ class Spark35Shims extends SparkShims {
     (getLimit(plan.limit, plan.offset), plan.offset)
   }
 
+  override def getCollectLimitOffset(plan: CollectLimitExec): Int = plan.offset
+
   override def isWindowGroupLimitExec(plan: SparkPlan): Boolean = plan match {
     case _: WindowGroupLimitExec => true
     case _ => false
