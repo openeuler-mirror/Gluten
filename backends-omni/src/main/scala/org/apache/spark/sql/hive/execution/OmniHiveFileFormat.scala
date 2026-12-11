@@ -62,6 +62,15 @@ class OmniHiveFileFormat(fileSinkConf: FileSinkDesc)
 
   override def shortName(): String = "hive"
 
+  private[sql] def isSupportedTextWrite: Boolean = {
+    Option(fileSinkConf).exists { sink =>
+      val tableInfo = sink.getTableInfo
+      tableInfo.getOutputFileFormatClassName ==
+        "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat" &&
+        OmniTextOptionsAdapter.isSupportedHiveSerde(tableInfo.getDeserializerClass.getName)
+    }
+  }
+
   def validateNativeLazySimpleText(dataSchema: StructType): ValidationResult = {
     OmniHiveFileFormat.nativeTextWriteOptions(fileSinkConf, dataSchema)
       .fold(reason => ValidationResult.failed(reason), _ => ValidationResult.succeeded)

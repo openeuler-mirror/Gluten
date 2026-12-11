@@ -36,6 +36,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.apache.gluten.expression.OmniExpressionAdaptor;
 import org.apache.orc.impl.writer.TimestampTreeWriter;
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils;
+import org.apache.spark.sql.catalyst.util.DateTimeUtils;
 import org.apache.spark.sql.catalyst.util.RebaseDateTime;
 import org.apache.spark.sql.sources.And;
 import org.apache.spark.sql.sources.EqualTo;
@@ -69,6 +70,7 @@ import java.math.BigDecimal;
 import java.text.DateFormat;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.sql.Date;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -560,8 +562,10 @@ public class OrcPushFilterBuilder {
             }
         }
         // For Date Type, spark uses Gregorian in default but orc uses Julian, which should be converted.
-        if (literal instanceof LocalDate) {
-            int epochDay = Math.toIntExact(((LocalDate) literal).toEpochDay());
+        if (literal instanceof Date || literal instanceof LocalDate) {
+            int epochDay = literal instanceof Date
+                    ? DateTimeUtils.fromJavaDate((Date) literal)
+                    : Math.toIntExact(((LocalDate) literal).toEpochDay());
             int rebased = RebaseDateTime.rebaseGregorianToJulianDays(epochDay);
             return String.valueOf(rebased);
         }

@@ -447,6 +447,19 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     GenericExpressionTransformer(substraitExprName, Seq(left, right), original)
   }
 
+  override def genArrayInsertTransformer(
+      substraitExprName: String,
+      children: Seq[ExpressionTransformer],
+      expr: Expression): ExpressionTransformer = {
+    // Spark 3.4.1 uses legacy negative indices but does not expose the flag.
+    val arguments = if (children.size == 3) {
+      children :+ LiteralTransformer(Literal(true))
+    } else {
+      children
+    }
+    GenericExpressionTransformer(substraitExprName, arguments, expr)
+  }
+
   /** Transform array filter to Substrait. */
   override def genArrayFilterTransformer(
       substraitExprName: String,

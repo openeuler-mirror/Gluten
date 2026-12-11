@@ -53,7 +53,7 @@ install_fmt() {
 
 install_folly() {
   echo "Start build folly"
-  local folly_tag="v2024.07.01.00"
+  local folly_tag="v2020.10.12.00"
   local folly_repo="https://gitee.com/mirrors/folly.git"
   local open_source_dir="open_source"
   local workspace=$(readlink -f $(dirname "$BASH_SOURCE"))
@@ -61,6 +61,12 @@ install_folly() {
   echo ">>>>> Start to clone folly-${folly_tag} source code and build..."
   rm -rf ${folly_source_dir} && mkdir -p ${folly_source_dir}
   git clone --branch ${folly_tag} --depth=1 ${folly_repo} ${folly_source_dir}
+  # Keep Folly 2020 compatible with current system headers and dependencies.
+  local folly_patch
+  for folly_patch in folly-runtime-sigstack.patch folly-system-deps.patch; do
+    git -C "${folly_source_dir}" apply --check "${CURRENT_DIR}/patches/${folly_patch}"
+    git -C "${folly_source_dir}" apply "${CURRENT_DIR}/patches/${folly_patch}"
+  done
   cd ${folly_source_dir} && mkdir -p build && cd build
   # PIC is required: OmniOperator links libfolly.a into shared libraries, and
   # non-PIC objects (e.g. Conv.cpp.o) break those links with relocation errors.

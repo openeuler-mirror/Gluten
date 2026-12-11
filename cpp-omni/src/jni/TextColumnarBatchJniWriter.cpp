@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "expression/HiveTypeParser.h"
+#include "substrait/SubstraitParser.h"
 #include "jni_common.h"
 #include "reader/common/UriInfo.h"
 #include "reader/text/TextFormatOptions.h"
@@ -69,41 +69,18 @@ void CopyOption(
         : std::string(defaultValue);
 }
 
-omniruntime::type::RowTypePtr ParseRowType(
-    const std::string& serializedTypes, const std::string& serializedNames)
+omniruntime::type::RowTypePtr ParseRowType(JNIEnv* env, jbyteArray serializedSchema)
 {
-    std::vector<std::string> names;
-    std::vector<omniruntime::type::DataTypePtr> types;
-    omniruntime::type::fbhive::HiveTypeParser parser;
-    size_t begin = 0;
-    while (begin <= serializedTypes.size()) {
-        const auto end = serializedTypes.find('\x1f', begin);
-        const auto typeName = serializedTypes.substr(
-            begin, end == std::string::npos ? std::string::npos : end - begin);
-        if (typeName.empty()) {
-            break;
-        }
-        names.emplace_back("c" + std::to_string(names.size()));
-        // Spark/Omni represents SQL DATE as days (DATE32). HiveTypeParser's historical
-        // "date" mapping is DATE64 and does not match the vectors delivered by Spark writers.
-        types.emplace_back(typeName == "date"
-            ? omniruntime::type::Date32Type()
-            : parser.parse(typeName));
-        if (end == std::string::npos) {
-            break;
-        }
-        begin = end + 1;
+    const auto size = env->GetArrayLength(serializedSchema);
+    std::string bytes(size, '\0');
+    env->GetByteArrayRegion(serializedSchema, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+    substrait::NamedStruct schema;
+    if (!schema.ParseFromString(bytes) || schema.names_size() == 0 ||
+        schema.names_size() != schema.struct_().types_size()) {
+        throw std::runtime_error("Invalid Text writer schema.");
     }
-    if (types.empty()) {
-        throw std::runtime_error("Text writer schema is empty.");
-    }
-    if (!serializedNames.empty()) {
-        names = nlohmann::json::parse(serializedNames).get<std::vector<std::string>>();
-        if (names.size() != types.size()) {
-            throw std::runtime_error("Text writer column names do not match its types.");
-        }
-    }
-    return ROW(std::move(names), std::move(types));
+    std::vector<std::string> names(schema.names().begin(), schema.names().end());
+    return ROW(std::move(names), omniruntime::SubstraitParser::ParseNamedStruct(schema));
 }
 
 std::shared_ptr<nlohmann::json> ParseTextOptions(JNIEnv* env, jobject options)
@@ -154,6 +131,7 @@ std::shared_ptr<nlohmann::json> ParseTextOptions(JNIEnv* env, jobject options)
         "false");
     CopyOption(env, options, *parsed, "text_collection_delimiter", "text.collection_delimiter");
     CopyOption(env, options, *parsed, "text_map_key_delimiter", "text.map_key_delimiter");
+    CopyOption(env, options, *parsed, "text_lazy_simple_separators", "text.lazy_simple_separators");
     return parsed;
 }
 
@@ -161,7 +139,7 @@ std::shared_ptr<nlohmann::json> ParseTextOptions(JNIEnv* env, jobject options)
 
 JNIEXPORT jlong JNICALL
 Java_com_huawei_boostkit_write_jni_TextColumnarBatchJniWriter_initializeWriter(
-    JNIEnv* env, jobject, jobject options)
+    JNIEnv* env, jobject, jobject options, jbyteArray schema)
 {
     JNI_FUNC_START
     const auto uri = GetJsonString(env, options, "uri");
@@ -176,8 +154,7 @@ Java_com_huawei_boostkit_write_jni_TextColumnarBatchJniWriter_initializeWriter(
     const auto textOptions = omniruntime::reader::text::TextFormatOptions::FromJson(
         ParseTextOptions(env, options));
     auto writer = std::make_unique<TextWriter>(
-        textOptions, ParseRowType(GetJsonString(env, options, "text_schema_types"),
-            GetJsonString(env, options, "text_schema_names")));
+        textOptions, ParseRowType(env, schema));
     writer->Init(uriInfo);
     return reinterpret_cast<jlong>(writer.release());
     JNI_FUNC_END(runtimeExceptionClass)

@@ -33,6 +33,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.gluten.expression.OmniExpressionAdaptor;
 import org.apache.hadoop.security.UserGroupInformation;
+import org.apache.spark.sql.catalyst.util.DateTimeUtils;
 import org.apache.spark.sql.catalyst.util.RebaseDateTime;
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec;
 import org.apache.spark.sql.sources.And;
@@ -67,6 +68,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.sql.Date;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -496,6 +498,9 @@ public class ParquetPushFilterBuilder {
         }
 
         // For Date Type, spark uses Gregorian in default, Parquet no need to convert.
+        if (literal instanceof Date) {
+            return Integer.toString(DateTimeUtils.fromJavaDate((Date) literal));
+        }
         if (literal instanceof LocalDate) {
             return String.valueOf(((LocalDate) literal).toEpochDay());
         }
