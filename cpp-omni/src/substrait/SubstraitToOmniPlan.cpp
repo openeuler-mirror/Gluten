@@ -358,8 +358,10 @@ PlanNodePtr SubstraitToOmniPlanConverter::ToOmniPlan(const ::substrait::WindowGr
         funcName = "rank";
     } else if (SubstraitParser::ConfigSetInOptimization(windowGroupLimitRel.advanced_extension(), "isRowNumber=")) {
         funcName = "row_number";
+    } else if (SubstraitParser::ConfigSetInOptimization(windowGroupLimitRel.advanced_extension(), "isDenseRank=")) {
+        funcName = "dense_rank";
     } else {
-        OMNI_THROW("Substrait Error", "WindowGroupLimitRel requires rankLikeFunction rank or row_number!");
+        OMNI_THROW("Substrait Error", "WindowGroupLimitRel requires rank, row_number or dense_rank!");
     }
 
     return std::make_shared<WindowGroupLimitNode>(NextPlanNodeId(), childNode, n, funcName, partitionKeys,

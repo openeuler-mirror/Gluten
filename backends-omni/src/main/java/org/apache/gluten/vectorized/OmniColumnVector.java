@@ -20,6 +20,7 @@ import nova.hetu.omniruntime.utils.OmniRuntimeException;
 import nova.hetu.omniruntime.vector.*;
 
 import org.apache.gluten.expression.OmniExpressionAdaptor;
+import org.apache.gluten.expression.OmniIntervalTypeNode;
 import org.apache.gluten.substrait.type.DecimalTypeNode;
 import org.apache.gluten.substrait.type.ListNode;
 import org.apache.gluten.substrait.type.MapNode;
@@ -174,6 +175,9 @@ public class OmniColumnVector extends WritableColumnVector {
     }
 
     public static DataType populateVec(TypeNode typeNode) {
+        if (typeNode instanceof OmniIntervalTypeNode) {
+            return ((OmniIntervalTypeNode) typeNode).dataType();
+        }
         String simpleName = typeNode.getClass().getSimpleName();
         switch (simpleName) {
             case "NothingNode":

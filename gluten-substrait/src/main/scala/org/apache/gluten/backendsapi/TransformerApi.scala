@@ -33,6 +33,8 @@ import java.util
 
 trait TransformerApi {
 
+  def rewriteOrderingKey(key: Expression, input: Seq[Attribute]): Expression = key
+
   def ansiIntervalTypeNode(dataType: DataType, nullable: Boolean): Option[TypeNode] = None
 
   def ansiIntervalLiteralNode(literal: Literal): Option[ExpressionNode] = None

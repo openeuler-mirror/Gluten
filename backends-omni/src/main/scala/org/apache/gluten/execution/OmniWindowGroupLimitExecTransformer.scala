@@ -25,11 +25,11 @@ import org.apache.gluten.substrait.SubstraitContext
 import org.apache.gluten.substrait.extensions.ExtensionBuilder
 import org.apache.gluten.substrait.rel.{RelBuilder, RelNode}
 
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, Expression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, DenseRank, Expression, Rank, RowNumber, SortOrder}
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, ClusteredDistribution, Distribution, Partitioning}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitMode}
-import org.apache.spark.sql.catalyst.expressions.{Rank, RowNumber}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, StructType}
 import com.google.protobuf.{Any, StringValue}
 
 import io.substrait.proto.SortField
@@ -100,7 +100,7 @@ case class OmniWindowGroupLimitExecTransformer(
     val partitionsExpressions = partitionSpec
       .map(
         ExpressionConverter
-          .replaceWithExpressionTransformer(_, attributeSeq = child.output)
+          .replaceWithOrderingKeyTransformer(_, attributeSeq = child.output)
           .doTransform(args))
       .asJava
 
@@ -146,23 +146,16 @@ case class OmniWindowGroupLimitExecTransformer(
   }
 
   def genWindowGroupLimitParameters(rankLikeFunction: Expression): Any = {
-    val paramsStr = new StringBuffer("WindowGroupLimitParameters:")
-    val funcName = rankLikeFunction match {
-      case _: Rank => "rank"
-      case _: RowNumber => "row_number"
-      case other => other.prettyName
-    }
-    if (funcName == "rank") {
-      paramsStr.append("isRank=").append(1).append("\n")
-    } else if (funcName == "row_number") {
-      paramsStr.append("isRowNumber=").append(1).append("\n")
-    } else {
-      paramsStr.append("isOther=").append(1).append("\n")
+    val parameter = rankLikeFunction match {
+      case _: Rank => "isRank"
+      case _: RowNumber => "isRowNumber"
+      case _: DenseRank => "isDenseRank"
+      case _ => "isOther"
     }
 
     val message = StringValue
       .newBuilder()
-      .setValue(paramsStr.toString)
+      .setValue(s"WindowGroupLimitParameters:$parameter=1\n")
       .build()
     BackendsApiManager.getTransformerApiInstance.packPBMessage(message)
   }
@@ -172,6 +165,10 @@ case class OmniWindowGroupLimitExecTransformer(
       return ValidationResult
         .failed(s"Found unsupported rank like function: $rankLikeFunction")
     }
+    if (rankLikeFunction.isInstanceOf[DenseRank] && orderSpec.exists(hasNestedFloatingPoint)) {
+      return ValidationResult
+        .failed("DenseRank with nested floating-point sort keys requires Spark NaN ordering")
+    }
     val substraitContext = new SubstraitContext
     val operatorId = substraitContext.nextOperatorId(this.nodeName)
 
@@ -179,6 +176,18 @@ case class OmniWindowGroupLimitExecTransformer(
       getWindowGroupLimitRel(substraitContext, child.output, operatorId, null, validation = true)
 
     doNativeValidation(substraitContext, relNode)
+  }
+
+  private def containsFloatingPoint(dataType: DataType): Boolean = dataType match {
+    case FloatType | DoubleType => true
+    case ArrayType(elementType, _) => containsFloatingPoint(elementType)
+    case struct: StructType => struct.fields.exists(field => containsFloatingPoint(field.dataType))
+    case _ => false
+  }
+
+  private def hasNestedFloatingPoint(order: SortOrder): Boolean = order.child.dataType match {
+    case FloatType | DoubleType => false
+    case other => containsFloatingPoint(other)
   }
 
   override protected def doTransform(context: SubstraitContext): TransformContext = {

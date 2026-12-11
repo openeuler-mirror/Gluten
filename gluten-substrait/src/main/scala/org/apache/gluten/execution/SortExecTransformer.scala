@@ -73,7 +73,7 @@ case class SortExecTransformer(
       order =>
         val builder = SortField.newBuilder()
         val exprNode = ExpressionConverter
-          .replaceWithExpressionTransformer(order.child, attributeSeq = child.output)
+          .replaceWithOrderingKeyTransformer(order.child, attributeSeq = child.output)
           .doTransform(args)
         builder.setExpr(exprNode.toProtobuf)
 

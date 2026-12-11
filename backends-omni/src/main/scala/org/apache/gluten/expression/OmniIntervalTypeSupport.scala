@@ -23,6 +23,22 @@ import org.apache.spark.sql.types._
 
 import io.substrait.proto.{Expression => SubstraitExpression, Type => SubstraitType}
 
+final class OmniIntervalTypeNode private[expression] (val dataType: DataType, nullable: Boolean)
+  extends TypeNode
+  with Serializable {
+  override def toProtobuf: SubstraitType = {
+    val nullability = if (nullable) SubstraitType.Nullability.NULLABILITY_NULLABLE
+    else SubstraitType.Nullability.NULLABILITY_REQUIRED
+    dataType match {
+      case _: YearMonthIntervalType => TypeBuilder.makeIntervalYear(nullable).toProtobuf
+      case _: DayTimeIntervalType =>
+        SubstraitType.newBuilder().setIntervalDay(
+          SubstraitType.IntervalDay.newBuilder().setNullability(nullability)).build()
+      case _ => throw new IllegalArgumentException("Expected ANSI interval type")
+    }
+  }
+}
+
 object OmniIntervalTypeSupport {
   def isInterval(t: DataType): Boolean = t match {
     case _: YearMonthIntervalType | _: DayTimeIntervalType => true
@@ -35,15 +51,7 @@ object OmniIntervalTypeSupport {
   }
 
   def typeNode(t: DataType, nullable: Boolean): TypeNode = t match {
-    case _: YearMonthIntervalType => TypeBuilder.makeIntervalYear(nullable)
-    case _: DayTimeIntervalType => new TypeNode with Serializable {
-      override def toProtobuf: SubstraitType = {
-        val nullability = if (nullable) SubstraitType.Nullability.NULLABILITY_NULLABLE
-        else SubstraitType.Nullability.NULLABILITY_REQUIRED
-        SubstraitType.newBuilder().setIntervalDay(
-          SubstraitType.IntervalDay.newBuilder().setNullability(nullability)).build()
-      }
-    }
+    case _: YearMonthIntervalType | _: DayTimeIntervalType => new OmniIntervalTypeNode(t, nullable)
     case a: ArrayType if isInterval(a.elementType) =>
       TypeBuilder.makeList(nullable, typeNode(a.elementType, a.containsNull))
     case _ => ConverterUtils.getTypeNode(t, nullable)

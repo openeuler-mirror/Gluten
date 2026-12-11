@@ -23,7 +23,7 @@ import org.apache.gluten.component.Component.BuildInfo
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
-import org.apache.gluten.execution.{JoinUtils, ProjectExecTransformerBase}
+import org.apache.gluten.execution.{JoinUtils, OmniWindowGroupLimitExecTransformer, ProjectExecTransformerBase, SortExecTransformer, WindowExecTransformer}
 import org.apache.gluten.expression.OmniExpressionAdaptor
 import org.apache.gluten.datasources.text.{OmniCsvFileFormat, OmniTextFileFormat, OmniTextOptionsAdapter}
 import org.apache.gluten.extension.ValidationResult
@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, 
 import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, CaseWhen, Coalesce, ElementAt, If, Or}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
-import org.apache.spark.sql.execution.{OmniColumnarCachedBatchSerializer, SparkPlan}
+import org.apache.spark.sql.execution.{OmniColumnarCachedBatchSerializer, OmniColumnarToRowExec, SparkPlan}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.FileFormat
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
@@ -339,6 +339,9 @@ object OmniBackendSettings extends BackendSettingsApi {
   
   override def supportCartesianProductExec(): Boolean = true
 
+  override def supportWindowGroupLimitExec(rankLikeFunction: Expression): Boolean =
+    rankLikeFunction.isInstanceOf[DenseRank] || super.supportWindowGroupLimitExec(rankLikeFunction)
+
   override def supportWindowExec(windowFunctions: Seq[NamedExpression]): Boolean = {
     var isSupport: Boolean  = true
     windowFunctions.foreach {
@@ -453,6 +456,9 @@ class OmniValidatorApi extends ValidatorApi {
         case (field, _) => field
       }
       doSchemaValidate(StructType(fields))
+    case _: SortExecTransformer | _: WindowExecTransformer | _: OmniWindowGroupLimitExecTransformer |
+         _: OmniColumnarToRowExec =>
+      validateSchema(plan.schema, allowArrayIntervals = true)
     case _ => super.doSchemaValidate(plan)
   }
 
@@ -517,7 +523,13 @@ class OmniValidatorApi extends ValidatorApi {
     }
   }
 
-  override def doSchemaValidate(schema: DataType): Option[String] = {
+  override def doSchemaValidate(schema: DataType): Option[String] =
+    validateSchema(schema, allowArrayIntervals = false)
+
+  private def validateSchema(
+      schema: DataType,
+      allowArrayIntervals: Boolean,
+      insideArray: Boolean = false): Option[String] = {
     if (DataTypeUtils.isPrimitiveType(schema)) {
       return None
     }
@@ -527,14 +539,16 @@ class OmniValidatorApi extends ValidatorApi {
       case struct: StructType =>
         struct.fields.foreach {
           f =>
-            val reason = doSchemaValidate(f.dataType)
+            val reason = validateSchema(f.dataType, allowArrayIntervals, insideArray)
             if (reason.isDefined) {
               return reason
             }
         }
         None
       case array: ArrayType =>
-        doSchemaValidate(array.elementType)
+        validateSchema(array.elementType, allowArrayIntervals, insideArray = true)
+      case _: YearMonthIntervalType | _: DayTimeIntervalType if allowArrayIntervals && insideArray =>
+        None
       case _: BinaryType =>
         None
       case _ =>
