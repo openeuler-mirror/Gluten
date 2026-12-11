@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.execution
 
+import org.apache.gluten.sql.shims.spark35.Spark35FilePartitioning
+
 import org.apache.gluten.config.GlutenConfig.ENABLE_FILES_SPLIT_SINGLE_FILE
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow, TableIdentifier}
@@ -181,7 +183,7 @@ abstract class AbstractFileSourceScanExec(
     logInfo(s"Planning with ${bucketSpec.numBuckets} buckets")
     val filesGroupedToBuckets =
       selectedPartitions
-        .flatMap(p => p.files.map(f => PartitionedFileUtil.getPartitionedFile(f, p.values)))
+        .flatMap(p => p.files.map(f => Spark35FilePartitioning.getPartitionedFile(f, p.values)))
         .groupBy {
           f =>
             BucketingUtils
@@ -264,15 +266,17 @@ abstract class AbstractFileSourceScanExec(
         partition =>
           partition.files.flatMap {
             file =>
-              if (shouldProcess(file.getPath)) {
+              val filePath = file.getPath
+              if (shouldProcess(filePath)) {
                 val isSplitable = if (relation.sparkSession.sessionState.conf.getConf(ENABLE_FILES_SPLIT_SINGLE_FILE)) {
-                  relation.fileFormat.isSplitable(relation.sparkSession, relation.options, file.getPath)
+                  relation.fileFormat.isSplitable(relation.sparkSession, relation.options, filePath)
                 } else {
                   false
                 }
-                PartitionedFileUtil.splitFiles(
+                Spark35FilePartitioning.splitFiles(
                   sparkSession = relation.sparkSession,
                   file = file,
+                  filePath = filePath,
                   isSplitable = isSplitable,
                   maxSplitBytes = maxSplitBytes,
                   partitionValues = partition.values
