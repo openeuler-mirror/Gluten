@@ -558,6 +558,14 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::getQueryC
       configs[velox::core::QueryConfig::kSparkLegacyDateFormatter] = "false";
     }
 
+    // E-Graph expression optimizer session toggles.
+    configs[velox::core::QueryConfig::kOptimizerEnabled] =
+        std::to_string(veloxCfg_->get<bool>(kOptimizerEnabled, false));
+    configs[velox::core::QueryConfig::kOptimizerDumpChanges] =
+        std::to_string(veloxCfg_->get<bool>(kOptimizerDumpChanges, false));
+    configs[velox::core::QueryConfig::kOptimizerSwitchToInEnabled] =
+        std::to_string(veloxCfg_->get<bool>(kOptimizerSwitchToInEnabled, true));
+
   } catch (const std::invalid_argument& err) {
     std::string errDetails = err.what();
     throw std::runtime_error("Invalid conf arg: " + errDetails);

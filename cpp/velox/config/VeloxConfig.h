@@ -58,6 +58,14 @@ const std::string kAbandonPartialAggregationMinPct =
 const std::string kAbandonPartialAggregationMinRows =
     "spark.gluten.sql.columnar.backend.velox.abandonPartialAggregationMinRows";
 
+// Expression optimizer
+const std::string kOptimizerEnabled =
+    "spark.gluten.sql.columnar.backend.velox.optimizer.enabled";
+const std::string kOptimizerDumpChanges =
+    "spark.gluten.sql.columnar.backend.velox.optimizer.dump_changes";
+const std::string kOptimizerSwitchToInEnabled =
+    "spark.gluten.sql.columnar.backend.velox.optimizer.switch_to_in_enabled";
+
 // execution
 const std::string kBloomFilterExpectedNumItems = "spark.gluten.sql.columnar.backend.velox.bloomFilter.expectedNumItems";
 const std::string kBloomFilterNumBits = "spark.gluten.sql.columnar.backend.velox.bloomFilter.numBits";
