@@ -21,6 +21,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution.OmniTopNTransformer
 import org.apache.gluten.sql.shims.SparkShimLoader
+import org.apache.gluten.utils.SparkAggregateExecCompat
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
@@ -104,7 +105,7 @@ case class PushOrderedLimitThroughAgg(session: SparkSession)
                         limit,
                         sortOrder,
                         projectList,
-                        child = finalAgg.copy(child = updatedShuffle)
+                        child = SparkAggregateExecCompat.copy(finalAgg, child = updatedShuffle)
                       )
                     } else {
                       orderAndProject

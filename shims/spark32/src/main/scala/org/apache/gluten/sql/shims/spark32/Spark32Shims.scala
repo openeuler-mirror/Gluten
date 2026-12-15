@@ -49,7 +49,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.text.TextScan
 import org.apache.spark.sql.execution.datasources.v2.utils.CatalogUtil
 import org.apache.spark.sql.execution.exchange.BroadcastExchangeLike
-import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.errors.GlutenSpark32Errors
 import org.apache.spark.sql.hive.execution.{CreateHiveTableAsSelectBase, InsertIntoHiveDirCommand, InsertIntoHiveTable}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.LegacyBehaviorPolicy
@@ -277,7 +277,7 @@ class Spark32Shims extends SparkShims
       conf: SQLConf,
       schema: MessageType,
       caseSensitive: Option[Boolean] = None): ParquetFilters = {
-    new ParquetFilters(
+    Spark32Runtime.newParquetFilters(
       schema,
       conf.parquetFilterPushDownDate,
       conf.parquetFilterPushDownTimestamp,
@@ -286,7 +286,7 @@ class Spark32Shims extends SparkShims
       conf.parquetFilterPushDownInFilterThreshold,
       caseSensitive.getOrElse(conf.caseSensitiveAnalysis),
       LegacyBehaviorPolicy.CORRECTED
-    )
+    ).asInstanceOf[ParquetFilters]
   }
 
   override def getPushedDownFilters(
@@ -355,11 +355,11 @@ class Spark32Shims extends SparkShims
   }
 
   override def unsupportedSaveModeError(mode: SaveMode, pathExists: Boolean): Throwable = {
-    QueryExecutionErrors.unsupportedSaveModeError(mode.toString, pathExists)
+    GlutenSpark32Errors.unsupportedSaveModeError(mode.toString, pathExists)
   }
 
   override def taskFailedWhileWritingRowsError(path: String, cause: Throwable): Throwable = {
-    QueryExecutionErrors.taskFailedWhileWritingRowsError(cause)
+    GlutenSpark32Errors.taskFailedWhileWritingRowsError(cause)
   }
 
   override def createHashAggregateExec(
@@ -372,15 +372,17 @@ class Spark32Shims extends SparkShims
       initialInputBufferOffset: Int,
       resultExpressions: Seq[NamedExpression],
       child: SparkPlan): HashAggregateExec = {
-    HashAggregateExec(
-      requiredChildDistributionExpressions = requiredChildDistributionExpressions,
-      groupingExpressions = groupingExpressions,
-      aggregateExpressions = aggregateExpressions,
-      aggregateAttributes = aggregateAttributes,
-      initialInputBufferOffset = initialInputBufferOffset,
-      resultExpressions = resultExpressions,
-      child = child
-    )
+    Spark32Runtime.newHashAggregate(
+      requiredChildDistributionExpressions,
+      isStreaming,
+      numShufflePartitions,
+      groupingExpressions,
+      aggregateExpressions,
+      aggregateAttributes,
+      initialInputBufferOffset,
+      resultExpressions,
+      child
+    ).asInstanceOf[HashAggregateExec]
   }
 
   override def createObjectHashAggregateExec(
@@ -393,15 +395,17 @@ class Spark32Shims extends SparkShims
       initialInputBufferOffset: Int,
       resultExpressions: Seq[NamedExpression],
       child: SparkPlan): ObjectHashAggregateExec = {
-    ObjectHashAggregateExec(
-      requiredChildDistributionExpressions = requiredChildDistributionExpressions,
-      groupingExpressions = groupingExpressions,
-      aggregateExpressions = aggregateExpressions,
-      aggregateAttributes = aggregateAttributes,
-      initialInputBufferOffset = initialInputBufferOffset,
-      resultExpressions = resultExpressions,
-      child = child
-    )
+    Spark32Runtime.newObjectHashAggregate(
+      requiredChildDistributionExpressions,
+      isStreaming,
+      numShufflePartitions,
+      groupingExpressions,
+      aggregateExpressions,
+      aggregateAttributes,
+      initialInputBufferOffset,
+      resultExpressions,
+      child
+    ).asInstanceOf[ObjectHashAggregateExec]
   }
 
   override def createSortAggregateExec(
@@ -414,21 +418,23 @@ class Spark32Shims extends SparkShims
       initialInputBufferOffset: Int,
       resultExpressions: Seq[NamedExpression],
       child: SparkPlan): SortAggregateExec = {
-    SortAggregateExec(
-      requiredChildDistributionExpressions = requiredChildDistributionExpressions,
-      groupingExpressions = groupingExpressions,
-      aggregateExpressions = aggregateExpressions,
-      aggregateAttributes = aggregateAttributes,
-      initialInputBufferOffset = initialInputBufferOffset,
-      resultExpressions = resultExpressions,
-      child = child
-    )
+    Spark32Runtime.newSortAggregate(
+      requiredChildDistributionExpressions,
+      isStreaming,
+      numShufflePartitions,
+      groupingExpressions,
+      aggregateExpressions,
+      aggregateAttributes,
+      initialInputBufferOffset,
+      resultExpressions,
+      child
+    ).asInstanceOf[SortAggregateExec]
   }
 
   override def createProjectionOverSchema(
       schema: StructType,
       output: Seq[Attribute]): ProjectionOverSchema = {
-    ProjectionOverSchema(schema)
+    Spark32Runtime.newProjectionOverSchema(schema, output).asInstanceOf[ProjectionOverSchema]
   }
 
   override def getNativeWriteFormatForHiveCommand(

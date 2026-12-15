@@ -27,6 +27,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.types._
 
+import java.io.DataInputStream
+import java.lang.invoke.{MethodHandles, MethodType}
 import java.nio.charset.StandardCharsets
 import java.util.{Collections, Optional}
 
@@ -59,11 +61,13 @@ object GlutenPaimonSourceUtil extends Logging {
   }
 
   def getReadPartitionSchema(scan: Scan): StructType = {
-    val partitionKeys = tablePartitionKeys(scan).toSet
-    if (partitionKeys.isEmpty) {
-      new StructType()
-    } else {
-      StructType(readSchema(scan).fields.filter(field => partitionKeys.contains(field.name)))
+    invokeAny(scan, Seq("partitionType")).collect { case schema: StructType => schema }.getOrElse {
+      val partitionKeys = tablePartitionKeys(scan).toSet
+      if (partitionKeys.isEmpty) {
+        new StructType()
+      } else {
+        StructType(readSchema(scan).fields.filter(field => partitionKeys.contains(field.name)))
+      }
     }
   }
 
@@ -217,7 +221,7 @@ object GlutenPaimonSourceUtil extends Logging {
   }
 
   private def readSchema(scan: Scan): StructType = {
-    firstStructType(scan, Seq("readSchema", "requiredSchema")).getOrElse(new StructType())
+    firstStructType(scan, Seq("readSchema", "requiredSchema")).getOrElse(scan.readSchema())
   }
 
   private def firstStructType(target: Any, methodNames: Seq[String]): Option[StructType] = {
@@ -228,12 +232,178 @@ object GlutenPaimonSourceUtil extends Logging {
     methodNames.view.flatMap(name => invokeMethod(target, name).orElse(readField(target, name))).headOption
   }
 
+  private lazy val methodLookup: MethodHandles.Lookup = {
+    try {
+      val field = classOf[MethodHandles.Lookup].getDeclaredField("IMPL_LOOKUP")
+      field.setAccessible(true)
+      field.get(null).asInstanceOf[MethodHandles.Lookup]
+    } catch {
+      case _: Throwable => MethodHandles.lookup()
+    }
+  }
+
+  // Class.getMethod resolves every method on PaimonBaseScan. Paimon 1.3.2's
+  // spark-3.2 artifact still mentions Scan.ColumnarSupportMode, which Spark 3.2
+  // does not have, so that lookup fails before the requested method is invoked.
   private def invokeMethod(target: Any, name: String): Option[Any] = {
-    Try {
-      val method = target.getClass.getMethod(name)
-      method.setAccessible(true)
-      method.invoke(target)
-    }.toOption
+    invokeDirect(target, name, None)
+  }
+
+  private def invokeDirect(target: Any, name: String, arg: Option[Int]): Option[Any] = {
+    val prefix = if (arg.isDefined) "(I)" else "()"
+    var cls = target.getClass
+    while (cls != null) {
+      val invoked = descriptors(cls, name, prefix).view.flatMap { descriptor =>
+        loadType(descriptor.substring(descriptor.lastIndexOf(')') + 1), cls.getClassLoader).flatMap {
+          returnType =>
+            val methodType = arg match {
+              case Some(_) => MethodType.methodType(returnType, Integer.TYPE)
+              case None => MethodType.methodType(returnType)
+            }
+            Try {
+              val handle = methodLookup.findVirtual(target.getClass, name, methodType)
+              arg match {
+                case Some(value) =>
+                  handle.invokeWithArguments(target.asInstanceOf[AnyRef], Int.box(value))
+                case None =>
+                  handle.invokeWithArguments(target.asInstanceOf[AnyRef])
+              }
+            }.toOption
+        }
+      }.headOption
+      if (invoked.isDefined) {
+        return invoked
+      }
+      cls = cls.getSuperclass
+    }
+    None
+  }
+
+  private def loadType(descriptor: String, loader: ClassLoader): Option[Class[_]] = {
+    val name = descriptor match {
+      case "V" => return Some(Void.TYPE)
+      case "Z" => return Some(java.lang.Boolean.TYPE)
+      case "B" => return Some(java.lang.Byte.TYPE)
+      case "C" => return Some(java.lang.Character.TYPE)
+      case "S" => return Some(java.lang.Short.TYPE)
+      case "I" => return Some(java.lang.Integer.TYPE)
+      case "J" => return Some(java.lang.Long.TYPE)
+      case "F" => return Some(java.lang.Float.TYPE)
+      case "D" => return Some(java.lang.Double.TYPE)
+      case ref if ref.startsWith("L") && ref.endsWith(";") =>
+        ref.substring(1, ref.length - 1).replace('/', '.')
+      case array if array.startsWith("[") => array.replace('/', '.')
+      case _ => return None
+    }
+    Try(Class.forName(name, false, loader)).orElse(Try(Class.forName(name, false, getClass.getClassLoader))).toOption
+  }
+
+  private def descriptors(cls: Class[_], methodName: String, prefix: String): Seq[String] = {
+    val resource = cls.getName.substring(cls.getName.lastIndexOf('.') + 1) + ".class"
+    val input = cls.getResourceAsStream(resource)
+    if (input == null) {
+      Seq.empty
+    } else {
+      val data = new DataInputStream(input)
+      try parseDescriptors(data, methodName, prefix)
+      catch {
+        case _: Exception => Seq.empty
+      } finally {
+        data.close()
+      }
+    }
+  }
+
+  private def parseDescriptors(
+      data: DataInputStream,
+      methodName: String,
+      prefix: String): Seq[String] = {
+    data.readInt()
+    data.readUnsignedShort()
+    data.readUnsignedShort()
+    val poolCount = data.readUnsignedShort()
+    val utf8 = new Array[String](poolCount)
+    var index = 1
+    while (index < poolCount) {
+      data.readUnsignedByte() match {
+        case 1 => utf8(index) = data.readUTF()
+        case 3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => data.skipBytesFully(4)
+        case 5 | 6 =>
+          data.skipBytesFully(8)
+          index += 1
+        case 7 | 8 | 16 | 19 | 20 => data.skipBytesFully(2)
+        case 15 => data.skipBytesFully(3)
+        case _ => return Seq.empty
+      }
+      index += 1
+    }
+    data.readUnsignedShort()
+    data.readUnsignedShort()
+    data.readUnsignedShort()
+    skipShorts(data, data.readUnsignedShort())
+    skipMembers(data)
+    val methodCount = data.readUnsignedShort()
+    val found = Seq.newBuilder[String]
+    var method = 0
+    while (method < methodCount) {
+      data.readUnsignedShort()
+      val nameIndex = data.readUnsignedShort()
+      val descriptorIndex = data.readUnsignedShort()
+      val attributeCount = data.readUnsignedShort()
+      var attribute = 0
+      while (attribute < attributeCount) {
+        data.readUnsignedShort()
+        data.skipBytesFully(data.readInt())
+        attribute += 1
+      }
+      val descriptor = utf8(descriptorIndex)
+      if (utf8(nameIndex) == methodName && descriptor != null && descriptor.startsWith(prefix)) {
+        found += descriptor
+      }
+      method += 1
+    }
+    found.result()
+  }
+
+  private def skipMembers(data: DataInputStream): Unit = {
+    val count = data.readUnsignedShort()
+    var member = 0
+    while (member < count) {
+      data.skipBytesFully(6)
+      val attributeCount = data.readUnsignedShort()
+      var attribute = 0
+      while (attribute < attributeCount) {
+        data.readUnsignedShort()
+        data.skipBytesFully(data.readInt())
+        attribute += 1
+      }
+      member += 1
+    }
+  }
+
+  private def skipShorts(data: DataInputStream, count: Int): Unit = {
+    var index = 0
+    while (index < count) {
+      data.readUnsignedShort()
+      index += 1
+    }
+  }
+
+  private implicit class DataInputSkip(data: DataInputStream) {
+    def skipBytesFully(length: Int): Unit = {
+      var left = length
+      while (left > 0) {
+        val skipped = data.skipBytes(left)
+        if (skipped <= 0) {
+          if (data.read() < 0) {
+            throw new java.io.EOFException()
+          }
+          left -= 1
+        } else {
+          left -= skipped
+        }
+      }
+    }
   }
 
   private def readField(target: Any, name: String): Option[Any] = {
@@ -245,6 +415,8 @@ object GlutenPaimonSourceUtil extends Logging {
         return Option(field.get(target))
       } catch {
         case _: NoSuchFieldException =>
+          cls = cls.getSuperclass
+        case _: LinkageError =>
           cls = cls.getSuperclass
       }
     }
@@ -307,12 +479,72 @@ object GlutenPaimonSourceUtil extends Logging {
       Map.empty
     } else {
       partitionRow
-        .collect { case row: InternalRow if row.getFieldCount == partitionSchema.size =>
-          partitionSchema.fields.zipWithIndex.map {
-            case (field, i) => field.name -> paimonFieldToPartitionString(row, i, field.dataType)
-          }.toMap
-        }
+        .flatMap(row => partitionMap(row, partitionSchema))
         .getOrElse(Map.empty)
+    }
+  }
+
+  private def partitionMap(row: Any, partitionSchema: StructType): Option[Map[String, String]] = {
+    val count = row match {
+      case internal: InternalRow => internal.getFieldCount
+      case other =>
+        invokeMethod(other, "getFieldCount").collect { case n: Number => n.intValue() }.getOrElse(-1)
+    }
+    if (count != partitionSchema.size) {
+      None
+    } else {
+      Some(partitionSchema.fields.zipWithIndex.map {
+        case (field, index) =>
+          field.name -> (row match {
+            case internal: InternalRow =>
+              paimonFieldToPartitionString(internal, index, field.dataType)
+            case other =>
+              duckPartitionString(other, index, field.dataType)
+          })
+      }.toMap)
+    }
+  }
+
+  private def duckPartitionString(row: Any, index: Int, dataType: DataType): String = {
+    val isNull = invokeDirect(row, "isNullAt", Some(index)) match {
+      case Some(value: java.lang.Boolean) => value.booleanValue()
+      case _ => false
+    }
+    if (isNull) {
+      PaimonNullPartition
+    } else {
+      def number(name: String): Option[Number] = {
+        invokeDirect(row, name, Some(index)).collect { case n: Number => n }
+      }
+      dataType match {
+        case _: StringType | _: CharType | _: VarcharType =>
+          invokeDirect(row, "getString", Some(index)).map(_.toString).getOrElse(PaimonNullPartition)
+        case _: BooleanType =>
+          invokeDirect(row, "getBoolean", Some(index)).map(_.toString).getOrElse(PaimonNullPartition)
+        case _: ByteType => number("getByte").map(n => String.valueOf(n.byteValue())).getOrElse(PaimonNullPartition)
+        case _: ShortType => number("getShort").map(n => String.valueOf(n.shortValue())).getOrElse(PaimonNullPartition)
+        case _: IntegerType => number("getInt").map(n => String.valueOf(n.intValue())).getOrElse(PaimonNullPartition)
+        case _: LongType => number("getLong").map(n => String.valueOf(n.longValue())).getOrElse(PaimonNullPartition)
+        case _: FloatType => number("getFloat").map(n => String.valueOf(n.floatValue())).getOrElse(PaimonNullPartition)
+        case _: DoubleType => number("getDouble").map(n => String.valueOf(n.doubleValue())).getOrElse(PaimonNullPartition)
+        case _: DateType =>
+          number("getInt").map(n => DateFormatter.apply().format(n.intValue())).getOrElse(PaimonNullPartition)
+        case timestamp if isTimestampPartitionType(timestamp) =>
+          invokeDirect(row, "getTimestamp", Some(index))
+            .map(value => toOmniTimestampPartitionValue(value.toString))
+            .getOrElse(PaimonNullPartition)
+        case _: DecimalType =>
+          invokeDirect(row, "getDecimal", Some(index))
+            .map(_.toString)
+            .getOrElse(PaimonNullPartition)
+        case _: BinaryType =>
+          invokeDirect(row, "getBinary", Some(index)) match {
+            case Some(bytes: Array[Byte]) => new String(bytes, StandardCharsets.ISO_8859_1)
+            case Some(other) => other.toString
+            case None => PaimonNullPartition
+          }
+        case _ => PaimonNullPartition
+      }
     }
   }
 
