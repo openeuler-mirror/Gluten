@@ -63,6 +63,15 @@ public class TimestampUtil {
         return julianMap.get(timeZone);
     }
 
+    public JulianGregorianRebase getOrcReadRebase(String timeZone) {
+        // The ORC reader also uses the rebase zone as the decode timezone.
+        // Keep fixed UTC+08:00 independent of Shanghai's historical offsets.
+        if ("GMT+08:00".equals(timeZone) || "GMT+8".equals(timeZone)) {
+            return julianMap.get("Etc/GMT-8");
+        }
+        return julianMap.get(timeZone);
+    }
+
     public static TimestampUtil getInstance() {
         if (instance != null) {
             return instance;

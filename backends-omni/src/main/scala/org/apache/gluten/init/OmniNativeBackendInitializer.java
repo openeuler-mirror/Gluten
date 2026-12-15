@@ -1,5 +1,6 @@
 package org.apache.gluten.init;
 
+import com.huawei.boostkit.spark.timestamp.OrcHistoricalTimeZones;
 import nova.hetu.omniruntime.memory.MemoryManager;
 import nova.hetu.omniruntime.operator.OmniOperatorFactoryContext;
 import org.apache.gluten.config.GlutenConfig;
@@ -53,12 +54,15 @@ public final class OmniNativeBackendInitializer {
             MemoryManager.setGlobalMemoryLimit(offHeapSize);
             OmniOperatorFactoryContext.setDefaultNeedCacheValue(conf.getOrElse("spark.gluten.sql.columnar.backend.omni.operator.factory.cache.enabled", () -> true));
             Map<String, String> nativeConfMap = GlutenConfig.getNativeBackendConf(backendName, conf);
+            initializeOrcHistoricalTimeZones(OrcHistoricalTimeZones.serialize());
             initialize(ConfigUtil.serialize(nativeConfMap));
         } catch (Exception e) {
             LOG.error("Failed to call native backend's initialize method", e);
             throw e;
         }
     }
+
+    private native void initializeOrcHistoricalTimeZones(byte[] orcTimeZones);
 
     private native void initialize(byte[] configPlan);
 }
