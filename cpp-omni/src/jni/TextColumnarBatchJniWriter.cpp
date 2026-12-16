@@ -171,6 +171,9 @@ Java_com_huawei_boostkit_write_jni_TextColumnarBatchJniWriter_write(
         return;
     }
     auto* nativeIds = env->GetLongArrayElements(vectorNativeIds, JNI_FALSE);
+    if (nativeIds == nullptr) {
+        return; // Leave the pending JNI exception intact.
+    }
     const auto vectorCount = env->GetArrayLength(vectorNativeIds);
     std::vector<omniruntime::vec::BaseVector*> vectors;
     vectors.reserve(vectorCount);

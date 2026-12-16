@@ -80,7 +80,8 @@ public:
     /// Construct partition columns.
     void ConstructPartitionColumns(
         std::unordered_map<std::string, std::optional<std::string>>&,
-        const std::unordered_map<std::string, std::string>&);
+        const std::unordered_map<std::string, std::string>&,
+        bool hiveText);
 
 private:
     /// Get the Spark confs to Velox query context.

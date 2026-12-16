@@ -133,7 +133,7 @@ object OmniFileFormatWriter extends Logging {
     val textWriteFormat = fileFormat match {
       case _: TextFileFormat => Some("text")
       case _: CSVFileFormat => Some("csv")
-      case hive: OmniHiveFileFormat if hive.isSupportedTextWrite => Some("text")
+      case hive: OmniHiveFileFormat if hive.isTextWrite => Some("text")
       case _ => None
     }
     var nativeEnabled =
@@ -201,8 +201,16 @@ object OmniFileFormatWriter extends Logging {
     DataSourceUtils.verifySchema(effectiveFileFormat, dataSchema)
     DataSourceUtils.checkFieldNames(effectiveFileFormat, dataSchema)
     // Note: prepareWrite has side effect. It sets "job".
-    val outputWriterFactory =
-      effectiveFileFormat.prepareWrite(sparkSession, job, caseInsensitiveOptions, dataSchema)
+    val (outputWriterFactory, nativeFormatOverride) = effectiveFileFormat match {
+      case hive: OmniHiveFileFormat if hive.isTextWrite =>
+        val (factory, format) =
+          hive.prepareWriteWithNativeFormat(sparkSession, job, dataSchema, nativeEnabled)
+        nativeEnabled = format.nonEmpty
+        (factory, format)
+      case _ =>
+        (effectiveFileFormat.prepareWrite(sparkSession, job, caseInsensitiveOptions, dataSchema),
+          textNativeFormat)
+    }
 
     val description = new WriteJobDescription(
       uuid = UUID.randomUUID.toString,
@@ -280,16 +288,19 @@ object OmniFileFormatWriter extends Logging {
             write.staticPartitions)
         case _ => plan
       }
-      executeWrite(sparkSession, writePlan, writeSpec, job, nativeEnabled, textNativeFormat)
+      executeWrite(sparkSession, writePlan, writeSpec, job, nativeEnabled, nativeFormatOverride)
     } else {
       val writePlan = plan match {
         case FakeRowAdaptor(child) if textWriteFormat.nonEmpty && !nativeEnabled =>
+          Transitions.toRowPlan(child)
+        case child: TransformSupport if !nativeEnabled && textWriteFormat.nonEmpty &&
+            fileFormat.isInstanceOf[OmniHiveFileFormat] =>
           Transitions.toRowPlan(child)
         case _ => plan
       }
       executeWrite(sparkSession, writePlan, job, description, committer, outputSpec,
         requiredOrdering, partitionColumns, sortColumns, orderingMatched, nativeEnabled,
-        textNativeFormat)
+        nativeFormatOverride)
     }
   }
   // scalastyle:on argcount

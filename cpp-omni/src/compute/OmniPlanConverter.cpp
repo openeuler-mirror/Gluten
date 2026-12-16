@@ -80,6 +80,8 @@ std::unordered_map<std::string, std::string> ParseTextOptions(
             options.last_column_takes_rest() ? "true" : "false";
         if (!options.lazy_simple_separators().empty()) {
             result["text.lazy_simple_separators"] = options.lazy_simple_separators();
+            result["text.lazy_simple_binary_extended_whitespace"] =
+                options.lazy_simple_binary_extended_whitespace() ? "true" : "false";
         }
     }
     return result;

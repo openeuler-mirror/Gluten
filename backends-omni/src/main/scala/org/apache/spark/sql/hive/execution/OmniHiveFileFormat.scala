@@ -17,8 +17,7 @@
 
 package org.apache.spark.sql.hive.execution
 
-import java.util.TimeZone
-
+import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.datasources.text.OmniTextOptionsAdapter
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.extension.ValidationResult
@@ -62,12 +61,10 @@ class OmniHiveFileFormat(fileSinkConf: FileSinkDesc)
 
   override def shortName(): String = "hive"
 
-  private[sql] def isSupportedTextWrite: Boolean = {
+  private[sql] def isTextWrite: Boolean = {
     Option(fileSinkConf).exists { sink =>
-      val tableInfo = sink.getTableInfo
-      tableInfo.getOutputFileFormatClassName ==
-        "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat" &&
-        OmniTextOptionsAdapter.isSupportedHiveSerde(tableInfo.getDeserializerClass.getName)
+      sink.getTableInfo.getOutputFileFormatClassName ==
+        "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
     }
   }
 
@@ -88,6 +85,15 @@ class OmniHiveFileFormat(fileSinkConf: FileSinkDesc)
                              job: Job,
                              options: Map[String, String],
                              dataSchema: StructType): OutputWriterFactory = {
+    val nativeEnabled = "true" == sparkSession.sparkContext.getLocalProperty("isNativeApplicable")
+    prepareWriteWithNativeFormat(sparkSession, job, dataSchema, nativeEnabled)._1
+  }
+
+  private[sql] def prepareWriteWithNativeFormat(
+      sparkSession: SparkSession,
+      job: Job,
+      dataSchema: StructType,
+      nativeEnabled: Boolean): (OutputWriterFactory, Option[String]) = {
     val conf = job.getConfiguration
     val tableDesc = fileSinkConf.getTableInfo
     conf.set("mapred.output.format.class", tableDesc.getOutputFileFormatClassName)
@@ -110,69 +116,67 @@ class OmniHiveFileFormat(fileSinkConf: FileSinkDesc)
     HiveTableUtil.configureJobPropertiesForStorageHandler(tableDesc, conf, false)
     Utilities.copyTableJobPropertiesToConf(tableDesc, conf)
 
+    val hiveText = isTextWrite
+    val config = GlutenConfig.get
+    val textOptions = if (nativeEnabled && hiveText && config.enableHiveFileFormatWriter &&
+        config.enableOmniText && GlutenFormatFactory.isRegistered("text")) {
+      OmniHiveFileFormat.nativeTextWriteOptions(fileSinkConf, dataSchema, conf).toOption
+    } else {
+      None
+    }
+    // Return the format with the factory so the input plan uses the same decision.
+    val nativeFormat = if (!nativeEnabled) {
+      None
+    } else if (hiveText) {
+      textOptions.map(_ => "text")
+    } else {
+      Some(sparkSession.sparkContext.getLocalProperty("nativeFormat"))
+    }
+
     // Avoid referencing the outer object.
     val fileSinkConfSer = fileSinkConf
-    val outputFormat = fileSinkConf.getTableInfo.getOutputFileFormatClassName
-    if ("true" == sparkSession.sparkContext.getLocalProperty("isNativeApplicable")) {
-      val nativeFormat = sparkSession.sparkContext.getLocalProperty("nativeFormat")
+    val nativeWriter = nativeFormat.map { format =>
       val tableOptions = tableDesc.getProperties.asScala.toMap
-      val isParquetFormat = nativeFormat == "parquet"
-      val isTextFormat = nativeFormat == "text"
-      val (nativeOptions, compressionCodec) = if (isTextFormat) {
-        val properties = OmniHiveFileFormat
-          .nativeTextWriteOptions(fileSinkConf, dataSchema, conf)
-          .fold(reason => throw new IllegalArgumentException(reason), identity)
-        (properties, properties(OmniTextOptionsAdapter.CompressionCodecKey))
-      } else if (fileSinkConf.getCompressed) {
-        // hive related configurations
-        (tableOptions, fileSinkConf.getCompressCodec)
-      } else if (isParquetFormat) {
-        val parquetOptions =
-          new ParquetOptions(tableOptions, sparkSession.sessionState.conf)
-        (tableOptions, parquetOptions.compressionCodecClassName)
-      } else {
-        val orcOptions = new OrcOptions(tableOptions, sparkSession.sessionState.conf)
-        (tableOptions, orcOptions.compressionCodec)
+      val (nativeOptions, compressionCodec) = textOptions match {
+        case Some(properties) =>
+          (properties, properties(OmniTextOptionsAdapter.CompressionCodecKey))
+        case None if format == "text" =>
+          throw new IllegalArgumentException(
+            "Native Hive Text writer requires TextOutputFormat with LazySimpleSerDe or OpenCSVSerde")
+        case None if fileSinkConf.getCompressed =>
+          (tableOptions, fileSinkConf.getCompressCodec)
+        case None if format == "parquet" =>
+          val parquetOptions = new ParquetOptions(tableOptions, sparkSession.sessionState.conf)
+          (tableOptions, parquetOptions.compressionCodecClassName)
+        case None =>
+          val orcOptions = new OrcOptions(tableOptions, sparkSession.sessionState.conf)
+          (tableOptions, orcOptions.compressionCodec)
       }
 
-      val nativeConf =
-        GlutenFormatFactory(nativeFormat).nativeConf(nativeOptions, compressionCodec)
+      format -> GlutenFormatFactory(format).nativeConf(nativeOptions, compressionCodec)
+    }
 
-      new OutputWriterFactory {
-        private val jobConf = new SerializableJobConf(new JobConf(conf))
-        @transient private lazy val outputFormat =
-          jobConf.value.getOutputFormat.asInstanceOf[HiveOutputFormat[AnyRef, Writable]]
+    val factory = new OutputWriterFactory {
+      private val jobConf = new SerializableJobConf(new JobConf(conf))
+      @transient private lazy val outputFormat =
+        jobConf.value.getOutputFormat.asInstanceOf[HiveOutputFormat[AnyRef, Writable]]
 
-        override def getFileExtension(context: TaskAttemptContext): String = {
-          Utilities.getFileExtension(jobConf.value, fileSinkConfSer.getCompressed, outputFormat)
-        }
-
-        override def newInstance(
-                                  path: String,
-                                  dataSchema: StructType,
-                                  context: TaskAttemptContext): OutputWriter = {
-          GlutenFormatFactory(nativeFormat)
-            .createOutputWriter(path, dataSchema, context, nativeConf)
-        }
+      override def getFileExtension(context: TaskAttemptContext): String = {
+        Utilities.getFileExtension(jobConf.value, fileSinkConfSer.getCompressed, outputFormat)
       }
-    }else{
-      new OutputWriterFactory {
-        private val jobConf = new SerializableJobConf(new JobConf(conf))
-        @transient private lazy val outputFormat =
-          jobConf.value.getOutputFormat.asInstanceOf[HiveOutputFormat[AnyRef, Writable]]
 
-        override def getFileExtension(context: TaskAttemptContext): String = {
-          Utilities.getFileExtension(jobConf.value, fileSinkConfSer.getCompressed, outputFormat)
-        }
-
-        override def newInstance(
-                                  path: String,
-                                  dataSchema: StructType,
-                                  context: TaskAttemptContext): OutputWriter = {
-          new HiveOutputWriter(path, fileSinkConfSer, jobConf.value, dataSchema)
+      override def newInstance(
+          path: String,
+          dataSchema: StructType,
+          context: TaskAttemptContext): OutputWriter = {
+        nativeWriter match {
+          case Some((format, nativeConf)) =>
+            GlutenFormatFactory(format).createOutputWriter(path, dataSchema, context, nativeConf)
+          case None => new HiveOutputWriter(path, fileSinkConfSer, jobConf.value, dataSchema)
         }
       }
     }
+    (factory, nativeFormat)
   }
 
   override def supportFieldName(name: String): Boolean = {
@@ -227,7 +231,6 @@ object OmniHiveFileFormat {
       .fromHiveText(writeConf, tableDesc.getProperties, dataSchema, dataSchema)
       .fold(reason => throw new IllegalArgumentException(reason), identity)
     val properties = descriptor.toProperties +
-      (OmniTextOptionsAdapter.SessionTimezoneKey -> TimeZone.getDefault.getID) +
       (OmniTextOptionsAdapter.CompressionCodecKey -> codec) +
       ("text_splitable" -> (codec == OmniTextOptionsAdapter.NoCompression).toString) +
       (OmniTextOptionsAdapter.CompressionBlockSizeKey -> blockSize.toString)
