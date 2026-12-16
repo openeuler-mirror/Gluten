@@ -108,15 +108,16 @@ case class OmniAggregateRepeatedExpressionRewriteRule(spark: SparkSession)
       expr.isInstanceOf[Attribute] ||
       expr.isInstanceOf[BoundReference] ||
       expr.isInstanceOf[Literal] ||
-      expr.isInstanceOf[AggregateExpression] ||
-      expr.isInstanceOf[AggregateFunction] ||
       (expr.isInstanceOf[Unevaluable] && !expr.isInstanceOf[AttributeReference]) ||
-      expr.find(isGroupingIdReference).isDefined
+      expr.exists {
+        case _: AggregateExpression | _: AggregateFunction => true
+        case child => isGroupingIdReference(child)
+      }
     ) {
       return false
     }
 
-    expr.children.nonEmpty && expr.children.forall(child => !child.isInstanceOf[AggregateFunction])
+    expr.children.nonEmpty
   }
 
   private def isGroupingIdReference(expr: Expression): Boolean = {

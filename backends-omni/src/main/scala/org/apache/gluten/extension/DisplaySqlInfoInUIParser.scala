@@ -22,6 +22,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 
+import java.lang.ref.WeakReference
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 
 /**
@@ -44,6 +45,9 @@ object DisplaySqlInfoInUIParser extends Logging {
     Thread.currentThread().getStackTrace.exists(
       _.getClassName.startsWith("org.apache.spark.sql.catalyst.catalog.SessionCatalog"))
 
+  // Replace only descriptions installed by this parser, preserving caller-supplied titles.
+  private val lastDescription = new ThreadLocal[WeakReference[String]]
+
   def wrap(spark: SparkSession, delegate: ParserInterface): ParserInterface = {
     // Delegate through a dynamic proxy, as InjectorControl#wrapParser does: the method set of
     // ParserInterface differs across Spark versions (parseMultipartIdentifier since 3.3,
@@ -54,26 +58,27 @@ object DisplaySqlInfoInUIParser extends Logging {
         Array(classOf[ParserInterface]),
         new InvocationHandler {
           override def invoke(proxy: Any, method: Method, args: Array[AnyRef]): AnyRef = {
-            if (method.getName == "parsePlan" && args != null && args.length == 1 &&
-              args(0) != null && !isViewTextReparse()) {
-              val sqlText = args(0).toString
-              val glutenConf = GlutenConfig.get
-              if (glutenConf.sqlLogEnabled) {
-                logWarning(s"[gluten-sql] $sqlText")
-              }
-              if (glutenConf.uiPlanJobDescriptionEnabled) {
-                val maxLength = glutenConf.uiPlanJobDescriptionMaxLength
-                val text = if (sqlText.length > maxLength) sqlText.substring(0, maxLength) else sqlText
-                spark.sparkContext.setJobDescription(text)
-              }
+            val isStatement = method.getName == "parsePlan" && args != null &&
+              args.length == 1 && args(0) != null && !isViewTextReparse()
+            if (isStatement && GlutenConfig.get.sqlLogEnabled) {
+              logWarning(s"[gluten-sql] ${args(0)}")
             }
-            try {
+            val result = try {
               method.invoke(delegate, args: _*)
             } catch {
               case e: InvocationTargetException =>
-                // Unwrap the ITE.
                 throw e.getCause
             }
+            if (isStatement && GlutenConfig.get.uiPlanJobDescriptionEnabled) {
+              val sc = spark.sparkContext
+              val current = sc.getLocalProperty("spark.job.description")
+              if (current == null || Option(lastDescription.get()).exists(_.get() eq current)) {
+                val text = args(0).toString.take(GlutenConfig.get.uiPlanJobDescriptionMaxLength)
+                sc.setJobDescription(text)
+                lastDescription.set(new WeakReference(text))
+              }
+            }
+            result
           }
         })
       .asInstanceOf[ParserInterface]

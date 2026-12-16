@@ -256,12 +256,13 @@ object OmniColumnarCachedBatchSerializer {
   }
 }
 
+@com.esotericsoftware.kryo.DefaultSerializer(classOf[com.esotericsoftware.kryo.serializers.JavaSerializer])
 class OmniColumnarCachedBatch(
     override val numRows: Int,
     override val sizeInBytes: Long,
     private val schema: StructType,
     @transient private var columns: Array[WritableColumnVector])
-  extends CachedBatch {
+  extends CachedBatch with Serializable {
 
   /** Rows read back from disk, converted to column vectors on first use. */
   @transient private var pendingRows: Array[UnsafeRow] = _
@@ -304,9 +305,9 @@ class OmniColumnarCachedBatch(
     val projection = UnsafeProjection.create(schema)
     toColumnarBatch((0 until schema.length).toArray).rowIterator().asScala.foreach { row =>
       val unsafe = projection.apply(row).asInstanceOf[UnsafeRow]
-      val sizeInBytes = unsafe.getSizeInBytes
-      out.writeInt(sizeInBytes)
-      out.write(unsafe.getBaseObject.asInstanceOf[Array[Byte]], unsafe.getBaseOffset.toInt, sizeInBytes)
+      val bytes = unsafe.getBytes
+      out.writeInt(bytes.length)
+      out.write(bytes)
     }
   }
 
