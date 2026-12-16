@@ -289,6 +289,16 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
             omniCfg_->Get<int32_t>(kHdfsReadMode, 0));
         configs[config::QueryConfig::KEnableMixedStorage] = BoolToString(
             omniCfg_->Get<bool>(KEnableMixedStorage, false));
+        {
+            bool dfp = omniCfg_->Get<bool>(kDynamicFilterPushdownEnabled, false);
+            if (!dfp) {
+                dfp = omniCfg_->Get<bool>(config::QueryConfig::kDynamicFilterPushdownEnabled, false);
+            }
+            configs[config::QueryConfig::kDynamicFilterPushdownEnabled] = BoolToString(dfp);
+            if (dfp) {
+                configs[config::QueryConfig::kDynamicFilterPushdownEnabledSpark] = "true";
+            }
+        }
         if (omniCfg_->Get<bool>(kSparkShuffleSpillCompress, true)) {
             configs[config::QueryConfig::kSpillCompressionKind] = omniCfg_->Get<std::string>(kSpillCompressionKind,
                 omniCfg_->Get<std::string>(kCompressionKind, "lz4"));

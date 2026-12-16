@@ -204,6 +204,9 @@ const std::string kSveHashAggEnabled = "spark.gluten.sql.columnar.backend.omni.s
 
 const std::string KEnableMixedStorage = "spark.gluten.sql.columnar.backend.omni.mixedStorage.enabled";
 
+const std::string kDynamicFilterPushdownEnabled =
+    "spark.gluten.sql.columnar.backend.omni.dynamicFilterPushdown.enabled";
+
 // others
 const std::string kHiveDefaultPartition = "__HIVE_DEFAULT_PARTITION__";
 // Paimon partition.default-name default (CoreOptions); null partition directory marker on read.
