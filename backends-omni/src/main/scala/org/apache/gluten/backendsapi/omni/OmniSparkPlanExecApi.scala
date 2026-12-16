@@ -31,6 +31,7 @@ import org.apache.gluten.expression.{
   OmniFromUnixTimeTransformer,
   OmniGetStructFieldTransformer,
   OmniHashExpressionTransformer,
+  OmniRLikePattern,
   OmniUnixTimestampTransformer,
   Sig}
 import org.apache.gluten.expression.aggregate.OmniHLLAdapter
@@ -82,8 +83,19 @@ import java.time.ZoneOffset
 
 class OmniSparkPlanExecApi extends SparkPlanExecApi {
 
+  override def castThrowsOnFailure(cast: Cast): Boolean = {
+    if (OmniSparkPlanExecApi.isStringToTimestampCast(cast)) {
+      if (!cast.timeZoneId.contains(SQLConf.get.sessionLocalTimeZone)) {
+        throw new GlutenNotSupportException("Timestamp cast uses a different timezone from the session")
+      }
+      cast.ansiEnabled && !cast.isTryCast
+    } else {
+      super.castThrowsOnFailure(cast)
+    }
+  }
+
   override def customExpressionConverterClasses: Set[Class[_]] =
-    OmniSparkPlanExecApi.customExpressionConverterClasses
+    OmniSparkPlanExecApi.customExpressionConverterClasses + classOf[RLike]
 
   override def extraExpressionMappings: Seq[Sig] = {
     Seq(
@@ -255,6 +267,12 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       expr: Expression,
       attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = expr match {
     case elementAt: ElementAt => convertSplitPart(elementAt, attributeSeq)
+    case rlike: RLike =>
+      val pattern = OmniRLikePattern.foldAndValidate(rlike.right)
+      Some(GenericExpressionTransformer(
+        substraitExprName,
+        Seq(replaceWithExpressionTransformer(rlike.left, attributeSeq), LiteralTransformer(pattern)),
+        rlike))
     case temporal: TimeZoneAwareExpression if OmniSparkPlanExecApi.hasCustomConverter(temporal) =>
       Some(
         OmniSparkPlanExecApi.convertTemporalOverload(
@@ -854,6 +872,9 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
 }
 
 object OmniSparkPlanExecApi {
+  private[omni] def isStringToTimestampCast(cast: Cast): Boolean =
+    cast.child.dataType == StringType && cast.dataType == TimestampType
+
   private[omni] val customExpressionConverterClasses: Set[Class[_]] =
     Set(classOf[ElementAt], classOf[Sequence])
 

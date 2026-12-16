@@ -434,7 +434,9 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(
     std::vector<DataTypeId> argTypes(args.size());
     std::transform(
         args.begin(), args.end(), argTypes.begin(), [](Expr *expr) -> DataTypeId { return expr->GetReturnTypeId(); });
-    return new FuncExpr("CAST", args, std::move(retType));
+    const bool throwOnFailure = argReturnType->GetId() == OMNI_VARCHAR && retTypeId == OMNI_TIMESTAMP &&
+        castExpr.failure_behavior() == ::substrait::Expression::Cast::FAILURE_BEHAVIOR_THROW_EXCEPTION;
+    return new FuncExpr(throwOnFailure ? "spark_cast_string_to_timestamp_throw" : "CAST", args, std::move(retType));
 }
 
 TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expression::Literal &substraitLit, const DataTypePtr defaultType)

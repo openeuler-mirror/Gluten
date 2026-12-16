@@ -39,7 +39,7 @@ import org.apache.spark.shuffle.OmniShuffleUtil
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Count, First, Last, Max, Min, StddevSamp, StddevPop, VarianceSamp, VariancePop, Sum}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CurrentRow, CumeDist, DenseRank, Expression, Lag, Lead, Literal, NamedExpression, NthValue, NTile, ParseUrl, Rank, PercentRank, RowNumber, SpecifiedWindowFrame, UnboundedFollowing, UnboundedPreceding, WindowExpression}
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, CaseWhen, Coalesce, ElementAt, If, Or}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, BoundReference, CaseWhen, Cast, Coalesce, ElementAt, If, Or}
 import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
 import org.apache.spark.sql.execution.{OmniColumnarCachedBatchSerializer, SparkPlan}
@@ -427,6 +427,10 @@ class OmniValidatorApi extends ValidatorApi {
           }
         case _ => false
       })
+    case cast: Cast
+        if cast.dataType == StringType && cast.child.dataType.isInstanceOf[MapType] &&
+          SQLConf.get.getConf(SQLConf.LEGACY_COMPLEX_TYPES_TO_STRING) =>
+      false
     // These operators cannot eagerly evaluate a registered conversion in an unchosen branch.
     case _: If | _: CaseWhen | _: Coalesce | _: And | _: Or
         if expr.children.drop(1).exists(_.exists(hasCustomConverter)) =>

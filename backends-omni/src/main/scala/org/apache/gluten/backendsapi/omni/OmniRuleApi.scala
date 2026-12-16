@@ -34,7 +34,10 @@ import org.apache.gluten.extension.{OmniHLLRewriteRule, OmniPartialProjectRule, 
 import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject}
 import org.apache.gluten.extension.{AdaptiveHashAggregateRule, FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, MixedStorageFallbackGuard, OmniMixedStoragePrepRule, OmniRewriteCollectFuncRule, OmniRewriteJoin, PushDownFilterToOmniScan, RewriteAQEShuffleRead}
 import org.apache.gluten.sql.shims.SparkShimLoader
-import org.apache.spark.sql.execution.{ColumnarCollapseTransformStages, GlutenAutoAdjustStageResourceProfile, GlutenFallbackReporter, OmniCoGroupExec}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, Expression, FromUnixTime, Literal}
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.{ColumnarCollapseTransformStages, GlutenAutoAdjustStageResourceProfile, GlutenFallbackReporter, OmniCoGroupExec, ProjectExec, SparkPlan}
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.gluten.extension.OmniCascadingJoinRule
 
 class OmniRuleApi extends RuleApi {
@@ -49,6 +52,56 @@ class OmniRuleApi extends RuleApi {
 }
 
 object OmniRuleApi {
+  private def isThrowingTimestampCast(expr: Expression): Boolean = expr match {
+    case cast: Cast =>
+      OmniSparkPlanExecApi.isStringToTimestampCast(cast) && cast.ansiEnabled && !cast.isTryCast
+    case _ => false
+  }
+
+  private def isPlainValue(expr: Expression): Boolean = expr match {
+    case _: Attribute | _: Literal => true
+    case _ => false
+  }
+
+  private def supportsTimestampCastProjection(plan: SparkPlan): Boolean = plan match {
+    case project: ProjectExec =>
+      val values = project.projectList.map {
+        case Alias(child, _) => child
+        case expr => expr
+      }
+      values.exists(isThrowingTimestampCast) && values.forall {
+        case cast: Cast if isThrowingTimestampCast(cast) =>
+          cast.child match {
+            // The current parser requires a date. FromUnixTime with the default format
+            // produces one, including for inputs where the local day differs from UTC.
+            case f: FromUnixTime if isPlainValue(f.sec) =>
+              f.format match {
+                case Literal(format: UTF8String, _) => format.toString == "yyyy-MM-dd HH:mm:ss"
+                case _ => false
+              }
+            case _ => false
+          }
+        case expr => isPlainValue(expr)
+      }
+    case _ => false
+  }
+
+  private object FallbackUnsupportedAnsiPlans extends Rule[SparkPlan] {
+    override def apply(plan: SparkPlan): SparkPlan = {
+      val ansiEnabled = GlutenConfig.get.enableAnsiMode
+      plan.foreach {
+        node =>
+          val hasThrowingTimestampCast = node.expressions.exists(_.exists(isThrowingTimestampCast))
+          if ((ansiEnabled || hasThrowingTimestampCast) && !supportsTimestampCastProjection(node)) {
+            // Conditional branches may be evaluated eagerly by Omni. Restrict exception-producing
+            // timestamp casts to direct projections, with other ANSI operators staying on Spark.
+            FallbackTags.add(node, "does not support ansi mode for this operator")
+          }
+      }
+      plan
+    }
+  }
+
   private def injectSpark(injector: SparkInjector): Unit = {
     // Inject the regular Spark rules directly.
     injector.injectQueryStagePrepRule(FallbackMultiCodegens.apply)
@@ -71,7 +124,7 @@ object OmniRuleApi {
     // Legacy: Pre-transform rules.
     injector.injectPreTransform(_ => RemoveTransitions)
     injector.injectPreTransform(_ => PushDownInputFileExpression.PreOffload)
-    injector.injectPreTransform(c => FallbackOnANSIMode.apply(c.session))
+    injector.injectPreTransform(_ => FallbackUnsupportedAnsiPlans)
     injector.injectPreTransform(_ => OmniRewriteJoin())
     injector.injectPreTransform(c => FallbackMultiCodegens.apply(c.session))
     injector.injectPreTransform(c => MergeTwoPhasesHashBaseAggregate(c.session))

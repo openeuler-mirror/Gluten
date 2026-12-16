@@ -43,6 +43,8 @@ public class OmniPlanEvaluatorJniWrapper implements RuntimeAware {
 
     public static native void injectWriteFilesTempPath(byte[] path);
 
+    public static native boolean nativeIsRLikePatternSupported(byte[] pattern);
+
     /**
      * Validate the Substrait plan in native compute engine.
      *

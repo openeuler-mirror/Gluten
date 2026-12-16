@@ -71,6 +71,9 @@ Java_com_huawei_boostkit_spark_jni_SparkJniWrapper_close(JNIEnv *env, jobject, j
 JNIEXPORT jobject JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeValidateWithFailureReason(
     JNIEnv *env, jobject wrapper, jbyteArray planArray);
 
+JNIEXPORT jboolean JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeIsRLikePatternSupported(
+    JNIEnv *env, jclass, jbyteArray patternArray);
+
 JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeCreateKernelWithIterator(
     JNIEnv *env, jobject wrapper, jbyteArray planArr, jobjectArray splitInfosArr, jobjectArray iterArr, jint stageId,
     jint partitionId, jlong taskId, jboolean saveInput, jstring spillDir);
