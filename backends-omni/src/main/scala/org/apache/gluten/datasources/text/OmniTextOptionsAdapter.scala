@@ -17,6 +17,7 @@
 package org.apache.gluten.datasources.text
 
 import java.nio.charset.{Charset, StandardCharsets}
+import java.time.ZoneOffset
 import java.util.{Properties, TimeZone}
 
 import org.apache.gluten.extension.ValidationResult
@@ -77,6 +78,7 @@ object OmniTextOptionsAdapter {
   val SnappyCompression = "SNAPPY"
   val Lz4Compression = "LZ4"
   private val supportedTextTimestampTimeZones = Set("GMT+08:00", "Asia/Shanghai")
+  private val supportedHiveTimestampTimeZones = supportedTextTimestampTimeZones + "UTC"
   private val supportedLazySimpleTimestampFormats = Set("yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss")
   val CompressionBlockSizeKey = "text_compression_block_size"
   val DefaultCompressionBlockSize = 256 * 1024
@@ -204,9 +206,11 @@ object OmniTextOptionsAdapter {
 
   final case class TemporalTextOptions(
       dateFormat: Option[String] = None,
-      timestampFormats: Seq[String] = Seq.empty) {
+      timestampFormats: Seq[String] = Seq.empty,
+      timeZone: Option[String] = None) {
     def toProperties: Map[String, String] =
       dateFormat.map(value => DateFormatKey -> value).toMap ++
+        timeZone.map(value => SessionTimezoneKey -> value) ++
         Map(TimestampFormatCountKey -> timestampFormats.size.toString) ++
         timestampFormats.zipWithIndex.map { case (format, index) =>
           s"$TimestampFormatPrefix$index" -> format
@@ -320,9 +324,12 @@ object OmniTextOptionsAdapter {
     }
   }
 
-  private def validateTimestampTimeZone(schema: StructType, timeZone: String): Option[String] = {
+  private def validateTimestampTimeZone(
+      schema: StructType,
+      timeZone: String,
+      supportedTimeZones: Set[String] = supportedTextTimestampTimeZones): Option[String] = {
     if (containsTimestamp(schema) &&
-        !supportedTextTimestampTimeZones.contains(timeZone)) {
+        !supportedTimeZones.contains(timeZone)) {
       Some(s"unsupported timestamp time zone $timeZone")
     } else {
       None
@@ -380,8 +387,15 @@ object OmniTextOptionsAdapter {
           timestampFormats.find(format => !supportedLazySimpleTimestampFormats.contains(format))
             .foreach { format => return Left(s"unsupported timestamp.formats pattern $format") }
         }
-        val timeZone = TimeZone.getDefault.getID
-        validateTimestampTimeZone(readSchema, timeZone) match {
+        // Hive parses LazySimple timestamps in the JVM default time zone.
+        val defaultTimeZone = TimeZone.getDefault
+        val timeZone = if (Try(defaultTimeZone.toZoneId.normalized()).toOption.contains(ZoneOffset.UTC) &&
+            defaultTimeZone.hasSameRules(TimeZone.getTimeZone("UTC"))) {
+          "UTC"
+        } else {
+          defaultTimeZone.getID
+        }
+        validateTimestampTimeZone(readSchema, timeZone, supportedHiveTimestampTimeZones) match {
           case Some(reason) => return Left(reason)
           case None => ()
         }
@@ -439,7 +453,7 @@ object OmniTextOptionsAdapter {
               mapKey,
               separators.iterator.map(value => f"${value & 0xff}%02x").mkString,
               lastColumnTakesRest = parameters.isLastColumnTakesRest),
-            TemporalTextOptions(timestampFormats = timestampFormats)),
+            TemporalTextOptions(timestampFormats = timestampFormats, timeZone = Some(timeZone))),
           fileSchema,
           readSchema)
     }
@@ -489,7 +503,8 @@ object OmniTextOptionsAdapter {
         CsvOptions(
           DelimitedOptions(separator, "", escapeEnabled = true,
             Some(escape), parsedHeader, emitHeader = false),
-          quote, "PERMISSIVE")),
+          quote, "PERMISSIVE"),
+        TemporalTextOptions(timeZone = Some(TimeZone.getDefault.getID))),
       fileSchema, readSchema)
   }
 
@@ -648,7 +663,7 @@ object OmniTextOptionsAdapter {
 
   private def isLazySimpleScalar(dataType: DataType): Boolean = dataType match {
     case StringType | BooleanType | ByteType | ShortType | IntegerType | LongType |
-        FloatType | DoubleType | DateType | TimestampType => true
+        FloatType | DoubleType | DateType | TimestampType | BinaryType => true
     case decimal: DecimalType => decimal.scale >= 0
     case _ => false
   }
