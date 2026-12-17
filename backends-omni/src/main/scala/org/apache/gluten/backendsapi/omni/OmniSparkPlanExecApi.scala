@@ -147,6 +147,26 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       expr: MapFilter): ExpressionTransformer =
     GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
 
+  override def genStringToMapTransformer(
+      substraitExprName: String,
+      children: Seq[ExpressionTransformer],
+      expr: Expression): ExpressionTransformer = {
+    val mapKeyDedupPolicy = SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY).toString
+    val isLastWin =
+      if (mapKeyDedupPolicy == SQLConf.MapKeyDedupPolicy.LAST_WIN.toString) {
+        true
+      } else if (mapKeyDedupPolicy == SQLConf.MapKeyDedupPolicy.EXCEPTION.toString) {
+        false
+      } else {
+        throw new GlutenNotSupportException(
+          s"Unsupported ${SQLConf.MAP_KEY_DEDUP_POLICY.key}: $mapKeyDedupPolicy")
+      }
+    GenericExpressionTransformer(
+      substraitExprName,
+      if (isLastWin) children :+ LiteralTransformer(true) else children,
+      expr)
+  }
+
   override def genProjectExecTransformer(
       projectList: Seq[NamedExpression],
       child: SparkPlan): ProjectExecTransformer = {
