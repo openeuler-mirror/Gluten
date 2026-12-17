@@ -1180,8 +1180,13 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::AggregateRel &agg
                     LOG_VALIDATION_MSG("substraitFilter validation fail!");
                     return false;
                 }
+                // Native aggregation evaluates aggregate filters with SimpleFilter, which relies on
+                // codegen. A filter that is only vectorizable (for example one that contains
+                // higher-order array functions such as size(array_compact(x))) would throw
+                // EXPRESSION_NOT_SUPPORT at runtime, so let it fall back to Spark instead.
+                ExprVerifier filterVerifier;
                 auto omniFilter = exprConverter_->ToOmniExpr(substraitFilter, rowType);
-                if (!ev.VisitExpr(*omniFilter)) {
+                if (!filterVerifier.VisitExpr(*omniFilter) || !filterVerifier.IsSupportCodegen()) {
                     LOG_VALIDATION_MSG("omniFilter validation fail!");
                     return false;
                 }
