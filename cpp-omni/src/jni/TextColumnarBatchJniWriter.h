@@ -24,7 +24,7 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL
 Java_com_huawei_boostkit_write_jni_TextColumnarBatchJniWriter_initializeWriter(
-    JNIEnv* env, jobject object, jobject options);
+    JNIEnv* env, jobject object, jobject options, jbyteArray schema);
 
 JNIEXPORT void JNICALL
 Java_com_huawei_boostkit_write_jni_TextColumnarBatchJniWriter_write(

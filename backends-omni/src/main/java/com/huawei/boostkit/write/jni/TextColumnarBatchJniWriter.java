@@ -30,9 +30,10 @@ public class TextColumnarBatchJniWriter {
      * Initializes a native Text writer.
      *
      * @param options native writer options
+     * @param schema Substrait schema of the output data columns
      * @return native writer handle
      */
-    public native long initializeWriter(JSONObject options);
+    public native long initializeWriter(JSONObject options, byte[] schema);
 
     /**
      * Writes a row range from native vectors.

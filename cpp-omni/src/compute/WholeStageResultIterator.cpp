@@ -108,6 +108,9 @@ WholeStageResultIterator::WholeStageResultIterator(MemoryManager *memoryManager,
         const auto& properties = scanInfo->properties;
         const auto& format = scanInfo->format;
         const auto& partitionColumns = scanInfo->partitionColumns;
+        const auto source = scanInfo->customSplitInfo.find("text.source_kind");
+        const bool hiveText = format == FileFormat::TEXT && source != scanInfo->customSplitInfo.end() &&
+            source->second == "HIVE_TEXT";
         const auto& metadataColumns = scanInfo->metadataColumns;
         std::vector<std::shared_ptr<ConnectorSplit>> connectorSplits;
         connectorSplits.reserve(paths.size());
@@ -115,7 +118,7 @@ WholeStageResultIterator::WholeStageResultIterator(MemoryManager *memoryManager,
             auto partitionColumn = partitionColumns[idx];
             auto metadataColumn = metadataColumns[idx];
             std::unordered_map<std::string, std::optional<std::string>> partitionKeys;
-            ConstructPartitionColumns(partitionKeys, partitionColumn);
+            ConstructPartitionColumns(partitionKeys, partitionColumn, hiveText);
             std::shared_ptr<ConnectorSplit> split;
             split = std::make_shared<HiveConnectorSplit>(
                 kHiveConnectorId(),
@@ -158,12 +161,13 @@ void WholeStageResultIterator::getOrderedNodeIds(const std::shared_ptr<const Pla
 
 void WholeStageResultIterator::ConstructPartitionColumns(
     std::unordered_map<std::string, std::optional<std::string>>& partitionKeys,
-    const std::unordered_map<std::string, std::string>& map)
+    const std::unordered_map<std::string, std::string>& map,
+    bool hiveText)
 {
     for (const auto& partitionColumn : map) {
         auto key = partitionColumn.first;
         const auto value = partitionColumn.second;
-        if (value == kHiveDefaultPartition) {
+        if (!hiveText && value == kHiveDefaultPartition) {
             partitionKeys[key] = std::nullopt;
         } else {
             partitionKeys[key] = value;

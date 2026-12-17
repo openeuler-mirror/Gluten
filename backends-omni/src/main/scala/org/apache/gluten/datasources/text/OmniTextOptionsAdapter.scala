@@ -17,6 +17,7 @@
 package org.apache.gluten.datasources.text
 
 import java.nio.charset.{Charset, StandardCharsets}
+import java.time.ZoneOffset
 import java.util.{Properties, TimeZone}
 
 import org.apache.gluten.extension.ValidationResult
@@ -59,6 +60,7 @@ object OmniTextOptionsAdapter {
   val IgnoreLeadingWhitespaceKey = "text_ignore_leading_whitespace"
   val IgnoreTrailingWhitespaceKey = "text_ignore_trailing_whitespace"
   val CommentKey = "text_comment"
+  val LazySimpleSeparatorsKey = "text_lazy_simple_separators"
 
   val SparkTextSource = "SPARK_TEXT"
   val SparkCsvSource = "SPARK_CSV"
@@ -76,6 +78,8 @@ object OmniTextOptionsAdapter {
   val SnappyCompression = "SNAPPY"
   val Lz4Compression = "LZ4"
   private val supportedTextTimestampTimeZones = Set("GMT+08:00", "Asia/Shanghai")
+  private val supportedHiveTimestampTimeZones = supportedTextTimestampTimeZones + "UTC"
+  private val supportedLazySimpleTimestampFormats = Set("yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss")
   val CompressionBlockSizeKey = "text_compression_block_size"
   val DefaultCompressionBlockSize = 256 * 1024
   val LazySimpleSerdeClass = "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe"
@@ -202,9 +206,11 @@ object OmniTextOptionsAdapter {
 
   final case class TemporalTextOptions(
       dateFormat: Option[String] = None,
-      timestampFormats: Seq[String] = Seq.empty) {
+      timestampFormats: Seq[String] = Seq.empty,
+      timeZone: Option[String] = None) {
     def toProperties: Map[String, String] =
       dateFormat.map(value => DateFormatKey -> value).toMap ++
+        timeZone.map(value => SessionTimezoneKey -> value) ++
         Map(TimestampFormatCountKey -> timestampFormats.size.toString) ++
         timestampFormats.zipWithIndex.map { case (format, index) =>
           s"$TimestampFormatPrefix$index" -> format
@@ -235,11 +241,13 @@ object OmniTextOptionsAdapter {
       delimited: DelimitedOptions,
       collectionDelimiter: String,
       mapKeyDelimiter: String,
+      separators: String,
       lastColumnTakesRest: Boolean)
     extends TextDialectOptions {
     override def toProperties: Map[String, String] = delimited.toProperties ++ Map(
       "text_collection_delimiter" -> collectionDelimiter,
       "text_map_key_delimiter" -> mapKeyDelimiter,
+      LazySimpleSeparatorsKey -> separators,
       "text_last_column_takes_rest" -> lastColumnTakesRest.toString)
   }
 
@@ -316,13 +324,24 @@ object OmniTextOptionsAdapter {
     }
   }
 
-  private def validateTimestampTimeZone(schema: StructType, timeZone: String): Option[String] = {
-    if (schema.fields.exists(_.dataType == TimestampType) &&
-        !supportedTextTimestampTimeZones.contains(timeZone)) {
+  private def validateTimestampTimeZone(
+      schema: StructType,
+      timeZone: String,
+      supportedTimeZones: Set[String] = supportedTextTimestampTimeZones): Option[String] = {
+    if (containsTimestamp(schema) &&
+        !supportedTimeZones.contains(timeZone)) {
       Some(s"unsupported timestamp time zone $timeZone")
     } else {
       None
     }
+  }
+
+  private def containsTimestamp(dataType: DataType): Boolean = dataType match {
+    case TimestampType => true
+    case ArrayType(elementType, _) => containsTimestamp(elementType)
+    case MapType(keyType, valueType, _) => containsTimestamp(keyType) || containsTimestamp(valueType)
+    case StructType(fields) => fields.exists(field => containsTimestamp(field.dataType))
+    case _ => false
   }
 
   def fromSparkText(
@@ -364,8 +383,19 @@ object OmniTextOptionsAdapter {
         if (timestampFormats.exists(_.isEmpty)) {
           return Left("timestamp.formats must not contain an empty format")
         }
-        val timeZone = TimeZone.getDefault.getID
-        validateTimestampTimeZone(readSchema, timeZone) match {
+        if (containsTimestamp(readSchema)) {
+          timestampFormats.find(format => !supportedLazySimpleTimestampFormats.contains(format))
+            .foreach { format => return Left(s"unsupported timestamp.formats pattern $format") }
+        }
+        // Hive parses LazySimple timestamps in the JVM default time zone.
+        val defaultTimeZone = TimeZone.getDefault
+        val timeZone = if (Try(defaultTimeZone.toZoneId.normalized()).toOption.contains(ZoneOffset.UTC) &&
+            defaultTimeZone.hasSameRules(TimeZone.getTimeZone("UTC"))) {
+          "UTC"
+        } else {
+          defaultTimeZone.getID
+        }
+        validateTimestampTimeZone(readSchema, timeZone, supportedHiveTimestampTimeZones) match {
           case Some(reason) => return Left(reason)
           case None => ()
         }
@@ -421,8 +451,9 @@ object OmniTextOptionsAdapter {
                 emitHeader = false),
               collection,
               mapKey,
+              separators.iterator.map(value => f"${value & 0xff}%02x").mkString,
               lastColumnTakesRest = parameters.isLastColumnTakesRest),
-            TemporalTextOptions(timestampFormats = timestampFormats)),
+            TemporalTextOptions(timestampFormats = timestampFormats, timeZone = Some(timeZone))),
           fileSchema,
           readSchema)
     }
@@ -472,7 +503,8 @@ object OmniTextOptionsAdapter {
         CsvOptions(
           DelimitedOptions(separator, "", escapeEnabled = true,
             Some(escape), parsedHeader, emitHeader = false),
-          quote, "PERMISSIVE")),
+          quote, "PERMISSIVE"),
+        TemporalTextOptions(timeZone = Some(TimeZone.getDefault.getID))),
       fileSchema, readSchema)
   }
 
@@ -629,11 +661,23 @@ object OmniTextOptionsAdapter {
       .flatMap(value => Try(DataType.fromJson(value)).toOption)
       .collect { case schema: StructType => schema }
 
-  private def isLazySimpleType(dataType: DataType): Boolean = dataType match {
+  private def isLazySimpleScalar(dataType: DataType): Boolean = dataType match {
     case StringType | BooleanType | ByteType | ShortType | IntegerType | LongType |
-        FloatType | DoubleType | DateType | TimestampType => true
+        FloatType | DoubleType | DateType | TimestampType | BinaryType => true
     case decimal: DecimalType => decimal.scale >= 0
     case _ => false
+  }
+
+  // Hive uses one separator for Array/Struct and two for Map entries and key/value.
+  private def isLazySimpleType(dataType: DataType, separatorsLeft: Int): Boolean = dataType match {
+    case ArrayType(elementType, _) =>
+      separatorsLeft >= 1 && isLazySimpleType(elementType, separatorsLeft - 1)
+    case MapType(StringType, valueType, _) =>
+      separatorsLeft >= 2 && isLazySimpleType(valueType, separatorsLeft - 2)
+    case StructType(fields) =>
+      separatorsLeft >= 1 && fields.nonEmpty &&
+        fields.forall(field => isLazySimpleType(field.dataType, separatorsLeft - 1))
+    case _ => isLazySimpleScalar(dataType)
   }
 
   private def validateRawLineRead(properties: Map[String, String]): ValidationResult = {
@@ -701,10 +745,12 @@ object OmniTextOptionsAdapter {
     val readSchema = parseSchema(properties, ReadSchemaKey).getOrElse {
       return failed("read schema is missing or invalid")
     }
-    fileSchema.fields.find(field => !isLazySimpleType(field.dataType)).foreach {
+    // The descriptor encodes each separator as two hex digits. The first splits the file row.
+    val separatorsLeft = properties.get(LazySimpleSeparatorsKey).fold(0)(_.length / 2 - 1)
+    fileSchema.fields.find(field => !isLazySimpleType(field.dataType, separatorsLeft)).foreach {
       field => return failed(s"unsupported file column type ${field.name}:${field.dataType.catalogString}")
     }
-    readSchema.fields.find(field => !isLazySimpleType(field.dataType)).foreach {
+    readSchema.fields.find(field => !isLazySimpleType(field.dataType, separatorsLeft)).foreach {
       field => return failed(s"unsupported read column type ${field.name}:${field.dataType.catalogString}")
     }
     readSchema.fields.find { field =>

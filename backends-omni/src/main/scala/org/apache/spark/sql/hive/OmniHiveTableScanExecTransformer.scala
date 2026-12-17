@@ -16,8 +16,6 @@
  */
 package org.apache.spark.sql.hive
 
-import java.util.TimeZone
-
 import com.google.protobuf.StringValue
 import com.huawei.boostkit.spark.jni.{OrcPushFilterBuilder, ParquetPushFilterBuilder}
 import io.substrait.proto.NamedStruct
@@ -173,8 +171,7 @@ case class OmniHiveTableScanExecTransformer(
           readDataSchema)
         .fold(
           OmniTextOptionsAdapter.validationFailureProperties,
-          _.toProperties +
-            (OmniTextOptionsAdapter.SessionTimezoneKey -> TimeZone.getDefault.getID))
+          _.toProperties)
     }
 
     // Preserve the existing property mapping for all other formats and SerDes. Unsupported Text

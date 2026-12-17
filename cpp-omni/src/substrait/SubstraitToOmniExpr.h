@@ -21,6 +21,7 @@
 #include "SubstraitParser.h"
 #include "expression/expressions.h"
 #include "plannode/planNode.h"
+#include "util/config/QueryConfig.h"
 #include "util/type_util.h"
 
 namespace omniruntime {

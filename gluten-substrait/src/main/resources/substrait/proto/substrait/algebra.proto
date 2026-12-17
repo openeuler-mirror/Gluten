@@ -170,6 +170,8 @@ message ReadRel {
         bool ignore_trailing_whitespace = 20;
         string comment = 21;
         bool last_column_takes_rest = 22;
+        string lazy_simple_separators = 23;
+        bool lazy_simple_binary_extended_whitespace = 24;
       }
       message JsonReadOptions {
         uint64 max_block_size = 1;
