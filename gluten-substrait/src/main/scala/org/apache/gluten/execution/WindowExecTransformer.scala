@@ -121,7 +121,7 @@ case class WindowExecTransformer(
     val partitionsExpressions = partitionSpec
       .map(
         ExpressionConverter
-          .replaceWithExpressionTransformer(_, attributeSeq = child.output)
+          .replaceWithOrderingKeyTransformer(_, attributeSeq = child.output)
           .doTransform(args))
       .asJava
 

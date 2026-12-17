@@ -40,6 +40,14 @@ trait Transformable {
 
 object ExpressionConverter extends SQLConfHelper with Logging {
 
+  def replaceWithOrderingKeyTransformer(
+      key: Expression,
+      attributeSeq: Seq[Attribute]): ExpressionTransformer = {
+    val rewritten =
+      BackendsApiManager.getTransformerApiInstance.rewriteOrderingKey(key, attributeSeq)
+    replaceWithExpressionTransformer(rewritten, attributeSeq)
+  }
+
   def replaceWithExpressionTransformer(
       exprs: Seq[Expression],
       attributeSeq: Seq[Attribute]): Seq[ExpressionTransformer] = {

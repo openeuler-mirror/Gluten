@@ -16,6 +16,13 @@ namespace omniruntime {
 namespace {
 const char *ExtractFileName(const char *file) { return strrchr(file, '/') ? strrchr(file, '/') + 1 : file; }
 
+bool IsUnsupportedArrayTransformKey(const Expr &expression)
+{
+    const auto *function = dynamic_cast<const FuncExpr *>(&expression);
+    // Key projections use supportVectorized() at runtime. Codegen cannot produce a dynamic array.
+    return function != nullptr && function->funcName == "transform" && !function->supportVectorized();
+}
+
 std::string ExtractReasonFromOmniException(const char *what)
 {
     if (what == nullptr) {
@@ -783,11 +790,11 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::WindowGroupLimitR
     for (const auto& expr : partitionExprs) {
         auto expression = exprConverter_->ToOmniExpr(expr, rowType);
         auto fieldExpr = ExtractFieldExprFromPartitionOrSortKey(expression);
-        if (fieldExpr == nullptr) {
-            LOG_VALIDATION_MSG("Only field is supported for partition key in WindowGroupLimit Operator!");
-        } else {
-            partitionExpressions.emplace_back(fieldExpr);
+        if (fieldExpr == nullptr && IsUnsupportedArrayTransformKey(*expression)) {
+            LOG_VALIDATION_MSG("WindowGroupLimit cannot project an array transform partition key.");
+            return false;
         }
+        partitionExpressions.emplace_back(fieldExpr != nullptr ? fieldExpr : expression);
     }
 
     // Try to compile the expressions. If there is any unregistred funciton or
@@ -949,6 +956,10 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::SortRel &sortRel)
 
         if (sort.has_expr()) {
             auto expression = exprConverter_->ToOmniExpr(sort.expr(), rowType);
+            if (IsUnsupportedArrayTransformKey(*expression)) {
+                LOG_VALIDATION_MSG("Sort cannot project an array transform key.");
+                return false;
+            }
             ExprVerifier ev;
             if (!ev.VisitExpr(*expression)) {
                 LOG_VALIDATION_MSG("Sort expression verification failed.");

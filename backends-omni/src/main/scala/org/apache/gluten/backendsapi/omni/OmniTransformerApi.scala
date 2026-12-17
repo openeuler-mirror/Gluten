@@ -27,6 +27,7 @@ import org.apache.gluten.vectorized.OmniPlanEvaluatorJniWrapper
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, Literal}
+import org.apache.spark.sql.catalyst.optimizer.OmniFloatingPointArrayKey
 import org.apache.spark.sql.connector.read.InputPartition
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, PartitionDirectory}
 import org.apache.spark.sql.sources.DataSourceRegister
@@ -48,6 +49,9 @@ import com.google.protobuf
 import com.google.protobuf.{Any, Message, StringValue}
 
 class OmniTransformerApi extends TransformerApi with Logging {
+
+  override def rewriteOrderingKey(key: Expression, input: Seq[Attribute]): Expression =
+    OmniFloatingPointArrayKey.rewrite(key, input)
 
   override def ansiIntervalTypeNode(dataType: DataType, nullable: Boolean): Option[TypeNode] =
     Some(OmniIntervalTypeSupport.typeNode(dataType, nullable))

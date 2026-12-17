@@ -26,6 +26,7 @@ import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.plan.PlanNode
 import org.apache.gluten.substrait.rel.LocalFilesNode.ReadFileFormat
 import org.apache.gluten.substrait.rel.{LocalFilesBuilder, LocalFilesNode, SplitInfo}
+import org.apache.gluten.substrait.`type`.TypeNode
 import org.apache.gluten.utils._
 import org.apache.gluten.vectorized.{ColumnarBatchInIterator, OmniColumnarBatchInIterator, OmniColumnarBatchOutIterator, OmniNativePlanEvaluator, VectorTransferUtils}
 import org.apache.spark.internal.Logging
@@ -33,6 +34,7 @@ import org.apache.spark.softaffinity.SoftAffinity
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils
 import org.apache.spark.sql.catalyst.util.{DateFormatter, TimestampFormatter}
 import org.apache.spark.sql.connector.read.InputPartition
+import org.apache.spark.sql.execution.InputFileBlockHolderProxy
 import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types._
@@ -47,6 +49,17 @@ import java.time.ZoneOffset
 import java.util.{UUID, ArrayList => JArrayList, HashMap => JHashMap, Map => JMap}
 import scala.collection.JavaConverters._
 import scala.util.Try
+
+private[omni] final class OmniGlutenPartition(
+    val partition: GlutenPartition,
+    val outputSchema: TypeNode)
+  extends BaseGlutenPartition {
+  override def index: Int = partition.index
+
+  override def plan: Array[Byte] = partition.plan
+
+  override def preferredLocations(): Array[String] = partition.preferredLocations()
+}
 
 class OmniIteratorApiImpl extends IteratorApi with Logging {
 
@@ -136,6 +149,8 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
       scans: Seq[BasicScanExecTransformer]): Seq[BaseGlutenPartition] = {
     // Only serialize plan once, save lots time when plan is complex.
     val planByteArray = wsCtx.root.toProtobuf.toByteArray
+    // The Substrait schema carries the interval family but omits Spark's start and end fields.
+    val outputSchema = wsCtx.root.getOutputSchema()
 
     splitInfos.zipWithIndex.map {
       case (splitInfos, index) =>
@@ -146,12 +161,13 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
               .map(scan => serializeLocalFiles(localFilesNode, scan))
               .getOrElse(localFilesNode.toProtobuf.toByteArray)
         }.toArray
-        GlutenPartition(
+        val partition = GlutenPartition(
           index,
           planByteArray,
           serializedSplits,
           splitInfos.flatMap(_.preferredLocations().asScala).toArray
         )
+        new OmniGlutenPartition(partition, outputSchema)
     }
   }
 
@@ -250,9 +266,18 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
       partitionIndex: Int,
       inputIterators: Seq[Iterator[ColumnarBatch]]): Iterator[ColumnarBatch] = {
 
-    assert(
-      inputPartition.isInstanceOf[GlutenPartition],
-      "Omni backend only accept GlutenPartition.")
+    val (partition, typeNodes) = inputPartition match {
+      case omni: OmniGlutenPartition =>
+        // The shared RDD sets file metadata for bare GlutenPartition instances.
+        InputFileBlockHolderProxy.set(omni.partition.files.mkString(","))
+        (omni.partition, omni.outputSchema)
+      case gluten: GlutenPartition =>
+        val schema =
+          io.substrait.proto.Plan.parseFrom(gluten.plan).getRelations(0).getRoot.getOutputSchema
+        (gluten, VectorTransferUtils.getStructNodeFromProto(schema))
+      case other =>
+        throw new IllegalArgumentException(s"Unsupported Omni input partition: ${other.getClass.getName}")
+    }
     val columnarNativeIterator =
       new JArrayList[ColumnarBatchInIterator](inputIterators.map {
         iter => new OmniColumnarBatchInIterator(BackendsApiManager.getBackendName, iter.asJava)
@@ -260,23 +285,16 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
 
     val transKernel = OmniNativePlanEvaluator.create(BackendsApiManager.getBackendName)
 
-    val splitInfoByteArray = inputPartition
-      .asInstanceOf[GlutenPartition]
-      .splitInfosByteArray
     val spillDirPath = SparkDirectoryUtil
       .get()
       .namespace("gluten-spill")
       .mkChildDirRoundRobin(UUID.randomUUID.toString)
       .getAbsolutePath
 
-    val outputSchemaStruct = io.substrait.proto.Plan.parseFrom(inputPartition
-      .asInstanceOf[GlutenPartition].plan).getRelations(0).getRoot.getOutputSchema
-    val typeNodes = VectorTransferUtils.getStructNodeFromProto(outputSchemaStruct)
-
     val resIter: OmniColumnarBatchOutIterator =
       transKernel.createKernelWithBatchIterator(
-        inputPartition.plan,
-        splitInfoByteArray,
+        partition.plan,
+        partition.splitInfosByteArray,
         columnarNativeIterator,
         partitionIndex,
         BackendsApiManager.getSparkPlanExecApiInstance.rewriteSpillPath(spillDirPath),
