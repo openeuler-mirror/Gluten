@@ -17,36 +17,6 @@
 
 set -e
 
-install_fmt() {
-  echo "Start build fmt.so"
-  local fmt_tag="10.1.1"
-  local fmt_repo="https://gitee.com/mirrors/fmt.git"
-  local open_source_dir="open_source"
-  local workspace="${CURRENT_DIR}"
-  local fmt_source_dir="${workspace}/${open_source_dir}/fmt"
-  local fmt_default_home="/usr/local"
-
-  if [ -n "$FMT_HOME" ] && [ -d "$FMT_HOME" ]; then
-    echo ">>>>> FMT_HOME=$FMT_HOME exists, skip fmt build process."
-  else
-    echo ">>>>> FMT_HOME not set, start to clone fmt-${fmt_tag} source code and build..."
-    rm -rf ${fmt_source_dir} && mkdir -p ${fmt_source_dir}
-    git clone --branch ${fmt_tag} --depth=1 ${fmt_repo} ${fmt_source_dir}
-    cd ${fmt_source_dir} && mkdir -p build && cd build
-    cmake .. \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DFMT_TEST=OFF \
-    -DFMT_DOC=OFF \
-    -DFMT_INSTALL=ON \
-    -DBUILD_SHARED_LIBS=ON
-    make -j$(nproc)
-    sudo make install
-    export FMT_HOME=${fmt_default_home}
-    echo ">>>>> Set FMT_HOME=$FMT_HOME automatically after fmt install."
-    cd "${CURRENT_DIR}/build"
-  fi
-}
-
 if [ -z "$OMNI_HOME" ]; then
   echo "OMNI_HOME is empty"
   OMNI_HOME=/opt
@@ -91,7 +61,6 @@ if [ $# != 0 ] ; then
   cmake .. $options -DBUILD_CPP_TESTS=ON
 else
   echo "-- Enable Release"
-  install_fmt
   cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_CPP_TESTS=OFF
 fi
 
