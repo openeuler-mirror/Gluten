@@ -17,61 +17,6 @@
 
 set -e
 
-install_fmt() {
-  echo "Start build fmt.so"
-  local fmt_tag="10.1.1"
-  local fmt_repo="https://gitee.com/mirrors/fmt.git"
-  local open_source_dir="open_source"
-  local workspace=$(readlink -f $(dirname "$BASH_SOURCE"))
-  local fmt_source_dir="${workspace}/${open_source_dir}/fmt"
-  local fmt_default_home="/usr/local"
-
-  if [ -n "$FMT_HOME" ] && [ -d "$FMT_HOME" ]; then
-    echo ">>>>> FMT_HOME=$FMT_HOME exists, skip fmt build process."
-  else
-    echo ">>>>> FMT_HOME not set, start to clone fmt-${fmt_tag} source code and build..."
-    rm -rf ${fmt_source_dir} && mkdir -p ${fmt_source_dir}
-    git clone --branch ${fmt_tag} --depth=1 ${fmt_repo} ${fmt_source_dir}
-    cd ${fmt_source_dir} && mkdir -p build && cd build
-    cmake .. \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DFMT_TEST=OFF \
-    -DFMT_DOC=OFF \
-    -DFMT_INSTALL=ON \
-    -DBUILD_SHARED_LIBS=ON
-    make -j$(nproc)
-    sudo make install
-    export FMT_HOME=${fmt_default_home}
-    echo ">>>>> Set FMT_HOME=$FMT_HOME automatically after fmt install."
-    cd ../../../../
-  fi
-}
-
-install_folly() {
-  echo "Start build folly"
-  local folly_tag="v2024.07.01.00"
-  local folly_repo="https://gitee.com/mirrors/folly.git"
-  local open_source_dir="open_source"
-  local workspace=$(readlink -f $(dirname "$BASH_SOURCE"))
-  local folly_source_dir="${workspace}/${open_source_dir}/folly"
-  local folly_default_home="/usr/local"
-
-  if [ -n "$FOLLY_HOME" ] && [ -d "$FOLLY_HOME" ]; then
-    echo ">>>>> FOLLY_HOME=$FOLLY_HOME exists, skip folly build process."
-  else
-    echo ">>>>> FOLLY_HOME not set, start to clone folly-${folly_tag} source code and build..."
-    rm -rf ${folly_source_dir} && mkdir -p ${folly_source_dir}
-    git clone --branch ${folly_tag} --depth=1 ${folly_repo} ${folly_source_dir}
-    cd ${folly_source_dir} && mkdir -p build && cd build
-    cmake .. -DBUILD_TESTS=OFF -DFOLLY_HAVE_INT128_T=ON
-    make -j$(nproc)
-    sudo make install
-    export FOLLY_HOME=${folly_default_home}
-    echo ">>>>> Set FOLLY_HOME=$FOLLY_HOME automatically after folly install."
-    cd ../../../../
-  fi
-}
-
 if [ -z "$OMNI_HOME" ]; then
   echo "OMNI_HOME is empty"
   OMNI_HOME=/opt
@@ -116,8 +61,6 @@ if [ $# != 0 ] ; then
   cmake .. $options -DBUILD_CPP_TESTS=ON
 else
   echo "-- Enable Release"
-  install_fmt
-  install_folly
   cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_CPP_TESTS=OFF
 fi
 
