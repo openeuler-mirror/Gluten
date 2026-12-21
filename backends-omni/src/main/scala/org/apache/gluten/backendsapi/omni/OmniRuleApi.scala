@@ -29,7 +29,7 @@ import org.apache.gluten.extension.columnar.transition.{InsertTransitions, Remov
 import org.apache.gluten.extension.columnar.validator.{Validator, Validators}
 import org.apache.gluten.extension.injector.{Injector, SparkInjector}
 import org.apache.gluten.extension.injector.GlutenInjector.{LegacyInjector, RasInjector}
-import org.apache.gluten.extension.{OmniHLLRewriteRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
+import org.apache.gluten.extension.{OmniHLLRewriteRule, OmniOffloadGenerate, OmniPartialGenerateRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
 import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject}
 import org.apache.gluten.extension.{AdaptiveHashAggregateRule, FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, MixedStorageFallbackGuard, OmniMixedStoragePrepRule, OmniRewriteCollectFuncRule, OmniRewriteJoin, PushDownFilterToOmniScan, RewriteAQEShuffleRead}
 import org.apache.gluten.sql.shims.SparkShimLoader
@@ -86,7 +86,7 @@ object OmniRuleApi {
 
     // Legacy: The legacy transform rule.
     val offloads =
-      Seq(OffloadOthers(), OffloadExchange(), OffloadJoin(), OffloadWrite()) ++
+      Seq(OmniOffloadGenerate, OffloadOthers(), OffloadExchange(), OffloadJoin(), OffloadWrite()) ++
         IcebergOffloadRegistry.offloads ++
         PaimonOffloadRegistry.offloads ++
         HudiOffloadRegistry.offloads ++
@@ -119,6 +119,7 @@ object OmniRuleApi {
     injector.injectPostTransform(_ => CombineProject())
 //    injector.injectPostTransform(c => FlushableHashAggregateRule.apply(c.session))
     injector.injectPostTransform(c => AdaptiveHashAggregateRule.apply(c.session))
+    injector.injectPostTransform(c => OmniPartialGenerateRule(c.outputsColumnar))
     injector.injectPostTransform(c => InsertTransitions.create(c.outputsColumnar, OmniBatch))
     injector.injectPostTransform(_ => RewriteTopNSort())
     injector.injectPostTransform(_ => CombineWindowSort())
