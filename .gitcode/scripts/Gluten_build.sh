@@ -94,7 +94,7 @@ function Gluten_compile(){
     install_arrow
     pushd ${WORKSPACE}/gluten
     chmod -R +x cpp-omni/build.sh && bash cpp-omni/build.sh
-    mvn clean package -Pbackends-omni -Pspark-3.5 -Phudi -Ppaimon -Pdelta -DskipTests -Piceberg -Pceleborn -Dspotless.check.skip=true -Dscalastyle.skip=true -Dcheckstyle.skip=true
+    mvn clean package -Pbackends-omni -Pspark-3.2 -Phudi -Ppaimon -Pdelta -DskipTests -Piceberg -Pceleborn -Dspotless.check.skip=true -Dscalastyle.skip=true -Dcheckstyle.skip=true
     popd
 }
 
