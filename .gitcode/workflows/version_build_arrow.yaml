@@ -1,0 +1,65 @@
+name: Gluten arrow Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      docker_img:
+        required: true
+        type: string
+        default: 'swr.cn-north-4.myhuaweicloud.com/cloud_boostkit/openeuler_22.03_lts_sp3:omnioperator_arm_02'
+      Gluten_branch:
+        required: true
+        type: string
+        default: 'omni_poc_1230'
+jobs:
+  JOB_Compile:
+    name: arrow Build
+    select: selected_by_default
+    runs-on: [self-hosted, os=euler, arch=arm64, type=version, flavor=large]
+    permissions:
+      repository: read
+      id-token: write
+    container:
+      image: ${{ inputs.docker_img }}
+    env:
+      Gluten_branch: ${{ inputs.Gluten_branch }}
+    steps:
+      - name: checkout_build_scripts
+        uses: checkout
+        with:
+          ref: ${{ inputs.Gluten_branch }}
+          path: gluten
+      - name: Configure GitHub proxy
+        run: git config --global url."https://gh-proxy.test.osinfra.cn/https://github.com/".insteadOf "https://github.com/"
+      - name: build
+        run: |-
+          export JAVA_HOME=/opt/buildtools/bisheng-jdk1.8.0_342
+          export JRE_HOME=/opt/buildtools/bisheng-jdk1.8.0_342/jre
+          export CLASSPATH=${JAVA_HOME}/lib:${JRE_HOME}/lib:$CLASSPATH
+          export MAVEN_HOME=/opt/buildtools/apache-maven-3.9.9
+          export PATH=${MAVEN_HOME}/bin:${JAVA_HOME}/bin:$JRE_HOME/bin:$PATH
+          export MAVEN_OPTS="${MAVEN_OPTS:-} -Dmaven.repo.local=/home/jenkins/agent/build_cache/.maven_cache"
+          bash gluten/dev/build_arrow.sh
+          pushd /home/jenkins/agent/build_cache/.maven_cache
+          zip -r arrow-15.0.0.zip ./*
+          popd
+      - name: upload native reader artifact
+        uses: upload-artifact
+        with:
+          name: Gluten/Compile_Rely/arrow-15.0.0.zip
+          path: /home/jenkins/agent/build_cache/.maven_cache/
+      - name: oidc-auth
+        uses: huaweicloud-oidc-auth
+        with:
+          audience: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          region: cn-north-4
+          agency_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:agency:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          provider_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:oidcProvider:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+      - name: upload gluten binary
+        id: upload_obs
+        uses: obs-upload
+        with:
+          endpoint: obs.cn-north-4.myhuaweicloud.com
+          bucket: boostkit-bigdata-public
+          artifact-path: /home/jenkins/agent/build_cache/.maven_cache/*.zip*
+          object-prefix: artifact/Gluten/Compile_Rely/
