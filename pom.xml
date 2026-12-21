@@ -825,7 +825,9 @@
       </modules>
       <properties>
         <backend_type>omni</backend_type>
-        <omniruntime.version>2.2.0</omniruntime.version>
+        <!-- Maven 在解析 pom 时读不到 build.ini。命令行 -Domniruntime.version 或环境变量可覆盖。
+             未覆盖时使用该默认值，必须与 build.ini 的 OmniOperatorJIT_Version 一致。 -->
+        <omniruntime.version>2.3.0-beta0</omniruntime.version>
       </properties>
     </profile>
     <profile>

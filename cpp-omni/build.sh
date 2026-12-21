@@ -17,6 +17,18 @@
 
 set -e
 
+# 让后续如果有人在同一 shell 里跑 Maven，能拿到与 build.ini 相同的版本。
+_gluten_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ -z "${OMNI_RUNTIME_VERSION:-}" && -f "${_gluten_root}/build.ini" ]]; then
+  OMNI_RUNTIME_VERSION=$(awk '
+    /^\[.*\]/ { in_sec=($0 == "[build]") }
+    in_sec && match($0, "^[[:space:]]*OmniOperatorJIT_Version[[:space:]]*=[[:space:]]*(.*)", arr) {
+      gsub(/\r/, "", arr[1]); gsub(/[[:space:]]+$/, "", arr[1]); print arr[1]; exit
+    }
+  ' "${_gluten_root}/build.ini")
+  export OMNI_RUNTIME_VERSION
+fi
+
 if [ -z "$OMNI_HOME" ]; then
   echo "OMNI_HOME is empty"
   OMNI_HOME=/opt
