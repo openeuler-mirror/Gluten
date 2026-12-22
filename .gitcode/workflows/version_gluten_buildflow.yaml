@@ -29,6 +29,9 @@ stages:
           docker_img: ${{ env.docker_img_openeuler2203 }}
           module: openEuler22.03_JDK8
           Gluten_branch: ${{ inputs.Gluten_branch }}
+        secrets:
+          BOOSTKIT_OBS_OIDC_TRUST_Nightly: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          BOOSTKIT_OBS_IAM_ACCOUNT_Nightly: ${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}
   stage2:
     name: Gluten release
     select: selected_by_default
@@ -42,3 +45,6 @@ stages:
           jdk_version: '8'
           Gluten_branch: ${{ inputs.Gluten_branch }}
           componentVersion: ${{ inputs.componentVersion }}
+        secrets:
+          BOOSTKIT_OBS_OIDC_TRUST_Nightly: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          BOOSTKIT_OBS_IAM_ACCOUNT_Nightly: ${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}

@@ -18,6 +18,13 @@ on:
       componentVersion:
         required: true
         type: string
+    secrets:
+      BOOSTKIT_OBS_OIDC_TRUST_Nightly:
+        description: '华为云 OBS OIDC 身份提供商名称（Nightly）'
+        required: true
+      BOOSTKIT_OBS_IAM_ACCOUNT_Nightly:
+        description: '华为云 OBS IAM 账号 ID（Nightly）'
+        required: true
   workflow_dispatch:
     inputs:
       docker_img:
@@ -71,10 +78,10 @@ jobs:
       - name: oidc-auth
         uses: huaweicloud-oidc-auth
         with:
-          audience: boostkit_nightly_trust
+          audience: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
           region: cn-north-4
-          agency_urn: iam::ac0cbc538fb4420586273f8cd64df3e0:agency:boostkit_nightly_trust
-          provider_urn: iam::ac0cbc538fb4420586273f8cd64df3e0:oidcProvider:boostkit_nightly_trust
+          agency_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:agency:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          provider_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:oidcProvider:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
       - name: upload gluten binary
         id: upload_obs
         uses: obs-upload
