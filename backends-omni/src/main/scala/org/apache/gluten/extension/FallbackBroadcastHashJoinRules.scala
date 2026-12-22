@@ -27,8 +27,48 @@ import org.apache.spark.sql.execution.{ColumnarBroadcastExchangeExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike, ReusedExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
+import org.apache.spark.sql.types.StringType
 
 import scala.util.control.Breaks.{break, breakable}
+
+private object StringViewBroadcastHashJoinFallback {
+  private val stringKeyReason =
+    "Omni BroadcastHashJoin with string keys is disabled while StringView is enabled; " +
+      "BroadcastHashJoin StringView key lifecycle is not stable"
+  private val stringBuildPayloadReason =
+    "Omni BroadcastHashJoin with string build-side payload is disabled while StringView is " +
+      "enabled; BroadcastHashJoin StringView build-side lifecycle is not stable"
+  // String build-side PAYLOAD is supported by default. With broadcastKey disabled, the fallback
+  // rule materializes the broadcast boundary to VARCHAR; with it enabled, the proto vector serde
+  // preserves type 26 and native build-side ownership retains the backing bytes for the broadcast
+  // relation lifetime. Toggle broadcastPayload.enabled=false to restore the pre-fix blanket
+  // fallback (used to A/B the perf effect).
+  //
+  // String join KEYS: gated by broadcastKey.enabled (default false, staged rollout -- see
+  // GlutenConfig.enableOmniStringViewBroadcastKey for the full reasoning). With this flag on the
+  // planner admits the complete type-26 broadcast path; when it is off this check keeps its
+  // original blanket behavior.
+  def validationFor(bhj: BroadcastHashJoinExec): Option[ValidationResult] = {
+    if (!GlutenConfig.get.enableOmniStringView) {
+      None
+    } else if ((bhj.leftKeys ++ bhj.rightKeys).exists(_.dataType == StringType) &&
+        !GlutenConfig.get.enableOmniStringViewBroadcastKey) {
+      Some(ValidationResult.failed(stringKeyReason))
+    } else if (!GlutenConfig.get.enableOmniStringViewBroadcastPayload) {
+      val buildOutput = bhj.buildSide match {
+        case BuildLeft => bhj.left.output
+        case BuildRight => bhj.right.output
+      }
+      if (buildOutput.exists(_.dataType == StringType)) {
+        Some(ValidationResult.failed(stringBuildPayloadReason))
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  }
+}
 
 // BroadcastHashJoinExec and it's child BroadcastExec will be cut into different QueryStages,
 // so the columnar rules will be applied to the two QueryStages separately, and they cannot
@@ -51,15 +91,15 @@ case class FallbackBroadcastHashJoinPrepQueryStage(session: SparkSession) extend
         maybeExchange match {
           case Some(exchange @ BroadcastExchangeExec(mode, child)) =>
             val isTransformable =
-              if (
-                !glutenConf.enableColumnarBroadcastExchange ||
-                !glutenConf.enableColumnarBroadcastJoin
-              ) {
-                ValidationResult.failed(
-                  "columnar broadcast exchange is disabled or " +
-                    "columnar broadcast join is disabled")
-              } else {
-                if (FallbackTags.nonEmpty(bhj) || FallbackTags.nonEmpty(exchange)) {
+              StringViewBroadcastHashJoinFallback.validationFor(bhj).getOrElse {
+                if (
+                  !glutenConf.enableColumnarBroadcastExchange ||
+                  !glutenConf.enableColumnarBroadcastJoin
+                ) {
+                  ValidationResult.failed(
+                    "columnar broadcast exchange is disabled or " +
+                      "columnar broadcast join is disabled")
+                } else if (FallbackTags.nonEmpty(bhj) || FallbackTags.nonEmpty(exchange)) {
                   ValidationResult.failed("broadcast join is already tagged as not transformable")
                 } else {
                   val bhjTransformer = BackendsApiManager.getSparkPlanExecApiInstance
@@ -170,27 +210,31 @@ case class FallbackBroadcastHashJoin(session: SparkSession) extends Rule[SparkPl
                   case BuildRight => bhj.right
                 }
 
-              if (!enableColumnarBroadcastJoin || FallbackTags.nonEmpty(bhj)) {
-                FallbackTags.add(
-                  bhj,
-                  "columnar BroadcastJoin is not enabled in BroadcastHashJoinExec")
-                preTagBroadcastExchangeFallback(bhj, buildSidePlan,
-                  ValidationResult.failed("columnar BroadcastJoin is not enabled"))
-              } else {
-                val isBhjTransformable: ValidationResult = {
-                  val transformer = BackendsApiManager.getSparkPlanExecApiInstance
-                    .genBroadcastHashJoinExecTransformer(
-                      bhj.leftKeys,
-                      bhj.rightKeys,
-                      bhj.joinType,
-                      bhj.buildSide,
-                      bhj.condition,
-                      bhj.left,
-                      bhj.right,
-                      isNullAwareAntiJoin = bhj.isNullAwareAntiJoin)
-                  transformer.doValidate()
-                }
-                preTagBroadcastExchangeFallback(bhj, buildSidePlan, isBhjTransformable)
+              StringViewBroadcastHashJoinFallback.validationFor(bhj) match {
+                case Some(reason) =>
+                  FallbackTags.add(bhj, reason)
+                  preTagBroadcastExchangeFallback(bhj, buildSidePlan, reason)
+                case None if !enableColumnarBroadcastJoin || FallbackTags.nonEmpty(bhj) =>
+                  FallbackTags.add(
+                    bhj,
+                    "columnar BroadcastJoin is not enabled in BroadcastHashJoinExec")
+                  preTagBroadcastExchangeFallback(bhj, buildSidePlan,
+                    ValidationResult.failed("columnar BroadcastJoin is not enabled"))
+                case None =>
+                  val isBhjTransformable: ValidationResult = {
+                    val transformer = BackendsApiManager.getSparkPlanExecApiInstance
+                      .genBroadcastHashJoinExecTransformer(
+                        bhj.leftKeys,
+                        bhj.rightKeys,
+                        bhj.joinType,
+                        bhj.buildSide,
+                        bhj.condition,
+                        bhj.left,
+                        bhj.right,
+                        isNullAwareAntiJoin = bhj.isNullAwareAntiJoin)
+                    transformer.doValidate()
+                  }
+                  preTagBroadcastExchangeFallback(bhj, buildSidePlan, isBhjTransformable)
               }
             case bnlj: BroadcastNestedLoopJoinExec => applyBNLJFallback(bnlj)
             case _ =>

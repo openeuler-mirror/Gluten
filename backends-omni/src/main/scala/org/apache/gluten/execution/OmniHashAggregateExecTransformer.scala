@@ -31,7 +31,20 @@ import org.apache.gluten.substrait.{AggregationParams, SubstraitContext}
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{
+  Attribute,
+  EqualNullSafe,
+  EqualTo,
+  Expression,
+  GreaterThan,
+  GreaterThanOrEqual,
+  LessThan,
+  LessThanOrEqual,
+  Literal,
+  NamedExpression,
+  StringViewLiteral,
+  StringViewToOmniVarcharCast
+}
 
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.expression.UDFResolver
@@ -80,13 +93,47 @@ abstract class HashAggregateExecTransformer(
       childrenNodeList: JList[ExpressionNode],
       aggregateMode: AggregateMode,
       aggregateNodeList: JList[AggregateFunctionNode],
+      originalInputAttributes: Seq[Attribute],
       regrOverrideName: Option[String] = None): Unit = {
+    // MIN/MAX/FIRST/LAST have dedicated native factories where both the input and scalar result are
+    // OMNI_STRING_VIEW. Spark's AggregateFunction dataType does not carry physical metadata, so
+    // derive the return variation from the marked input Attribute instead of serializing StringType
+    // as VARCHAR. COLLECT_* accepts SV input but returns array<VARCHAR>, and is intentionally absent.
+    def scalarStringViewAggregate: Boolean = {
+      val nativeScalarFactory = aggregateFunction match {
+        case _: Min | _: Max | _: First | _: Last => true
+        case _ => false
+      }
+      nativeScalarFactory && (aggregateFunction.children match {
+        case Seq(attribute: Attribute) =>
+          StringViewToOmniVarcharCast.isPhysicalStringView(attribute) ||
+            originalInputAttributes.exists { input =>
+              input.exprId == attribute.exprId &&
+                StringViewToOmniVarcharCast.isPhysicalStringView(input)
+            }
+        case _ => false
+      })
+    }
+
+    def aggregateResultType: TypeNode =
+      if (scalarStringViewAggregate) {
+        TypeBuilder.makeOmniStringView(aggregateFunction.nullable)
+      } else {
+        ConverterUtils.getTypeNode(aggregateFunction.dataType, aggregateFunction.nullable)
+      }
+
     def addFunctionNodeWithAggFunctionInputAggBuf(): Unit = {
       val aggFunctionInputAggBufferAttributeFTuple = aggregateFunction.inputAggBufferAttributes
         .map {
           expr =>
             validDataType(expr.dataType)
-            (ConverterUtils.getTypeNode(expr.dataType, expr.nullable), expr.name)
+            (
+              if (scalarStringViewAggregate && expr.dataType == StringType) {
+                TypeBuilder.makeOmniStringView(expr.nullable)
+              } else {
+                ConverterUtils.getTypeNode(expr.dataType, expr.nullable)
+              },
+              expr.name)
         }
         .foldLeft((new JArrayList[TypeNode](), new JArrayList[String]()))(
           (left, right) => {
@@ -134,7 +181,7 @@ abstract class HashAggregateExecTransformer(
             functionId,
             childrenNodeList,
             modeToKeyWord(aggregateMode),
-            ConverterUtils.getTypeNode(aggregateFunction.dataType, aggregateFunction.nullable)
+            aggregateResultType
           )
         )
       case other =>
@@ -325,6 +372,41 @@ abstract class HashAggregateExecTransformer(
       input: RelNode = null,
       validation: Boolean): RelNode = {
     val args = context.registeredFunction
+    val stringViewInputExprIds = originalInputAttributes.iterator
+      .filter(StringViewToOmniVarcharCast.isPhysicalStringView)
+      .map(_.exprId)
+      .toSet
+
+    def markStringViewComparisonLiterals(expression: Expression): Expression = {
+      def isStringView(e: Expression): Boolean = e match {
+        // AggregateFunction children may still reference the pre-rule Attribute object. Match by
+        // ExprId as well as metadata so preserving the AggregateFunction (and its buffer ExprIds)
+        // does not lose the physical StringView type when producing its Substrait arguments.
+        case a: Attribute =>
+          StringViewToOmniVarcharCast.isPhysicalStringView(a) ||
+            stringViewInputExprIds.contains(a.exprId)
+        case _ => false
+      }
+      def markLiteral(e: Expression): Expression = e match {
+        case lit: Literal if lit.dataType == StringType && lit.value != null =>
+          StringViewLiteral(lit)
+        case other => other
+      }
+      expression.transformUp {
+        case e @ EqualTo(l, r) if isStringView(l) => e.copy(right = markLiteral(r))
+        case e @ EqualTo(l, r) if isStringView(r) => e.copy(left = markLiteral(l))
+        case e @ EqualNullSafe(l, r) if isStringView(l) => e.copy(right = markLiteral(r))
+        case e @ EqualNullSafe(l, r) if isStringView(r) => e.copy(left = markLiteral(l))
+        case e @ LessThan(l, r) if isStringView(l) => e.copy(right = markLiteral(r))
+        case e @ LessThan(l, r) if isStringView(r) => e.copy(left = markLiteral(l))
+        case e @ LessThanOrEqual(l, r) if isStringView(l) => e.copy(right = markLiteral(r))
+        case e @ LessThanOrEqual(l, r) if isStringView(r) => e.copy(left = markLiteral(l))
+        case e @ GreaterThan(l, r) if isStringView(l) => e.copy(right = markLiteral(r))
+        case e @ GreaterThan(l, r) if isStringView(r) => e.copy(left = markLiteral(l))
+        case e @ GreaterThanOrEqual(l, r) if isStringView(l) => e.copy(right = markLiteral(r))
+        case e @ GreaterThanOrEqual(l, r) if isStringView(r) => e.copy(left = markLiteral(l))
+      }
+    }
     // Get the grouping nodes.
     // Use 'child.output' as based Seq[Attribute], the originalInputAttributes
     // may be different for each backend.
@@ -341,7 +423,8 @@ abstract class HashAggregateExecTransformer(
       aggExpr => {
         if (aggExpr.filter.isDefined) {
           val exprNode = ExpressionConverter
-            .replaceWithExpressionTransformer(aggExpr.filter.get, child.output)
+            .replaceWithExpressionTransformer(
+              markStringViewComparisonLiterals(aggExpr.filter.get), child.output)
             .doTransform(args)
           aggFilterList.add(exprNode)
         } else {
@@ -357,7 +440,8 @@ abstract class HashAggregateExecTransformer(
                 partialExprs.toList.map(
                   expr =>
                     ExpressionConverter
-                      .replaceWithExpressionTransformer(expr, originalInputAttributes)
+                      .replaceWithExpressionTransformer(
+                        markStringViewComparisonLiterals(expr), originalInputAttributes)
                       .doTransform(args))
               case _ =>
                 if (aggregateFunc.isInstanceOf[RegrReplacement]) {
@@ -366,13 +450,15 @@ abstract class HashAggregateExecTransformer(
                       aggregateFunc.children.head)
                   List(
                     ExpressionConverter
-                      .replaceWithExpressionTransformer(valueExpr, originalInputAttributes)
+                      .replaceWithExpressionTransformer(
+                        markStringViewComparisonLiterals(valueExpr), originalInputAttributes)
                       .doTransform(args))
                 } else {
                   aggregateFunc.children.toList.map(
                     expr =>
                       ExpressionConverter
-                        .replaceWithExpressionTransformer(expr, originalInputAttributes)
+                      .replaceWithExpressionTransformer(
+                        markStringViewComparisonLiterals(expr), originalInputAttributes)
                         .doTransform(args))
                 }
             }
@@ -392,6 +478,7 @@ abstract class HashAggregateExecTransformer(
           childrenNodes.asJava,
           aggExpr.mode,
           aggregateFunctionList,
+          originalInputAttributes,
           regrOverride.map { case (name, _) => name })
       })
 
@@ -412,7 +499,9 @@ abstract class HashAggregateExecTransformer(
     val enhancement = if (validation) {
       // Use a extension node to send the input types through Substrait plan for validation.
       val inputTypeNodeList = originalInputAttributes
-        .map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        // Validation must see the same physical type as execution. In particular, a marked
+        // StringType input is StringView (variation 21), not the default VARCHAR (variation 0).
+        .map(attr => ConverterUtils.getTypeNode(attr))
         .asJava
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         TypeBuilder.makeStruct(false, inputTypeNodeList).toProtobuf)

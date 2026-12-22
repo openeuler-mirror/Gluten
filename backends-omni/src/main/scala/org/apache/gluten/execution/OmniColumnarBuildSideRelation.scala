@@ -19,6 +19,7 @@ package org.apache.gluten.execution
 import nova.hetu.omniruntime.vector.VecBatch
 import nova.hetu.omniruntime.vector.serialize.VecBatchSerializerFactory
 import org.apache.gluten.expression.ConverterUtils
+import org.apache.gluten.backendsapi.omni.StringViewAudit
 import org.apache.gluten.vectorized.VectorTransferUtils
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.InternalRow
@@ -41,7 +42,9 @@ case class OmniColumnarBuildSideRelation(
     mode: BroadcastMode,
     output: Seq[Attribute],
     batches: Array[Array[Byte]],
-    broadcastCacheKey: String = "")
+    broadcastCacheKey: String = "",
+    auditToken: String = "",
+    auditExecutionId: String = "")
   extends BuildSideRelation {
 
   private def transformProjection: UnsafeProjection = {
@@ -86,11 +89,20 @@ case class OmniColumnarBuildSideRelation(
         // Reuse this iterator's task pool and preserve it in the batch's Java wrappers.
         val taskPoolAddress = currentTaskPoolAddress()
         val vecBatch = deserializer.deserialize(batches(batchId), taskPoolAddress)
-        val vecs = vecBatch.getVectors
-        val colBatch = VectorTransferUtils.vectorsToNativeColumnarBatch(
-          vecs, dataTypes, vecBatch.getRowCount, taskPoolAddress)
-        batchId += 1
-        colBatch
+        try {
+          if (org.apache.gluten.backendsapi.omni.StringViewAudit.enabled) {
+            org.apache.gluten.backendsapi.omni.StringViewAudit.checkBatch(
+              vecBatch.getNativeVectorBatch, "broadcast/read/" + broadcastCacheKey)
+          }
+          val colBatch = VectorTransferUtils.vectorsToNativeColumnarBatch(
+            vecBatch.getVectors, dataTypes, vecBatch.getRowCount, taskPoolAddress)
+          batchId += 1
+          colBatch
+        } catch {
+          case scala.util.control.NonFatal(error) =>
+            vecBatch.releaseAllVectors()
+            throw error
+        } finally vecBatch.close()
       }
     }
   }
@@ -106,6 +118,8 @@ case class OmniColumnarBuildSideRelation(
    * was called in Spark Driver, should manage resources carefully.
    */
   override def transform(key: Expression): Array[InternalRow] = {
+    StringViewAudit.withDriverBoundary(auditToken, auditExecutionId,
+      "broadcast/rows/" + broadcastCacheKey) { audit =>
     if (batches.length == 0) {
       Iterator.empty.toArray
     } else {
@@ -120,6 +134,7 @@ case class OmniColumnarBuildSideRelation(
           var vecBatch: VecBatch = null
           try {
             vecBatch = deserializer.deserialize(input)
+            audit.check(vecBatch.getNativeVectorBatch)
             val columnarBatch = VectorTransferUtils.vectorsToNativeColumnarBatch(
               vecBatch.getVectors,
               dataTypes,
@@ -142,6 +157,7 @@ case class OmniColumnarBuildSideRelation(
           }
       }
       retRows.toArray
+    }
     }
   }
 }

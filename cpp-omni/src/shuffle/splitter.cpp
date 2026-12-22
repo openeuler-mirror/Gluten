@@ -567,19 +567,244 @@ void HandleNull(VCBatchInfo &vcbInfo, bool isNull) {
     }
 }
 
+bool Splitter::CanRetainStringViewSource(BaseVector *vector, uint64_t &retainedOverhead) const
+{
+    retainedOverhead = 0;
+    if (!retain_string_view_source_ || vector->GetEncoding() != OMNI_FLAT) {
+        return false;
+    }
+    auto *stringViewVector = reinterpret_cast<Vector<StringView> *>(vector);
+    const int32_t numRows = vector->GetSize();
+    const auto stringBuffer = stringViewVector->GetStringBuffer();
+    const uintptr_t bufferBegin = stringBuffer == nullptr ? 0 : reinterpret_cast<uintptr_t>(stringBuffer->Data());
+    const uintptr_t bufferEnd = stringBuffer == nullptr ? 0 : bufferBegin + stringBuffer->Size();
+    const bool hasNull = vector->HasNull();
+    uint64_t nonInlineBytes = 0;
+    for (int32_t row = 0; row < numRows; ++row) {
+        if (hasNull && vector->IsNull(row)) {
+            continue;
+        }
+        const StringView &value = stringViewVector->GetValueRef(row);
+        if (value.isInline()) {
+            continue;
+        }
+        // Only payload owned by (or shared through) this vector's string buffer stays valid while
+        // the vector is retained; a SetNoCopy view into foreign storage must take the copy path.
+        const uintptr_t address = reinterpret_cast<uintptr_t>(value.data());
+        if (address < bufferBegin || address + value.size() > bufferEnd) {
+            return false;
+        }
+        nonInlineBytes += value.size();
+    }
+    const uint64_t bufferBytes = stringBuffer == nullptr ? 0 : stringBuffer->Capacity();
+    if (bufferBytes > retain_max_buffer_to_payload_ratio_ * nonInlineBytes + retain_slack_bytes_) {
+        return false;
+    }
+    // Unused buffer capacity plus the 16-byte descriptor array (which also holds inline payloads)
+    // stay alive with the vector; per-row lengths are accounted when the rows are split.
+    retainedOverhead = (bufferBytes > nonInlineBytes ? bufferBytes - nonInlineBytes : 0) +
+        static_cast<uint64_t>(numRows) * sizeof(StringView);
+    return true;
+}
+
+template<bool hasNull>
+void Splitter::SplitRetainedStringViewRows(BaseVector *stringViewVector, const StringView *flatValues, int col_schema)
+{
+    for (auto &pid : partition_used_) {
+        auto &vc_partition_array = vc_partition_array_buffers_[pid];
+        auto pos = partition_row_offset_base_[pid];
+        auto end = partition_row_offset_base_[pid + 1];
+        for (; pos < end; ++pos) {
+            auto rowId = row_offset_row_id_[pos];
+            const bool is_null = hasNull && stringViewVector->IsNull(rowId);
+            uint8_t *dst = nullptr;
+            uint32_t str_len = 0;
+            if (!is_null) {
+                const StringView &value = flatValues[rowId];
+                str_len = static_cast<uint32_t>(value.size());
+                dst = reinterpret_cast<uint8_t *>(const_cast<char *>(value.data()));
+            }
+            cached_vectorbatch_size_ += str_len;
+            if ((vc_partition_array[col_schema].size() != 0) &&
+                (vc_partition_array[col_schema].back().getVcList().size() < options_.spill_batch_row_num)) {
+                if constexpr (hasNull) {
+                    HandleNull(vc_partition_array[col_schema].back(), is_null);
+                }
+                vc_partition_array[col_schema].back().getVcList().emplace_back((uint64_t)dst, str_len, is_null);
+                vc_partition_array[col_schema].back().vcb_total_len += str_len;
+            } else {
+                VCBatchInfo svc(options_.spill_batch_row_num, options_.allocator);
+                svc.getVcList().emplace_back((uint64_t)dst, str_len, is_null);
+                svc.vcb_total_len += str_len;
+                if constexpr (hasNull) {
+                    HandleNull(svc, is_null);
+                }
+                vc_partition_array[col_schema].emplace_back(std::move(svc));
+            }
+        }
+    }
+}
+
+// StringView rows of one input vector are gathered into a single contiguous block in row order
+// (one allocation, sequential memcpy), and the partition loop records base + offset per row.
+// Copying row by row into each destination partition's arena instead costs one allocation and one
+// scattered memcpy per row; inline (<=12B) payloads live inside the descriptors and must be copied
+// too, because the source vector is released with its input batch.
+template<bool hasNull>
+void Splitter::SplitStringViewVector(BaseVector *stringViewVector, int col_schema) {
+    const int32_t num_rows = stringViewVector->GetSize();
+    const auto encoding = stringViewVector->GetEncoding();
+    uint8_t *base = nullptr;
+    bool constIsNull = false;
+    uint32_t constLen = 0;
+    if (encoding == OMNI_ENCODING_CONST) {
+        constIsNull = stringViewVector->HasNull() && stringViewVector->IsNull(0);
+        if (!constIsNull) {
+            const StringView &value = reinterpret_cast<ConstVector<StringView> *>(stringViewVector)->GetConstValueRef();
+            constLen = static_cast<uint32_t>(value.size());
+            base = string_view_payload_arena_->Allocate(constLen);
+            std::memcpy(base, value.data(), constLen);
+        }
+        cached_vectorbatch_size_ += num_rows * (sizeof(bool) + sizeof(int32_t));
+        cached_vectorbatch_size_ += constLen;
+    } else {
+        const StringView *flatValues = nullptr;
+        const StringView *dictValues = nullptr;
+        const int32_t *dictIds = nullptr;
+        if (encoding == OMNI_DICTIONARY) {
+            auto *dictionary = reinterpret_cast<Vector<DictionaryContainer<StringView>> *>(stringViewVector);
+            dictValues = UnsafeDictionaryVector::GetDictionary(dictionary);
+            dictIds = UnsafeDictionaryVector::GetIds(dictionary);
+            cached_vectorbatch_size_ += num_rows * (sizeof(bool) + sizeof(int32_t));
+        } else if (encoding == OMNI_FLAT) {
+            if (num_rows > 0) {
+                flatValues = &reinterpret_cast<Vector<StringView> *>(stringViewVector)->GetValueRef(0);
+            }
+            cached_vectorbatch_size_ += num_rows * (sizeof(bool) + sizeof(int32_t)) + sizeof(int32_t);
+            if (varcharVectorCache.find(stringViewVector) != varcharVectorCache.end()) {
+                // Retained source (see CanRetainStringViewSource): the vector stays alive until
+                // ReleaseVarcharVector, so each location points straight at the descriptor's
+                // payload -- the inline bytes inside the descriptor slot, or the non-inline bytes in
+                // the vector's own string buffer. Cache materialization then copies each value once.
+                SplitRetainedStringViewRows<hasNull>(stringViewVector, flatValues, col_schema);
+                return;
+            }
+        } else {
+            throw std::runtime_error(std::string("SplitStringViewVector: unsupported vector encoding ") +
+                std::to_string(static_cast<int>(encoding)));
+        }
+        auto valueAt = [flatValues, dictValues, dictIds](int32_t row) -> const StringView & {
+            return flatValues != nullptr ? flatValues[row] : dictValues[dictIds[row]];
+        };
+        // Pass 1: per-row offsets into the batch block (null rows contribute 0 bytes).
+        string_view_row_offsets_.resize(static_cast<size_t>(num_rows) + 1);
+        uint32_t *offsets = string_view_row_offsets_.data();
+        uint64_t total = 0;
+        for (int32_t row = 0; row < num_rows; ++row) {
+            offsets[row] = static_cast<uint32_t>(total);
+            if constexpr (hasNull) {
+                if (stringViewVector->IsNull(row)) {
+                    continue;
+                }
+            }
+            total += valueAt(row).size();
+        }
+        if (total > UINT32_MAX) {
+            throw std::runtime_error("SplitStringViewVector: batch payload exceeds 4GB");
+        }
+        offsets[num_rows] = static_cast<uint32_t>(total);
+        // Pass 2: one allocation, sequential copy.
+        base = string_view_payload_arena_->Allocate(static_cast<int64_t>(total));
+        for (int32_t row = 0; row < num_rows; ++row) {
+            const uint32_t len = offsets[row + 1] - offsets[row];
+            if (len != 0) {
+                std::memcpy(base + offsets[row], valueAt(row).data(), len);
+            }
+        }
+    }
+
+    const uint32_t *offsets = string_view_row_offsets_.data();
+    for (auto &pid : partition_used_) {
+        auto &vc_partition_array = vc_partition_array_buffers_[pid];
+        auto pos = partition_row_offset_base_[pid];
+        auto end = partition_row_offset_base_[pid + 1];
+        for (; pos < end; ++pos) {
+            auto rowId = row_offset_row_id_[pos];
+            bool is_null;
+            uint8_t *dst;
+            uint32_t str_len;
+            if (encoding == OMNI_ENCODING_CONST) {
+                is_null = constIsNull;
+                dst = constIsNull ? nullptr : base;
+                str_len = constLen;
+            } else {
+                is_null = hasNull && stringViewVector->IsNull(rowId);
+                str_len = offsets[rowId + 1] - offsets[rowId];
+                dst = is_null ? nullptr : base + offsets[rowId];
+                cached_vectorbatch_size_ += str_len;
+            }
+            if ((vc_partition_array[col_schema].size() != 0) &&
+                (vc_partition_array[col_schema].back().getVcList().size() < options_.spill_batch_row_num)) {
+                if constexpr (hasNull) {
+                    HandleNull(vc_partition_array[col_schema].back(), is_null);
+                }
+                vc_partition_array[col_schema].back().getVcList().emplace_back((uint64_t)dst, str_len, is_null);
+                vc_partition_array[col_schema].back().vcb_total_len += str_len;
+            } else {
+                VCBatchInfo svc(options_.spill_batch_row_num, options_.allocator);
+                svc.getVcList().emplace_back((uint64_t)dst, str_len, is_null);
+                svc.vcb_total_len += str_len;
+                if constexpr (hasNull) {
+                    HandleNull(svc, is_null);
+                }
+                vc_partition_array[col_schema].emplace_back(std::move(svc));
+            }
+        }
+    }
+}
+
 template<bool hasNull>
 void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
+    if (varcharVector->GetTypeId() == OMNI_STRING_VIEW) {
+        SplitStringViewVector<hasNull>(varcharVector, col_schema);
+        return;
+    }
     int32_t num_rows = varcharVector->GetSize();
     bool is_null = false;
+    const bool isStringView = varcharVector->GetTypeId() == OMNI_STRING_VIEW;
+    // VCLocation keeps a raw pointer until CacheVectorBatch gathers the values into Arrow
+    // buffers. A StringView vector owns a fixed-size backing arena even when the batch only
+    // has a few rows. Keeping those vectors in varcharVectorCache therefore makes a long
+    // shuffle retain one arena per input batch. Copy StringView payloads into the splitter's
+    // partition arena instead: the source vector can be released with this input batch, while
+    // the copied bytes stay valid until the next CacheVectorBatch for that partition.
+    auto retainStringView = [this, isStringView](uint32_t pid, uint8_t *src, uint32_t len) {
+        if (!isStringView || len == 0) {
+            return src;
+        }
+        auto *owned = partition_arena_[pid].Allocate(len);
+        std::memcpy(owned, src, len);
+        return owned;
+    };
     if (varcharVector->GetEncoding() == OMNI_ENCODING_CONST) {
-        auto constVec = reinterpret_cast<ConstVector<std::string_view> *>(varcharVector);
-        bool constIsNull = constVec->HasNull() && constVec->IsNull(0);
+        const bool constIsStringView = isStringView;
+        auto constVec = constIsStringView ? nullptr
+            : reinterpret_cast<ConstVector<std::string_view> *>(varcharVector);
+        auto constStringViewVec = constIsStringView
+            ? reinterpret_cast<ConstVector<StringView> *>(varcharVector) : nullptr;
+        bool constIsNull = varcharVector->HasNull() && varcharVector->IsNull(0);
         uint8_t *constDst = nullptr;
         uint32_t constStrLen = 0;
         if (!constIsNull) {
-            std::string_view constValue = constVec->GetConstValue();
-            constDst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(constValue.data()));
-            constStrLen = static_cast<uint32_t>(constValue.length());
+            if (constIsStringView) {
+                const StringView& constValue = constStringViewVec->GetConstValueRef();
+                constDst = reinterpret_cast<uint8_t *>(const_cast<char *>(constValue.data()));
+                constStrLen = static_cast<uint32_t>(constValue.size());
+            } else {
+                std::string_view constValue = constVec->GetConstValue();
+                constDst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(constValue.data()));
+                constStrLen = static_cast<uint32_t>(constValue.length());
+            }
         }
         cached_vectorbatch_size_ += num_rows * (sizeof(bool) + sizeof(int32_t));
         cached_vectorbatch_size_ += constStrLen;
@@ -587,6 +812,7 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
             auto pos = partition_row_offset_base_[pid];
             auto end = partition_row_offset_base_[pid + 1];
             for (; pos < end; ++pos) {
+                auto *retainedDst = retainStringView(pid, constDst, constStrLen);
                 if ((vc_partition_array_buffers_[pid][col_schema].size() != 0) &&
                     (vc_partition_array_buffers_[pid][col_schema].back().getVcList().size() <
                         options_.spill_batch_row_num)) {
@@ -594,11 +820,11 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
                         HandleNull(vc_partition_array_buffers_[pid][col_schema].back(), constIsNull);
                     }
                     vc_partition_array_buffers_[pid][col_schema].back().getVcList().emplace_back(
-                        (uint64_t)constDst, constStrLen, constIsNull);
+                        (uint64_t)retainedDst, constStrLen, constIsNull);
                     vc_partition_array_buffers_[pid][col_schema].back().vcb_total_len += constStrLen;
                 } else {
                     VCBatchInfo svc(options_.spill_batch_row_num, options_.allocator);
-                    svc.getVcList().emplace_back((uint64_t)constDst, constStrLen, constIsNull);
+                    svc.getVcList().emplace_back((uint64_t)retainedDst, constStrLen, constIsNull);
                     svc.vcb_total_len += constStrLen;
                     if constexpr (hasNull) {
                         HandleNull(svc, constIsNull);
@@ -609,8 +835,16 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
         }
         return;
     } else if (varcharVector->GetEncoding() == OMNI_DICTIONARY) {
-        auto vc = reinterpret_cast<Vector<DictionaryContainer<std::string_view, LargeStringContainer>> *>(
-                varcharVector);
+
+        const bool dictionaryIsStringView = isStringView;
+        auto vc = dictionaryIsStringView ? nullptr
+            : reinterpret_cast<Vector<DictionaryContainer<std::string_view, LargeStringContainer>> *>(varcharVector);
+        auto stringViewDictionary = dictionaryIsStringView
+            ? reinterpret_cast<Vector<DictionaryContainer<StringView>> *>(varcharVector) : nullptr;
+        auto stringViewDictionaryIds = dictionaryIsStringView
+            ? UnsafeDictionaryVector::GetIds(stringViewDictionary) : nullptr;
+        auto stringViewDictionaryValues = dictionaryIsStringView
+            ? UnsafeDictionaryVector::GetDictionary(stringViewDictionary) : nullptr;
 	    cached_vectorbatch_size_ += num_rows * (sizeof(bool) + sizeof(int32_t));
         for (auto &pid: partition_used_) {
             uint8_t *dst = nullptr;
@@ -620,20 +854,35 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
             auto end = partition_row_offset_base_[pid + 1];
             for (; pos < end; ++pos, ++index) {
                 auto rowId = row_offset_row_id_[pos];
+                dst = nullptr;
+                str_len = 0;
                 if constexpr (hasNull) {
-                    if (!vc->IsNull(rowId)) {
+                    if (!varcharVector->IsNull(rowId)) {
+                        if (dictionaryIsStringView) {
+                            const StringView& value = stringViewDictionaryValues[stringViewDictionaryIds[rowId]];
+                            dst = reinterpret_cast<uint8_t *>(const_cast<char *>(value.data()));
+                            str_len = static_cast<uint32_t>(value.size());
+                        } else {
+                            std::string_view value = vc->GetValue(rowId);
+                            dst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(value.data()));
+                            str_len = static_cast<uint32_t>(value.length());
+                        }
+                    }
+                } else {
+                    if (dictionaryIsStringView) {
+                        const StringView& value = stringViewDictionaryValues[stringViewDictionaryIds[rowId]];
+                        dst = reinterpret_cast<uint8_t *>(const_cast<char *>(value.data()));
+                        str_len = static_cast<uint32_t>(value.size());
+                    } else {
                         std::string_view value = vc->GetValue(rowId);
                         dst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(value.data()));
                         str_len = static_cast<uint32_t>(value.length());
                     }
-                } else {
-                    std::string_view value = vc->GetValue(rowId);
-                    dst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(value.data()));
-                    str_len = static_cast<uint32_t>(value.length());
                 }
                 if constexpr (hasNull) {
-                    is_null = vc->IsNull(rowId);
+                    is_null = varcharVector->IsNull(rowId);
                 }
+                dst = retainStringView(pid, dst, str_len);
                 cached_vectorbatch_size_ += str_len; // 累计变长部分cache数据
                 if ((vc_partition_array_buffers_[pid][col_schema].size() != 0) &&
                     (vc_partition_array_buffers_[pid][col_schema].back().getVcList().size() <
@@ -655,7 +904,10 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
             }
         }
     } else if (varcharVector->GetEncoding() == OMNI_FLAT) {
-        auto vc = reinterpret_cast<Vector<LargeStringContainer<std::string_view>> *>(varcharVector);
+        const bool flatIsStringView = isStringView;
+        auto vc = flatIsStringView ? nullptr
+            : reinterpret_cast<Vector<LargeStringContainer<std::string_view>> *>(varcharVector);
+        auto stringViewVec = flatIsStringView ? reinterpret_cast<Vector<StringView> *>(varcharVector) : nullptr;
         cached_vectorbatch_size_ += num_rows * (sizeof(bool) + sizeof(int32_t)) + sizeof(int32_t);
         for (auto &pid: partition_used_) {
             auto &vc_partition_array = vc_partition_array_buffers_[pid];
@@ -666,20 +918,35 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
             auto end = partition_row_offset_base_[pid + 1];
             for (; pos < end; ++pos, ++index) {
                 auto rowId = row_offset_row_id_[pos];
+                dst = nullptr;
+                str_len = 0;
                 if constexpr (hasNull) {
-                    if (!vc->IsNull(rowId)) {
+                    if (!varcharVector->IsNull(rowId)) {
+                        if (flatIsStringView) {
+                            const StringView& value = stringViewVec->GetValueRef(rowId);
+                            dst = reinterpret_cast<uint8_t *>(const_cast<char *>(value.data()));
+                            str_len = static_cast<uint32_t>(value.size());
+                        } else {
+                            std::string_view value = vc->GetValue(rowId);
+                            dst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(value.data()));
+                            str_len = static_cast<uint32_t>(value.length());
+                        }
+                    }
+                } else {
+                    if (flatIsStringView) {
+                        const StringView& value = stringViewVec->GetValueRef(rowId);
+                        dst = reinterpret_cast<uint8_t *>(const_cast<char *>(value.data()));
+                        str_len = static_cast<uint32_t>(value.size());
+                    } else {
                         std::string_view value = vc->GetValue(rowId);
                         dst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(value.data()));
                         str_len = static_cast<uint32_t>(value.length());
                     }
-                } else {
-                    std::string_view value = vc->GetValue(rowId);
-                    dst = reinterpret_cast<uint8_t *>(reinterpret_cast<int64_t>(value.data()));
-                    str_len = static_cast<uint32_t>(value.length());
                 }
                 if constexpr (hasNull) {
-                    is_null = vc->IsNull(rowId);
+                    is_null = varcharVector->IsNull(rowId);
                 }
+                dst = retainStringView(pid, dst, str_len);
                 cached_vectorbatch_size_ += str_len; // 累计变长部分cache数据
                 if ((vc_partition_array[col_schema].size() != 0) &&
                     (vc_partition_array[col_schema].back().getVcList().size() <
@@ -765,6 +1032,7 @@ void ComplexColumnAccumulator::Init(const DataTypePtr& dataType, int32_t bufferS
         case OMNI_DECIMAL64: kind = Kind::FIXED; fixedElemSize = 8; break;
         case OMNI_DECIMAL128: kind = Kind::FIXED; fixedElemSize = 16; break;
         case OMNI_VARCHAR:
+        case OMNI_STRING_VIEW:
         case OMNI_CHAR:
         case OMNI_VARBINARY: kind = Kind::VARLEN; break;
         case OMNI_ARRAY:     kind = Kind::LIST; break;
@@ -1187,16 +1455,29 @@ void Splitter::AppendStringToArrow(BaseVector *vector, std::vector<uint32_t> row
     Vector<LargeStringContainer<std::string_view>> *stringVec = nullptr;
     bool constIsNull = false;
     std::string_view constValue;
+    // StringView has an inline/out-of-line element layout rather than the LargeStringContainer
+    // offsets layout used by VARCHAR, so its values are read through the StringView vector types.
+    const bool isStringView = vector->GetTypeId() == OMNI_STRING_VIEW;
+    Vector<DictionaryContainer<StringView>> *stringViewDictVec = nullptr;
+    Vector<StringView> *stringViewVec = nullptr;
     if (encoding == OMNI_ENCODING_CONST) {
         constVec = reinterpret_cast<ConstVector<std::string_view> *>(vector);
         constIsNull = constVec->HasNull() && constVec->IsNull(0);
         if (!constIsNull) {
-            constValue = constVec->GetConstValue();
+            if (isStringView) {
+                const StringView &value = reinterpret_cast<ConstVector<StringView> *>(vector)->GetConstValueRef();
+                constValue = std::string_view(value.data(), value.size());
+            } else
+            {
+                constValue = constVec->GetConstValue();
+            }
         }
     } else if (encoding == OMNI_DICTIONARY) {
         dictVec = reinterpret_cast<Vector<DictionaryContainer<std::string_view, LargeStringContainer>> *>(vector);
+        stringViewDictVec = reinterpret_cast<Vector<DictionaryContainer<StringView>> *>(vector);
     } else if (encoding == OMNI_FLAT) {
         stringVec = reinterpret_cast<Vector<LargeStringContainer<std::string_view>> *>(vector);
+        stringViewVec = reinterpret_cast<Vector<StringView> *>(vector);
     } else {
         throw std::runtime_error(
             std::string("AppendStringToArrow: unsupported vector encoding ") +
@@ -1208,18 +1489,33 @@ void Splitter::AppendStringToArrow(BaseVector *vector, std::vector<uint32_t> row
         auto rowId = row_ids[i];
         bool isNull = false;
         std::string_view sv;
+        // A dictionary StringView is returned by value; a short value lives inside this copy, which
+        // must stay alive until the memcpy below.
+        StringView dictStringView;
         if (encoding == OMNI_ENCODING_CONST) {
             isNull = constIsNull;
             sv = constValue;
         } else if (encoding == OMNI_DICTIONARY) {
             isNull = dictVec->IsNull(rowId);
             if (!isNull) {
-                sv = dictVec->GetValue(rowId);
+                if (isStringView) {
+                    dictStringView = stringViewDictVec->GetValue(rowId);
+                    sv = std::string_view(dictStringView.data(), dictStringView.size());
+                } else
+                {
+                    sv = dictVec->GetValue(rowId);
+                }
             }
         } else {
             isNull = stringVec->IsNull(rowId);
             if (!isNull) {
-                sv = stringVec->GetValue(rowId);
+                if (isStringView) {
+                    const StringView &value = stringViewVec->GetValueRef(rowId);
+                    sv = std::string_view(value.data(), value.size());
+                } else
+                {
+                    sv = stringVec->GetValue(rowId);
+                }
             }
         }
         if (isNull) {
@@ -1386,7 +1682,22 @@ int Splitter::SplitBinaryArray(VectorBatch& vb)
             case SHUFFLE_BINARY: {
                 auto col_vb = singlePartitionFlag ? col_schema : col_schema + 1;
                 auto *varcharVector = vb.Get(col_vb);
-                varcharVectorCache.insert(varcharVector);
+                // Varchar locations reference their source buffers until cache materialization.
+                // StringView payloads are copied into string_view_payload_arena_ by
+                // SplitStringViewVector, so retaining the whole source vector would keep one
+                // backing arena per batch alive.
+                if (varcharVector->GetTypeId() == OMNI_STRING_VIEW) {
+                    uint64_t retainedOverhead = 0;
+                    if (CanRetainStringViewSource(varcharVector, retainedOverhead)) {
+                        // SplitStringViewVector sees the vector in the cache and records direct
+                        // source pointers instead of copying into string_view_payload_arena_.
+                        varcharVectorCache.insert(varcharVector);
+                        cached_vectorbatch_size_ += retainedOverhead;
+                    }
+                } else
+                {
+                    varcharVectorCache.insert(varcharVector);
+                }
                 if (varcharVector->HasNull()) {
                     this->template SplitBinaryVector<true>(varcharVector, col_schema);
                 } else {
@@ -1820,6 +2131,11 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                     }
                 }
             }
+            // StringView payloads were copied into this partition arena before their source
+            // vectors were released. CacheVectorBatch has now materialized every VCLocation
+            // into Arrow buffers, so reclaim those transient copies before accepting the next
+            // input batch.
+            partition_arena_[partition_id].Reset();
         }
 
         partition_buffer_idx_base_[partition_id] = 0;
@@ -1960,6 +2276,10 @@ void Splitter::ToSplitterTypeId(int num_cols)
                 CastOmniToShuffleType(OMNI_VARCHAR, SHUFFLE_BINARY);
                 break;
             }
+            case OMNI_STRING_VIEW: {
+                CastOmniToShuffleType(OMNI_STRING_VIEW, SHUFFLE_BINARY);
+                break;
+            }
             case OMNI_ARRAY: {
                 CastOmniToShuffleType(OMNI_ARRAY, SHUFFLE_ARRAY);
                 break;
@@ -1972,7 +2292,9 @@ void Splitter::ToSplitterTypeId(int num_cols)
                 CastOmniToShuffleType(OMNI_ROW, SHUFFLE_ROW);
                 break;
             }
-            default: throw std::runtime_error("Unsupported DataTypeId: " + input_col_types.inputVecTypeIds[i]);
+            default:
+                throw std::runtime_error(
+                    "Unsupported DataTypeId: " + std::to_string(input_col_types.inputVecTypeIds[i]));
         }
     }
 }
@@ -2106,6 +2428,7 @@ int Splitter::Split_Init(){
         for (int32_t pid = 0; pid < num_partitions_; ++pid) {
             partition_arena_.emplace_back(/*minChunkSize=*/4096, boundAlloc);
         }
+        string_view_payload_arena_.emplace(/*minChunkSize=*/1 << 20, boundAlloc);
     }
     partition_row_batch.resize(num_partitions_);
     partition_row_batch_count.resize(num_partitions_);
@@ -2342,29 +2665,33 @@ int64_t Splitter::EstimateSplitReservation(VectorBatch& vb)
     return quantized < 0 ? std::numeric_limits<int64_t>::max() : quantized;
 }
 
-// Bytes the row shuffle holds outside the partition arenas once `incomingRows`
-// more rows are buffered: one pointer slot per reserved row and one RowInfo
-// allocation per buffered row. The capacity rule mirrors SplitByRow.
-int64_t Splitter::RowBookkeepingBytes(int32_t incomingRows) const
+uint64_t Splitter::RowSlotCapacity(int32_t pid, uint64_t incomingRows) const
+{
+    const auto &rows = partition_rows[pid];
+    const uint64_t needCapacity = rows.size() + incomingRows;
+    const uint64_t capacity = rows.capacity();
+    return capacity < needCapacity ? std::max<uint64_t>(capacity * expansion, needCapacity) : capacity;
+}
+
+// Bytes the row shuffle holds outside the partition arenas: one pointer slot per
+// reserved row and one RowInfo allocation per buffered row. With
+// `includeCurrentBatch`, counts the rows each partition gets from the current
+// batch (partition_id_cnt_cur_) as already buffered.
+int64_t Splitter::RowBookkeepingBytes(bool includeCurrentBatch) const
 {
     // operator new rounds a RowInfo up to the allocator's 16-byte size classes.
     constexpr uint64_t rowInfoAllocBytes = (sizeof(RowInfo) + 15) / 16 * 16;
-    const uint64_t incoming = incomingRows > 0 ? static_cast<uint64_t>(incomingRows) : 0;
     uint64_t slots = 0;
-    uint64_t rows = incoming;
-    for (const auto &partition : partition_rows) {
-        rows += partition.size();
-        uint64_t capacity = partition.capacity();
-        const uint64_t needCapacity = partition.size() + incoming;
-        if (capacity < needCapacity) {
-            capacity = std::max<uint64_t>(capacity * expansion, needCapacity);
-        }
-        slots += capacity;
+    uint64_t rows = 0;
+    for (size_t pid = 0; pid < partition_rows.size(); ++pid) {
+        const uint64_t incoming = includeCurrentBatch ? static_cast<uint64_t>(partition_id_cnt_cur_[pid]) : 0;
+        rows += partition_rows[pid].size() + incoming;
+        slots += RowSlotCapacity(static_cast<int32_t>(pid), incoming);
     }
     return static_cast<int64_t>(slots * sizeof(std::unique_ptr<RowInfo>) + rows * rowInfoAllocBytes);
 }
 
-void Splitter::ChargeRowBookkeeping(int32_t incomingRows)
+void Splitter::ChargeRowBookkeeping()
 {
     if (taskMemoryPool_ == nullptr) {
         return;
@@ -2372,7 +2699,7 @@ void Splitter::ChargeRowBookkeeping(int32_t incomingRows)
     // AddMemory can make Spark reclaim this writer; its spill frees the rows and
     // the pointer arrays and trims the charge, so size the charge again after it.
     for (int attempt = 0; attempt < 4; ++attempt) {
-        const int64_t delta = RowBookkeepingBytes(incomingRows) - row_bookkeeping_bytes_;
+        const int64_t delta = RowBookkeepingBytes(true) - row_bookkeeping_bytes_;
         if (delta <= 0) {
             return;
         }
@@ -2386,7 +2713,7 @@ void Splitter::TrimRowBookkeeping()
     if (taskMemoryPool_ == nullptr || row_bookkeeping_bytes_ <= 0) {
         return;
     }
-    const int64_t actual = RowBookkeepingBytes(0);
+    const int64_t actual = RowBookkeepingBytes(false);
     if (row_bookkeeping_bytes_ > actual) {
         taskMemoryPool_->SubMemory(row_bookkeeping_bytes_ - actual);
         row_bookkeeping_bytes_ = actual;
@@ -2428,17 +2755,14 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
     ReserveForSplit(*vecBatch, "Splitter::SplitByRow");
     // Charge the per-row bookkeeping this batch adds while the writer can still
     // be reclaimed: nothing of the batch is buffered yet, so a spill is safe.
-    ChargeRowBookkeeping(vecBatch->GetRowCount());
+    ChargeRowBookkeeping();
     NonReclaimableSection nonReclaimable(this);
     int32_t rowCount = vecBatch->GetRowCount();
     uint64_t batchRowBytes = 0;
     for (int pid = 0; pid < num_partitions_; ++pid) {
-        auto needCapacity = partition_rows[pid].size() + rowCount;
-        if (partition_rows[pid].capacity() < needCapacity) {
-            auto prepareCapacity = partition_rows[pid].capacity() * expansion;
-            auto newCapacity = prepareCapacity > needCapacity ? prepareCapacity : needCapacity;
-            partition_rows[pid].reserve(newCapacity);
-        }
+        // Reserve for the rows this partition receives, not for the whole batch:
+        // that would hold partitions x batch rows of mostly unused pointers.
+        partition_rows[pid].reserve(RowSlotCapacity(pid, static_cast<uint64_t>(partition_id_cnt_cur_[pid])));
     }
 
     if (singlePartitionFlag) {
@@ -3064,10 +3388,21 @@ uint64_t Splitter::reclaimableBytes() const
         // dictionary payload can be shared and constants may reference storage
         // outside the vector. Keep those encodings conservative instead of
         // type-punning them as flat vectors (which was both inaccurate and UB).
-        if (vector->GetEncoding() == OMNI_FLAT) {
-            auto *varcharVector = static_cast<Vector<LargeStringContainer<std::string_view>> *>(vector);
-            bytes = addReclaimable(bytes, UnsafeStringVector::GetCapacityInBytes(varcharVector));
+        if (vector->GetEncoding() != OMNI_FLAT) {
+            continue;
         }
+        // Retained StringView sources (CanRetainStringViewSource) live in this cache
+        // too. They are Vector<StringView>, not Vector<LargeStringContainer>: casting
+        // them read the string buffer's control block as a container and crashed
+        // in GetCapacityInBytes when Spark asked this writer to spill (q24b SF10000).
+        if (vector->GetTypeId() == OMNI_STRING_VIEW) {
+            auto *stringViewVector = static_cast<Vector<StringView> *>(vector);
+            const auto stringBuffer = stringViewVector->GetStringBuffer();
+            bytes = addReclaimable(bytes, stringBuffer == nullptr ? 0 : stringBuffer->Capacity());
+            continue;
+        }
+        auto *varcharVector = static_cast<Vector<LargeStringContainer<std::string_view>> *>(vector);
+        bytes = addReclaimable(bytes, UnsafeStringVector::GetCapacityInBytes(varcharVector));
     }
     // Memory spills are written to disk by a reclaim the raw buffers cannot serve.
     bytes = addReclaimable(bytes, memorySpillBytes);
@@ -3302,6 +3637,16 @@ Splitter::Splitter(InputDataTypes inputDataTypes, int32_t num_cols, int32_t num_
     arrow_pool_ = std::make_shared<OmniMemoryPoolAdapter>(options_.allocator);
     reclaim_spill_pool_ = std::make_shared<OmniMemoryPoolAdapter>(&unpooledAllocator_);
     partition_arrow_batch_.resize(num_partitions_);
+    if (const char *retainEnv = std::getenv("OMNI_SHUFFLE_SV_RETAIN_SOURCE")) {
+        retain_string_view_source_ = std::strcmp(retainEnv, "0") != 0;
+    }
+    // Calibration knobs for the retention gate (see CanRetainStringViewSource); defaults unchanged.
+    if (const char *ratioEnv = std::getenv("OMNI_SHUFFLE_SV_RETAIN_MAX_RATIO")) {
+        retain_max_buffer_to_payload_ratio_ = std::strtoull(ratioEnv, nullptr, 10);
+    }
+    if (const char *slackEnv = std::getenv("OMNI_SHUFFLE_SV_RETAIN_SLACK_BYTES")) {
+        retain_slack_bytes_ = std::strtoull(slackEnv, nullptr, 10);
+    }
 }
 
 Splitter::~Splitter()

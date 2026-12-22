@@ -26,17 +26,15 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 /**
  * Integration: with StringView on, a Sort keyed on a StringView column must NOT fall back to a
- * vanilla Spark SortExec. StringViewFallbackRule (pre-transform) materializes the SV key to Omni
- * VARCHAR (StringViewToOmniVarcharCast + physical-omni-varchar metadata), so the Sort validates
- * against Omni VARCHAR and stays offloaded as SortExecTransformer.
+ * vanilla Spark SortExec and must NOT insert a StringViewToOmniVarcharCast at the Sort boundary.
+ * The sort key stays physical StringView (variation 21) through SortExecTransformer into native
+ * StringViewColumnarSort.
  *
- * Uses a LocalRelation row source (not ORC) so the SV columns come from native R2C, since the ORC
- * reader does not produce StringView yet.
+ * Uses a LocalRelation row source (not ORC) so the SV columns come from native R2C.
  */
-// Re-enabled in P2B: StringViewFallbackRule.markSources marks LocalTableScanExec string outputs as
-// physical StringView (prefer-SV), so SV lights up end-to-end from the in-memory row source through
-// R2C. Sort (not SV-capable) gets a boundary cast to VARCHAR; the SV-on path must stay byte-identical
-// to the SV-off VARCHAR baseline.
+// StringViewFallbackRule.markSources marks LocalTableScanExec string outputs as physical StringView
+// (prefer-SV), so SV lights up end-to-end from the in-memory row source through R2C. Sort is now
+// SV-capable: the sort key stays StringView with no boundary cast; results must match the SV-off path.
 class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
 
   override protected def sparkConf: SparkConf = {
@@ -69,7 +67,7 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
     // scalastyle:on println
   }
 
-  test("StringView sort key materializes to VARCHAR and the sort offloads (no fallback)") {
+  test("StringView sort key stays native StringView and the sort offloads (no fallback cast)") {
     withSQLConf(
       "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled" -> "true",
       "spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression" -> "true",
@@ -98,12 +96,12 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
       printSubstraitPlans(plan, "simple")
 
       assert(
-        hasFallbackCast,
-        s"expected a StringViewToOmniVarcharCast materialize (so the key was StringView).\n$plan")
+        !hasFallbackCast,
+        s"Sort key must stay StringView; unexpected StringViewToOmniVarcharCast before Sort.\n$plan")
       assert(hasSortTransformer, s"Sort should offload to SortExecTransformer.\n$plan")
       assert(!hasSparkSort, s"Sort must NOT fall back to vanilla Spark SortExec.\n$plan")
 
-      // Full e2e: execute the query. This drives the native SV->Omni VARCHAR cast kernel + native Sort.
+      // Full e2e: execute the query. This drives native StringView Sort (no SV->VARCHAR cast).
       val rows = df.collect().map(_.getString(0)).toSeq
       // scalastyle:off println
       println(s"===RESULT-ROWS=== ${rows.mkString("[", ", ", "]")}")
@@ -113,7 +111,11 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
     }
   }
 
-  // Returns the StringView->Omni VARCHAR cast column names a node materializes (empty if none).
+  private def isFilterTransformer(plan: SparkPlan): Boolean = {
+    val name = plan.getClass.getSimpleName
+    name == "FilterExecTransformer" || name == "OmniFilterExecTransformer"
+  }
+
   private def castColumns(plan: SparkPlan): Seq[String] =
     plan.expressions.collect {
       case a: Alias if a.child.isInstanceOf[StringViewToOmniVarcharCast] => a.name
@@ -135,7 +137,7 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
   }
 
 
-  test("mixed plan: Filter consumes StringView, its SV column is projected away, only the Sort key is cast") {
+  test("mixed plan: Filter consumes StringView, projects s1 away, Sort key s2 stays StringView") {
     withSQLConf(
       "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled" -> "true",
       "spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression" -> "true",
@@ -145,11 +147,8 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
         "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation"
     ) {
       import testImplicits._
-      // s1 is consumed by a native Filter AS StringView, then PROJECTED AWAY before the Sort, so no
-      // uncast StringView column ever reaches OmniColumnarToRow (this is what sidesteps known-issue #38).
-      // s2 is the Sort key: StringView-unsupported => materialized to Omni VARCHAR right before the Sort.
-      // Net: the SV-supporting operator (Filter) keeps StringView, the unsupported operator (Sort) gets
-      // a cast-to-Omni-VARCHAR at its boundary -- proven end to end, no crash.
+      // s1 is consumed by a native Filter AS StringView, then PROJECTED AWAY before the Sort.
+      // s2 is the Sort key and stays StringView (Sort is SV-capable; no boundary cast).
       val input = Seq(("alice", "x3"), ("bob", "x1"), ("carol", "x2"), ("dave", "x4"))
       val df = input
         .toDF("s1", "s2")
@@ -166,28 +165,21 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
       // scalastyle:on println
       printSubstraitPlans(plan, "project-away")
 
-      val filterNode = nodes.find(_.getClass.getSimpleName == "FilterExecTransformer")
+      val filterNode = nodes.find(isFilterTransformer)
       assert(
         filterNode.isDefined,
-        s"Filter on a StringView column must offload to FilterExecTransformer (consume SV natively).\n$plan")
+        s"Filter on a StringView column must offload to FilterExecTransformer/OmniFilterExecTransformer (consume SV natively).\n$plan")
 
-      // Exactly one materialize cast, it touches only the Sort key s2, and it sits ABOVE the Filter.
+      // No Sort-boundary cast: s2 stays StringView through native Sort.
       val castNodes = nodes.filter(castColumns(_).nonEmpty)
-      assert(castNodes.size == 1, s"expected exactly one materialize cast at the Sort boundary.\n$plan")
-      assert(
-        castColumns(castNodes.head) == Seq("s2"),
-        s"only the Sort key s2 should be materialized to Omni VARCHAR; got ${castColumns(castNodes.head)}.\n$plan")
-      assert(
-        collectAll(castNodes.head).contains(filterNode.get),
-        s"the materialize cast must sit ABOVE the Filter (between Filter and Sort).\n$plan")
+      assert(castNodes.isEmpty, s"expected no StringViewToOmniVarcharCast at Sort boundary.\n$plan")
 
       assert(nodes.exists(_.isInstanceOf[SortExecTransformer]), s"Sort should offload.\n$plan")
       assert(
         !nodes.exists(_.getClass.getSimpleName == "SortExec"),
         s"Sort must NOT fall back to vanilla Spark SortExec.\n$plan")
 
-      // Full e2e: execute. Drives native SV Filter + native SV->Omni VARCHAR cast + native Sort; C2R
-      // then reads only Omni VARCHAR (s2), so no #38 crash. Confirm every row survives.
+      // Full e2e: native SV Filter + native StringView Sort; C2R reads SV/VARCHAR per column metadata.
       val rows = df.collect().map(_.getString(0)).toSet
       // scalastyle:off println
       println(s"===MIXED-RESULT=== ${rows.toSeq.sorted.mkString("[", ", ", "]")}")
@@ -196,7 +188,7 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
     }
   }
 
-  test("mixed plan: upstream Filter consumes StringView, all Sort-input SV columns cast at the Sort boundary") {
+  test("mixed plan: upstream Filter consumes StringView, Sort inputs stay StringView (key + payload)") {
     withSQLConf(
       "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled" -> "true",
       "spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression" -> "true",
@@ -206,12 +198,9 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
         "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation"
     ) {
       import testImplicits._
-      // Both s1 and s2 reach the Filter as StringView (the Filter consumes SV natively). s2 is the
-      // Sort key; s1 is a payload column that passes THROUGH the Sort. Native SortRel validation
-      // rejects OMNI_STRING_VIEW in ANY input column, so BOTH must be materialized to Omni VARCHAR at
-      // the Sort boundary (not just the key s2, and not deferred to the C2R boundary) — otherwise the
-      // Sort drops to vanilla Spark. One boundary Project above the Filter casts both; by the time the
-      // row reaches C2R everything is already VARCHAR, so there is no separate C2R-boundary cast.
+      // Both s1 and s2 reach the Filter as StringView. s2 is the Sort key; s1 is payload that passes
+      // through the Sort. Native SortRel now accepts OMNI_STRING_VIEW in all input columns, so no
+      // boundary cast is needed for either column.
       val input = Seq(("alice", "x3"), ("bob", "x1"), ("alice", "x2"), ("carol", "x4"))
       val df = input
         .toDF("s1", "s2")
@@ -228,9 +217,9 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
       printSubstraitPlans(plan, "carry-through")
 
       val filterNode = nodes
-        .find(_.getClass.getSimpleName == "FilterExecTransformer")
+        .find(isFilterTransformer)
         .getOrElse(fail(
-          s"Filter on a StringView column must offload to FilterExecTransformer (consume SV natively), " +
+          s"Filter on a StringView column must offload to FilterExecTransformer/OmniFilterExecTransformer (consume SV natively), " +
             s"not fall back.\n$plan"))
 
       // The SV columns reach the Filter as StringView: NO cast at or below the Filter.
@@ -239,34 +228,19 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
         s"no StringViewToOmniVarcharCast may appear at or below the Filter — the cast must not be pushed " +
           s"down to the source; the Filter has to see StringView.\n$plan")
 
-      // Exactly ONE boundary cast, covering BOTH StringView input columns of the Sort (key + payload).
+      // No Sort-boundary cast anywhere above the Filter.
       val castNodes = nodes.filter(castColumns(_).nonEmpty)
-      assert(
-        castNodes.size == 1,
-        s"expected exactly one Sort-boundary cast covering all StringView Sort inputs.\n$plan")
-      assert(
-        castColumns(castNodes.head).toSet == Set("s1", "s2"),
-        s"the Sort-boundary cast must materialize BOTH SV inputs s1 and s2; got ${castColumns(castNodes.head)}.\n$plan")
-      assertCastProjectsOffloaded(castNodes, plan)
-      assertNoFallbackCastProject(nodes, plan)
+      assert(castNodes.isEmpty, s"expected no StringViewToOmniVarcharCast at Sort boundary.\n$plan")
 
-      // The cast sits ABOVE the Filter and BELOW the Sort (Filter < cast < Sort).
-      val castNode = castNodes.head
-      assert(
-        collectAll(castNode).contains(filterNode),
-        s"the boundary cast must sit ABOVE the Filter, not at the source.\n$plan")
       val sortNode = nodes
         .find(_.isInstanceOf[SortExecTransformer])
         .getOrElse(fail(s"Sort should offload to SortExecTransformer.\n$plan"))
       assert(
-        collectAll(sortNode).contains(castNode),
-        s"the boundary cast must sit BELOW the Sort (between Filter and Sort).\n$plan")
-      assert(
         !nodes.exists(_.getClass.getSimpleName == "SortExec"),
         s"Sort must NOT fall back to vanilla Spark SortExec.\n$plan")
+      assert(collectAll(sortNode).contains(filterNode), s"Sort must sit above the Filter.\n$plan")
 
-      // Full e2e: execute. Drives native SV Filter + native SV->Omni VARCHAR casts + native Sort; C2R
-      // then reads only Omni VARCHAR, so no #38 crash. Confirm every row survives.
+      // Full e2e: native SV Filter + native StringView Sort on s2 with s1 payload still SV.
       val rows = df.collect().map(r => (r.getString(0), r.getString(1))).toSet
       // scalastyle:off println
       println(s"===RESULT-ROWS=== ${rows.toSeq.sortBy(_._2).mkString("[", ", ", "]")}")
@@ -296,7 +270,7 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
       printSubstraitPlans(plan, "isolation")
       val nodes = collectAll(plan)
       assert(
-        nodes.exists(n => className(n).contains("FilterExecTransformer")),
+        nodes.exists(isFilterTransformer),
         s"Filter should offload and consume StringView.\n$plan")
       // The rule no longer force-casts root output: s stays StringView through the Filter and
       // OmniColumnarToRow consumes it directly, so no StringViewToOmniVarcharCast appears at all.
@@ -386,11 +360,11 @@ class StringViewSortFallbackIntegrationSuite extends SharedSparkSession {
   private val NON_INLINE = "a_very_long_non_inline_string_beyond_twelve_bytes"
   private val UTF8_NON_INLINE = "日本語_非内联_超过十二字节的字符串"
 
-  test("differential: carry-through (SV payload thru Sort) with boundary data matches VARCHAR baseline") {
+  test("differential: carry-through (SV payload thru native Sort) with boundary data matches VARCHAR baseline") {
     import testImplicits._
     // s1 is the filter/payload column (all non-null, none == "zzz" so the filter keeps every row);
-    // s2 is the Sort key. Covers non-inline (both cols), empty, multibyte UTF-8, duplicate, and a
-    // NULL sort key — all carried through the SV Filter, the Sort-boundary cast, and C2R.
+    // s2 is the Sort key. Covers non-inline, empty, multibyte UTF-8, duplicate, and a NULL sort key —
+    // all carried through the SV Filter and native StringView Sort (no boundary cast).
     val input = Seq[(String, String)](
       ("alice", "x3"),
       (NON_INLINE, "short"),

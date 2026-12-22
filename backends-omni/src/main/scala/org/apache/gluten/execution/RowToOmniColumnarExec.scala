@@ -53,13 +53,12 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
     // Selects the native implementation of the existing RowToColumnar operator; it does not
     // enable the operator itself or StringView. A StringView row-to-column boundary requires
     // this native implementation, while each output column's physical type comes from its schema.
-    val nativeRowToColumnarEnabled = SQLConf.get.getConfString(
-      "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled", "false").toBoolean
-    // Closed default: R2C emits StringView only for columns the schema explicitly marks (a data
-    // source under the switch, or a whitelisted expression), never blanket by the global switch —
-    // else it would produce SV vectors for columns the plan encodes as VARCHAR (variation 0) and
-    // corrupt the batch. The native converter is all-or-nothing today; per-column StringView is
-    // wired in P2. In P1 no field is marked, so this is false and R2C stays on the VARCHAR path.
+    // Unset follows spark.omni.stringview.enabled (GlutenConfig.enableOmniNativeRowToColumnar).
+    val nativeRowToColumnarEnabled = GlutenConfig.get.enableOmniNativeRowToColumnar
+    // R2C emits StringView only for the columns the schema marks (a data source under the switch,
+    // or a whitelisted expression) and VARCHAR for every other string column, matching the types
+    // the downstream plan declares. Emitting all string columns as StringView once any one is
+    // marked made a VARCHAR-declared column arrive as StringView and crash its reader.
     val stringViewEnabled = localSchema.fields.exists(f =>
       f.dataType == StringType && StringViewToOmniVarcharCast.isPhysicalStringView(f.metadata))
     val runtimeValidationEnabled = SQLConf.get.getConfString(
@@ -74,11 +73,18 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
           "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled=true, and " +
           "spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression=true")
     }
+    if (stringViewEnabled && !nativeRowToColumnarEnabled) {
+      // The JVM converter only builds VARCHAR vectors; a StringView-declared column would
+      // reach native operators with the wrong physical type.
+      throw new IllegalStateException(
+        "RowToOmniColumnar has StringView columns but " +
+          "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled=false")
+    }
     child.execute().mapPartitions { rowIterator =>
       if (nativeRowToColumnarEnabled) {
         NativeInternalRowToColumnarBatch.convert(
           numInputRows, numOutputBatches, rowToOmniColumnarTime, numRows, localSchema,
-          stringViewEnabled, runtimeValidationEnabled, rowIterator)
+          runtimeValidationEnabled, rowIterator)
       } else {
         InternalRowToColumnarBatch.convert(enableOffHeapColumnVector, numInputRows, numOutputBatches,
           rowToOmniColumnarTime, numRows, localSchema, rowIterator)
@@ -141,7 +147,6 @@ object NativeInternalRowToColumnarBatch {
               rowToOmniColumnarTime: SQLMetric,
               numRows: Int,
               localSchema: StructType,
-              stringViewEnabled: Boolean,
               runtimeValidationEnabled: Boolean,
               rowIterator: Iterator[InternalRow]): Iterator[ColumnarBatch] = {
     if (!rowIterator.hasNext) {
@@ -151,15 +156,31 @@ object NativeInternalRowToColumnarBatch {
     val converter = UnsafeProjection.create(localSchema)
     val jniWrapper = new OmniRowToColumnarJniWrapper()
     val taskPoolAddress = OmniColumnVector.resolveColumnVectorPoolAddress()
-    val r2cHandle = jniWrapper.init(
-      nativeSchemaJson(localSchema, stringViewEnabled), taskPoolAddress)
+    val r2cHandle = jniWrapper.init(nativeSchemaJson(localSchema), taskPoolAddress)
     val nativeBatchOwners = new java.util.IdentityHashMap[ColumnarBatch, VecBatch]()
+
+    // Held as a var reachable from both `res` and the completion callback below (not read
+    // directly off the `rowIterator` method parameter), so the reference can be dropped once
+    // exhausted or on task completion -- whichever comes first. This matters because `res` (and
+    // everything it closes over transitively) ends up wrapped into an OmniColumnarBatchInIterator
+    // that native code holds via a JNI global ref; that ref is not reliably released when the
+    // pipeline finishes, so repeated broadcast joins otherwise end in "GC overhead limit exceeded".
+    // Left un-cleared, `rowIterator` -- which for a broadcast-join build side closes over the
+    // join's `UnsafeHashedRelation` (its Tungsten hash table, tens of MB) -- stays reachable for
+    // as long as that native ref lives, well past the task/query that produced it.
+    var liveRowIterator: Iterator[InternalRow] = rowIterator
 
     val res = new Iterator[ColumnarBatch] {
       private var finished = false
       private var validationLogged = false
 
-      override def hasNext: Boolean = !finished && rowIterator.hasNext
+      override def hasNext: Boolean = {
+        val has = !finished && liveRowIterator != null && liveRowIterator.hasNext
+        if (!has) {
+          liveRowIterator = null
+        }
+        has
+      }
 
       private def convertToUnsafeRow(row: InternalRow): UnsafeRow = {
         row match {
@@ -170,7 +191,7 @@ object NativeInternalRowToColumnarBatch {
 
       override def next(): ColumnarBatch = {
         val startTime = System.nanoTime()
-        val firstRow = convertToUnsafeRow(rowIterator.next())
+        val firstRow = convertToUnsafeRow(liveRowIterator.next())
         // Staging and output buffers share the task-bound Omni allocator, so
         // both lifetimes remain visible to Spark's native memory manager.
         var bufAddr: Long = 0L
@@ -221,10 +242,11 @@ object NativeInternalRowToColumnarBatch {
 
         appendUnsafeRow(firstRow)
         while (rowCount < numRows && !finished) {
-          if (!rowIterator.hasNext) {
+          if (!liveRowIterator.hasNext) {
             finished = true
+            liveRowIterator = null
           } else {
-            appendUnsafeRow(convertToUnsafeRow(rowIterator.next()))
+            appendUnsafeRow(convertToUnsafeRow(liveRowIterator.next()))
           }
         }
 
@@ -254,6 +276,11 @@ object NativeInternalRowToColumnarBatch {
       .protectInvocationFlow()
       .recycleIterator {
         jniWrapper.close(r2cHandle)
+        // Also fires on task completion/cancellation, not just natural exhaustion (e.g. a LIMIT
+        // that never drains `res`) -- drop the row iterator reference here too so an early- or
+        // never-exhausted case doesn't leave it (and whatever it closes over) reachable for the
+        // life of the pipeline. See the `liveRowIterator` declaration above for why this matters.
+        liveRowIterator = null
       }
       .recyclePayload { batch =>
         val vecBatch = nativeBatchOwners.remove(batch)
@@ -266,11 +293,12 @@ object NativeInternalRowToColumnarBatch {
       .create()
   }
 
-  private def nativeSchemaJson(schema: StructType, useStringView: Boolean): String = {
+  private def nativeSchemaJson(schema: StructType): String = {
     val fieldsJson = schema.fields.map { field =>
       val sparkType = field.dataType.typeName
       val omniType = field.dataType match {
-        case StringType if useStringView => "string_view"
+        case StringType if StringViewToOmniVarcharCast.isPhysicalStringView(field.metadata) =>
+          "string_view"
         case StringType => "varchar"
         case _ => ""
       }
@@ -297,13 +325,14 @@ object NativeInternalRowToColumnarBatch {
 
   private def validateStringViewBatch(batch: ColumnarBatch, schema: StructType): Unit = {
     val stringColumns = schema.fields.zipWithIndex.collect {
-      case (field, index) if field.dataType == StringType => index
+      case (field, index) if field.dataType == StringType =>
+        (index, StringViewToOmniVarcharCast.isPhysicalStringView(field.metadata))
     }
-    if (stringColumns.isEmpty) {
+    if (!stringColumns.exists(_._2)) {
       throw new IllegalStateException(
-        "StringView runtime validation requires at least one Spark StringType column")
+        "StringView runtime validation requires at least one StringView-marked column")
     }
-    stringColumns.foreach { index =>
+    stringColumns.foreach { case (index, expectStringView) =>
       val vector = batch.column(index) match {
         case omniVector: OmniColumnVector => omniVector.getVec
         case other =>
@@ -311,9 +340,10 @@ object NativeInternalRowToColumnarBatch {
             s"StringView R2C validation expected OmniColumnVector at column $index, " +
               s"actual=${other.getClass.getName}")
       }
-      if (!vector.isInstanceOf[StringViewVec]) {
+      if (vector.isInstanceOf[StringViewVec] != expectStringView) {
+        val expected = if (expectStringView) "StringViewVec" else "VARCHAR"
         throw new IllegalStateException(
-          s"StringView R2C validation expected StringViewVec at column $index, " +
+          s"StringView R2C validation expected $expected at column $index, " +
             s"actual=${vector.getClass.getName}")
       }
     }

@@ -616,10 +616,15 @@ TEST_F(ShuffleReservationTest, ReclaimSpillBuildsBuffersOutsideTheTaskPool)
     delegate.DenyGrowth(true);
     int64_t freed = 0;
     EXPECT_NO_THROW(freed = splitter->reclaim(1));
-    delegate.DenyGrowth(false);
     EXPECT_GT(freed, 0);
+    // Releasing the raw buffers covers the request, so the compressed segment stays in memory.
+    EXPECT_GT(splitter->TotalBytesCached(), 0);
+    EXPECT_EQ(splitter->TotalBytesSpilled(), 0);
+    // No raw buffers are left, so the next request writes the segment to disk.
+    EXPECT_NO_THROW(splitter->reclaim(1));
+    delegate.DenyGrowth(false);
+    EXPECT_EQ(splitter->TotalBytesSpilled(), splitter->TotalBytesCached());
     EXPECT_EQ(pool.peakBytes(), peakBefore) << "reclaim grew the task pool from " << before;
-    EXPECT_GT(splitter->TotalBytesSpilled(), 0);
     EXPECT_GT(splitter->ReclaimSpillScratchPeakBytes(), 0);
 
     EXPECT_NO_THROW(splitter->Stop());
@@ -707,8 +712,8 @@ TEST_F(ShuffleReservationTest, SmallTaskShareGrowsPartitionBuffersWithRows)
 TEST_F(ShuffleReservationTest, GrowablePartitionBuffersKeepEveryRow)
 {
     // 200 rows per partition per batch: each partition's rows go through buffer growth, nulls that
-    // first appear when a buffer already holds rows, a reclaim spill, and full buffers that are
-    // cached and replaced.
+    // first appear when a buffer already holds rows, reclaims that keep segments in memory and one
+    // that writes them to disk, and full buffers that are cached and replaced.
     tmpShuffleFilePath = tmpTestingDir + "/shuffle_growable_partition_rows";
     CappedAllocationListener delegate(256 * kMiB);
     gluten::OmniBlockAllocationListener blockListener(&delegate);
@@ -723,11 +728,21 @@ TEST_F(ShuffleReservationTest, GrowablePartitionBuffersKeepEveryRow)
     for (int32_t batch = 0; batch < kBatches; ++batch) {
         const int32_t nullEvery = batch < kFirstBatchWithNulls ? 0 : kNullEvery;
         ASSERT_EQ(splitter->Split(*CreateIntLongBatch(kPartitions, batch * kRowsPerBatch, kRowsPerBatch, nullEvery)), 0);
-        if (batch == 12) {
+        if (batch == 12 || batch == 20 || batch == 25) {
+            const int64_t cachedBefore = splitter->TotalBytesCached();
             ASSERT_GT(splitter->reclaim(1), 0);
+            EXPECT_GT(splitter->TotalBytesCached(), cachedBefore);
+        }
+        if (batch == 20) {
+            // Nothing but memory segments is left to reclaim: both go to disk.
+            EXPECT_EQ(splitter->TotalBytesSpilled(), 0);
+            ASSERT_GT(splitter->reclaim(1), 0);
+            EXPECT_EQ(splitter->TotalBytesSpilled(), splitter->TotalBytesCached());
         }
     }
+    // Stop() merges the evicted segments, the one still in memory and the live buffers.
     EXPECT_GT(splitter->TotalBytesSpilled(), 0);
+    EXPECT_GT(splitter->TotalBytesCached(), splitter->TotalBytesSpilled());
     ASSERT_EQ(splitter->Stop(), 0);
 
     constexpr int64_t kRows = int64_t{kBatches} * kRowsPerBatch;

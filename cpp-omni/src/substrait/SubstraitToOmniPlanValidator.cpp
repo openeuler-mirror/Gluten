@@ -789,27 +789,68 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::SetRel &setRel)
             }
             const auto &extension = setRel.advanced_extension();
             DataTypePtr inputRowType;
-            std::vector<std::vector<DataTypePtr>> childrenTypes;
             if (!ParseOmniType(extension, inputRowType)) {
                 LOG_VALIDATION_MSG("Validation failed for input types in SetRel.");
                 return false;
             }
-            std::vector<DataTypesPtr> childrenRowTypes;
-            for (auto i = 0; i < childrenTypes.size(); ++i) {
-                auto &types = childrenTypes.at(i);
-                std::vector<std::string> names;
-                names.reserve(types.size());
-                for (auto colIdx = 0; colIdx < types.size(); colIdx++) {
-                    names.emplace_back(SubstraitParser::MakeNodeName(i, colIdx));
-                }
-                childrenRowTypes.push_back(std::make_shared<DataTypes>(std::move(types)));
-            }
-
-            for (auto i = 1; i < childrenRowTypes.size(); ++i) {
-                if (childrenRowTypes[i] != childrenRowTypes[0]) {
-                    LOG_VALIDATION_MSG("All sources of the Set operation must have the "
-                                       "same output type: ");
+            // UnionExecTransformer wraps one struct per input branch inside an outer struct, so the
+            // outer row's children are the per-branch row types.
+            //
+            // This check used to be dead code: childrenTypes was declared and never filled, so both
+            // loops were skipped, and the comparison was `childrenRowTypes[i] != childrenRowTypes[0]`
+            // over shared_ptr, which compares addresses rather than contents and would have rejected
+            // every union once the loops ran. It is rebuilt here as a fail-open safety net: only a
+            // confirmed StringView-vs-VARCHAR layout disagreement between branches is rejected, and
+            // any shape this cannot inspect is passed through. A full structural comparison would
+            // also reject unions differing only in nullability or char width, which would turn
+            // working plans into silent fallbacks.
+            const auto rowFieldsOf = [](const DataTypePtr &type, std::vector<DataTypePtr> &out) -> bool {
+                if (type == nullptr || type->GetId() != OMNI_ROW) {
                     return false;
+                }
+                const auto rowType = std::dynamic_pointer_cast<const RowType>(type);
+                if (!rowType) {
+                    return false;
+                }
+                for (const auto &field : rowType->Children()) {
+                    out.emplace_back(field);
+                }
+                return true;
+            };
+
+            std::vector<DataTypePtr> branchRowTypes;
+            if (rowFieldsOf(inputRowType, branchRowTypes) && branchRowTypes.size() > 1) {
+                std::vector<std::vector<DataTypePtr>> fieldsPerBranch;
+                fieldsPerBranch.reserve(branchRowTypes.size());
+                bool inspectable = true;
+                for (const auto &branch : branchRowTypes) {
+                    std::vector<DataTypePtr> fields;
+                    if (!rowFieldsOf(branch, fields)) {
+                        inspectable = false;
+                        break;
+                    }
+                    fieldsPerBranch.emplace_back(std::move(fields));
+                }
+                if (inspectable) {
+                    const auto &reference = fieldsPerBranch.front();
+                    for (size_t i = 1; i < fieldsPerBranch.size(); ++i) {
+                        const auto &current = fieldsPerBranch[i];
+                        if (current.size() != reference.size()) {
+                            // Differing column counts are not a physical-layout question; the
+                            // per-branch validation above already covers that shape.
+                            continue;
+                        }
+                        for (size_t col = 0; col < current.size(); ++col) {
+                            const bool referenceIsStringView = reference[col]->GetId() == OMNI_STRING_VIEW;
+                            const bool currentIsStringView = current[col]->GetId() == OMNI_STRING_VIEW;
+                            if (referenceIsStringView != currentIsStringView) {
+                                LOG_VALIDATION_MSG("All sources of the Set operation must agree on the "
+                                                   "StringView layout, mismatch at column " +
+                                                   std::to_string(col));
+                                return false;
+                            }
+                        }
+                    }
                 }
             }
             return true;
@@ -864,6 +905,7 @@ bool SubstraitToOmniPlanValidator::Validate(const ::substrait::SortRel &sortRel)
             case OMNI_ARRAY:
             case OMNI_ROW:
             case OMNI_MAP:
+            case OMNI_STRING_VIEW:
                 break;
             default:
                 LOG_VALIDATION_MSG(

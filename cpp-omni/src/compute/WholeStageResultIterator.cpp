@@ -196,6 +196,8 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
     const std::string &spillDir) const
 {
     std::unordered_map<std::string, std::string> configs = {};
+    configs[config::QueryConfig::kStringViewAuditMode] = omniCfg_->Get<std::string>(
+        "spark.gluten.sql.columnar.backend.omni.stringViewAudit.mode", "off");
     const auto getSpillMemoryFraction = [this](const std::string &key) {
         const config::ConfigBase::Entry<std::string> entry(key, "0.9", config::ToString<std::string>,
             [](const std::string &, const std::string &value) { return value; });
@@ -262,6 +264,15 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
             omniCfg_->Get<bool>(KColumnarSpillEnableCompress, false));
         configs[config::QueryConfig::KEnableAdaptivePartialAggregation] = omniCfg_->Get<std::string>(
             KEnableAdaptivePartialAggregation, "true");
+        // Gap fix: this session conf was previously only threaded through to the shuffle
+        // partition-hash Projection's own OperatorConfig (OmniShuffleUtil.scala); every other
+        // operator in the main whole-stage plan (Filter/Project/HashAggregate/...) built its
+        // ExpressionEvaluator with preferVectorization defaulted to false, so
+        // useCodegen = !(false && X) && isSupportCodegen == isSupportCodegen -- codegen ran
+        // whenever it was merely capable of it, regardless of this flag. Wire it here so every
+        // native operator's QueryConfig sees the session's actual choice.
+        configs[config::QueryConfig::KPreferVectorizationExpression] = BoolToString(
+            omniCfg_->Get<bool>(KPreferVectorizationExpression, false));
         configs[config::QueryConfig::KBuildHashTableOncePerExecutor] = omniCfg_->Get<std::string>(
             kBuildHashTableOncePerExecutor, "false");
         configs[config::QueryConfig::KBroadcastParallelBuildEnabled] = BoolToString(
@@ -301,10 +312,8 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
         configs[config::QueryConfig::kInplacePdqSortEnabled] = BoolToString(
             omniCfg_->Get<bool>(kInplacePdqSortEnabled, false));
         configs[config::QueryConfig::kTimSortEnabled] = BoolToString(omniCfg_->Get<bool>(kTimSortEnabled, false));
-#ifdef STRINGVIEW_ENABLE
         configs[config::QueryConfig::KStringViewRuntimeValidationEnabled] = BoolToString(
             omniCfg_->Get<bool>(kOmniStringViewRuntimeValidationEnabled, false));
-#endif
         configs[config::QueryConfig::KMaxBatchSize] = std::to_string(
             omniCfg_->Get<uint64_t>(kSparkBatchSize, 4096));
         {

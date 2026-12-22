@@ -280,15 +280,23 @@ object OmniShuffleUtil {
               val genHashExpression = genHashExpr()
               val omniExpr: String =
                 genHashExpression(expressions, numPartitions, defaultMm3HashSeed, outputAttributes)
+              val operatorConfig =
+                new OperatorConfig(
+                  SpillConfig.NONE,
+                  new OverflowConfig(OmniAdaptorUtil.overflowConf()),
+                  IS_SKIP_VERIFY_EXP)
+              operatorConfig.setPreferVectorizationExpression(
+                SQLConf.get
+                  .getConfString(
+                    "spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression",
+                    "false")
+                  .toBoolean)
               val factory =
                 new OmniProjectOperatorFactory(
                   Array(omniExpr),
                   inputTypes,
                   1,
-                  new OperatorConfig(
-                    SpillConfig.NONE,
-                    new OverflowConfig(OmniAdaptorUtil.overflowConf()),
-                    IS_SKIP_VERIFY_EXP))
+                  operatorConfig)
               // Forward the per-task pool address
               // computed above so the OmniProjectOperator constructs pool-bound. Mirror
               // of the ShuffleHashHelper.computePartitionIds nmmHandle wiring 40 lines

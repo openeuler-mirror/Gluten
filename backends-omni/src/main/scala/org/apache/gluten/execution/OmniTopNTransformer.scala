@@ -127,8 +127,9 @@ case class OmniTopNTransformer(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(projectRel.toProtobuf))
       RelBuilder.makeTopNRel(input, count, sortFieldList.asJava, extensionNode, context, operatorId)
     } else {
-      val inputTypeNodes =
-        inputAttributes.map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable)).asJava
+      // attr-aware: TopN passes its input through, so StringView columns reach it even though it
+      // is in neither the capability allow-list nor the reject-list.
+      val inputTypeNodes = inputAttributes.map(attr => ConverterUtils.getTypeNode(attr)).asJava
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(
           TypeBuilder.makeStruct(false, inputTypeNodes).toProtobuf))

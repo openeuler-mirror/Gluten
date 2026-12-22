@@ -19,6 +19,7 @@ package org.apache.spark.shuffle
 import com.huawei.boostkit.spark.jni.SparkJniWrapper
 import com.huawei.boostkit.spark.vectorized.SplitResult
 import org.apache.gluten.backendsapi.BackendsApiManager
+import org.apache.gluten.backendsapi.omni.StringViewAudit
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.runtime.OmniRuntimes
 import org.apache.gluten.utils.OmniAdaptorUtil
@@ -32,6 +33,8 @@ import org.apache.spark.util.Utils
 import nova.hetu.omniruntime.vector.VecBatch
 
 import java.io.IOException
+
+import scala.util.control.NonFatal
 
 class OmniColumnarShuffleWriter[K, V](
     shuffleBlockResolver: IndexShuffleBlockResolver,
@@ -148,6 +151,15 @@ class OmniColumnarShuffleWriter[K, V](
         }
         val vb = new VecBatch(input, cb.numRows())
 
+        try {
+          if (StringViewAudit.enabled) {
+            StringViewAudit.checkBatch(vb.getNativeVectorBatch, s"shuffle/write/${dep.shuffleId}")
+          }
+        } catch {
+          case NonFatal(e) =>
+            vb.close()
+            throw e
+        }
         if (!handleRow) {
           jniWrapper.split(nativeSplitter, vb.getNativeVectorBatch)
         } else {

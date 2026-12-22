@@ -567,6 +567,7 @@ std::vector<DataTypePtr> BuildDataTypesFromInput(const InputDataTypes& types, in
             case OMNI_VARCHAR:    out.push_back(VarcharDataType::Instance()); break;
             case OMNI_CHAR:       out.push_back(CharDataType::Instance()); break;
             case OMNI_VARBINARY:  out.push_back(VarBinaryDataType::Instance()); break;
+            case OMNI_STRING_VIEW: out.push_back(StringViewDataType::Instance()); break;
             case OMNI_DECIMAL64:  out.push_back(std::make_shared<Decimal64DataType>(
                                      types.inputDataPrecisions[i], types.inputDataScales[i])); break;
             case OMNI_DECIMAL128: out.push_back(std::make_shared<Decimal128DataType>(

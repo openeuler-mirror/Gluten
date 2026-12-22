@@ -17,6 +17,7 @@
 package org.apache.gluten.backendsapi.omni
 
 import org.apache.gluten.backendsapi.MetricsApi
+import org.apache.gluten.execution.TransformSupport
 import org.apache.gluten.metrics.{NestedLoopJoinMetricsUpdater, _}
 import org.apache.gluten.substrait.{AggregationParams, JoinParams}
 
@@ -40,13 +41,36 @@ class MockMetricsUpdater(@transient val metrics: Map[String, SQLMetric] = Map.em
 
 object MockMetricsUpdater {}
 
+object OmniMetricsApiImpl {
+  private[omni] def kernelNodeIds(node: SparkPlan): Seq[Int] = node match {
+    case t: TransformSupport => t.id +: t.children.flatMap(kernelNodeIds)
+    case _ => Nil
+  }
+}
+
 class OmniMetricsApiImpl extends MetricsApi with Logging {
   override def metricsUpdatingFunction(
       child: SparkPlan,
       relMap: JMap[JLong, JList[JLong]],
       joinParamsMap: JMap[JLong, JoinParams],
       aggParamsMap: JMap[JLong, AggregationParams]): IMetrics => Unit = {
-    OmniMetricsUtil.genMetricsUpdatingFunction(child, relMap, joinParamsMap, aggParamsMap);
+    val update = OmniMetricsUtil.genMetricsUpdatingFunction(child, relMap, joinParamsMap, aggParamsMap)
+    val audit = if (StringViewAudit.mode == "off") None
+      else StringViewAudit.collector(org.apache.spark.sql.SparkSession.active.sparkContext)
+    val mapping = relMap.toString
+    // Serialize the driver-created accumulator with the updater, just like SQLMetrics.
+    // Do not look up a driver singleton from an executor.
+    // TopN executes a new WholeStage containing the original child plus local sort/limit.
+    // Capture the nodes of THIS transformed kernel, not the whole Spark subtree: adapters,
+    // exchanges and independently executed stages must not acquire each other's evidence.
+    val kernelNodes = OmniMetricsApiImpl.kernelNodeIds(child).mkString("[", ",", "]")
+    val jsonMapping = "{\"spark_root_id\":" + child.id +
+      ",\"spark_kernel_node_ids\":" + kernelNodes + ",\"rel_map\":\"" +
+      mapping.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}"
+    (metrics: IMetrics) => {
+      audit.foreach(acc => StringViewAudit.publish(acc, metrics, jsonMapping))
+      update(metrics)
+    }
   }
 
   override def genBatchScanTransformerMetrics(sparkContext: SparkContext): Map[String, SQLMetric] =

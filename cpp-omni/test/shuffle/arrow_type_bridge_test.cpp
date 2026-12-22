@@ -33,6 +33,16 @@ TEST(ArrowTypeBridge, FixedWidthMapping)
     EXPECT_EQ(NumBuffers(d), 2);   // validity + values
 }
 
+TEST(ArrowTypeBridge, Date64IsEightByteFixedWidth)
+{
+    OmniTypeDescriptor d;
+    d.typeId = OMNI_DATE64;
+    EXPECT_EQ(PhysicalTypeOf(d), OmniPhysicalType::INT64);
+    EXPECT_EQ(PhysicalTypeByteWidth(PhysicalTypeOf(d)), 8);
+    EXPECT_EQ(NumBuffers(d), 2);
+    EXPECT_EQ(DescriptorToOmniType(d)->GetId(), OMNI_DATE64);
+}
+
 TEST(ArrowTypeBridge, Decimal64IsDistinctPhysicalType)
 {
     auto d = DataTypeToDescriptor(std::make_shared<Decimal64DataType>(18, 2));

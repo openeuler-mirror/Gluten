@@ -23,15 +23,21 @@ import org.apache.spark.sql.catalyst.expressions.{
   Ascii,
   Ascending,
   AttributeReference,
+  CaseWhen,
   Concat,
   Contains,
   EndsWith,
+  EqualNullSafe,
   EqualTo,
+  GreaterThan,
+  GreaterThanOrEqual,
   IsNotNull,
   IsNull,
   Length,
+  LessThan,
+  LessThanOrEqual,
   Literal,
-  Lower,
+  RLike,
   SortOrder,
   StartsWith,
   StringInstr,
@@ -39,22 +45,33 @@ import org.apache.spark.sql.catalyst.expressions.{
   Substring,
   Upper
 }
-import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, ProjectExec, SortExec}
+import org.apache.spark.sql.execution.{
+  FilterExec,
+  LocalTableScanExec,
+  ProjectExec,
+  SortExec
+}
 import org.apache.spark.sql.execution.window.WindowExec
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.types.{
+  IntegerType,
+  StringType
+}
 
 class StringViewCapabilitySuite extends SparkFunSuite {
 
   private val s = AttributeReference("s", StringType)()
+  private val s2 = AttributeReference("s2", StringType)()
   private val id = AttributeReference("id", IntegerType)()
-  private val scan = LocalTableScanExec(Seq(s, id), Nil)
+  private val scan = LocalTableScanExec(Seq(s, s2, id), Nil)
 
-  test("only Filter/Project are StringView-capable operators") {
+  test("closed-default operator capability admits implemented StringView paths including Sort") {
     assert(StringViewCapability.operatorSupportsStringView(FilterExec(IsNotNull(s), scan)))
     assert(StringViewCapability.operatorSupportsStringView(ProjectExec(Seq(s), scan)))
-
-    assert(!StringViewCapability.operatorSupportsStringView(
+    assert(StringViewCapability.operatorSupportsStringView(
       SortExec(Seq(SortOrder(s, Ascending)), global = true, scan)))
+    assert(!StringViewCapability.operatorRejectsStringView(
+      SortExec(Seq(SortOrder(s, Ascending)), global = true, scan)))
+
     assert(!StringViewCapability.operatorSupportsStringView(
       WindowExec(Nil, Seq(s), Seq(SortOrder(id, Ascending)), scan)))
     assert(!StringViewCapability.operatorSupportsStringView(scan))
@@ -68,13 +85,23 @@ class StringViewCapabilitySuite extends SparkFunSuite {
       IsNull(s),
       IsNotNull(s),
       EqualTo(s, lit),
+      EqualNullSafe(s, lit),
+      LessThan(s, lit),
+      LessThanOrEqual(s, lit),
+      GreaterThan(s, lit),
+      GreaterThanOrEqual(s, lit),
       Length(s),
       Ascii(s),
       StartsWith(s, lit),
       EndsWith(s, lit),
       Contains(s, lit),
-      StringInstr(s, lit)
+      StringInstr(s, lit),
+      Substring(s, Literal(1), Literal(3)),
+      Upper(s),
+      CaseWhen(Seq((EqualTo(s, lit), s2)), Some(lit))
     ).foreach(e => assert(StringViewCapability.expressionSupportsStringView(e), s"expected SV-capable: $e"))
+
+    assert(StringViewCapability.expressionSupportsStringView(SortOrder(s, Ascending)))
   }
 
   test("Concat supports StringView operands and produces StringView output") {
@@ -94,9 +121,10 @@ class StringViewCapabilitySuite extends SparkFunSuite {
   }
 
   test("non-whitelisted string expressions force VARCHAR") {
+    // RLike has no native StringView registration at all (unlike Lower/Upper, which do) --
+    // a genuine native gap, not just a missing whitelist entry. See the plan's "明确排除" table.
     Seq(
-      Lower(s),
-      Upper(s)
+      RLike(s, Literal("^a"))
     ).foreach(e => assert(!StringViewCapability.expressionSupportsStringView(e), s"expected not SV-capable: $e"))
   }
 }

@@ -127,7 +127,9 @@ case class OmniWindowGroupLimitExecTransformer(
     } else {
       // Use a extension node to send the input types through Substrait plan for validation.
       val inputTypeNodeList = originalInputAttributes
-        .map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        // attr-aware: WindowGroupLimit is StringView-capable, so a still-StringView input column
+        // must be declared as variation 21; downgraded and plain columns still emit 0.
+        .map(attr => ConverterUtils.getTypeNode(attr))
         .asJava
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         genWindowGroupLimitParameters(rankLikeFunction),

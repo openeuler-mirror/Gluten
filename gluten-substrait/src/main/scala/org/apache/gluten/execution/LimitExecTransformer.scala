@@ -28,8 +28,6 @@ import org.apache.gluten.substrait.rel.{RelBuilder, RelNode}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.execution.SparkPlan
 
-import scala.collection.JavaConverters._
-
 case class LimitExecTransformer(child: SparkPlan, offset: Long, count: Long)
   extends UnaryTransformSupport {
 
@@ -71,8 +69,9 @@ case class LimitExecTransformer(child: SparkPlan, offset: Long, count: Long)
     if (!validation) {
       RelBuilder.makeFetchRel(input, offset, count, context, operatorId)
     } else {
-      val inputTypeNodes =
-        inputAttributes.map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable)).asJava
+      // Preserve the physical StringView variation in the validation schema, just as the child
+      // sends it at execution time.  Logical StringType alone would validate as VARCHAR.
+      val inputTypeNodes = ConverterUtils.collectAttributeTypeNodes(inputAttributes)
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(
           TypeBuilder.makeStruct(false, inputTypeNodes).toProtobuf))

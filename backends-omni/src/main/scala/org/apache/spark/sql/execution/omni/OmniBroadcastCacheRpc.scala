@@ -28,8 +28,9 @@ import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
 import org.apache.spark.util.Utils
 
+import java.nio.charset.StandardCharsets
 import java.util.UUID
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, Executors, ScheduledExecutorService, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
 import scala.collection.JavaConverters._
 import scala.collection.mutable
@@ -54,9 +55,21 @@ object OmniBroadcastCacheRpc extends Logging {
   @volatile private var executor: ExecutorState = _
   private val discoveredKeys = new AtomicLong
   private val acceptedHolders = new AtomicLong
+  private val skippedHolderAsks = new AtomicLong
+  private val parsedPlans = new AtomicLong
 
   private[omni] def executorRegistrationCounts: (Long, Long) =
     (discoveredKeys.get(), acceptedHolders.get())
+
+  /** (driver asks skipped because this executor already holds the key, plans parsed by fallback). */
+  private[omni] def executorRegistrationSavings: (Long, Long) =
+    (skippedHolderAsks.get(), parsedPlans.get())
+
+  // OmniBroadcastHashJoinExecTransformer.genJoinParameters writes the id as a line
+  // "buildHashTableId=<id>\n" inside the JoinRel optimization StringValue, and protobuf stores
+  // that string as contiguous UTF-8 bytes, so the keys can be read without parsing the plan.
+  private val keyLinePrefix = "buildHashTableId=".getBytes(StandardCharsets.UTF_8)
+  private val cacheKeyMarker = "buildHashTableId=omni-bhj:".getBytes(StandardCharsets.UTF_8)
 
   def startDriver(sc: SparkContext): Unit = synchronized {
     if (driver != null) return
@@ -124,8 +137,11 @@ object OmniBroadcastCacheRpc extends Logging {
     val endpoint = new RpcEndpoint {
       override val rpcEnv: RpcEnv = cacheRpcEnv
       override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
-        case RetireExecution(_, prefixes) =>
+        case RetireExecution(executionId, prefixes) =>
           try {
+            // Forget the accepted holders first: a task that still runs for this execution must
+            // ask the driver again, which rejects it, instead of rebuilding a retired table.
+            Option(executor).foreach(_.forgetExecution(executionId))
             prefixes.foreach(OmniBroadcastBuildSideCache.invalidate)
             context.reply(java.lang.Boolean.TRUE)
           } catch {
@@ -153,11 +169,20 @@ object OmniBroadcastCacheRpc extends Logging {
     if (state != null) state.rpcEnv.shutdown()
   }
 
-  /** Register every native cache key before the kernel may create a build table. */
+  /**
+   * Register every native cache key before the kernel may create a build table.
+   *
+   * The driver keeps one holder per (execution, executor, key) and a repeated RegisterHolder for
+   * the same executor incarnation is a no-op there, so after the driver has accepted a key this
+   * executor does not ask again for later tasks. The accepted set lives in the executor
+   * incarnation and is cleared for an execution when the driver retires it. Keys are read from
+   * the plan bytes (see [[scanCacheKeys]]); a full parse and reflective walk of every task's plan
+   * cost q61 about 40 task-thread-seconds, mostly waiting on protobuf reflection locks.
+   */
   def registerPlan(planBytes: Array[Byte]): Unit = {
     val state = executor
     if (state == null) return
-    val keys = cacheKeys(Plan.parseFrom(planBytes))
+    val keys = scanCacheKeys(planBytes)
     if (keys.isEmpty) return
     discoveredKeys.addAndGet(keys.size.toLong)
     val task = TaskContext.get()
@@ -168,11 +193,53 @@ object OmniBroadcastCacheRpc extends Logging {
       val segments = key.split(":", 4)
       require(segments.length == 4 && segments(2) == executionId,
         s"Omni broadcast cache key has wrong SQL execution: $key")
-      val message = RegisterHolder(executionId, key, state.pc.executorID(), state.incarnation)
-      require(state.pc.ask(message) == java.lang.Boolean.TRUE,
-        s"Omni broadcast cache admission was rejected for SQL execution $executionId")
-      acceptedHolders.incrementAndGet()
+      if (state.isAccepted(executionId, key)) {
+        skippedHolderAsks.incrementAndGet()
+      } else {
+        val message = RegisterHolder(executionId, key, state.pc.executorID(), state.incarnation)
+        require(state.pc.ask(message) == java.lang.Boolean.TRUE,
+          s"Omni broadcast cache admission was rejected for SQL execution $executionId")
+        state.markAccepted(executionId, key)
+        acceptedHolders.incrementAndGet()
+      }
     }
+  }
+
+  /**
+   * Keys of [[cacheKeys]] read straight from serialized plan bytes: every
+   * "buildHashTableId=omni-bhj:..." line start, up to its newline. A marker that is not at a line
+   * start, or a key without its newline, means the bytes are not laid out as expected, and the
+   * plan is parsed instead.
+   */
+  private[omni] def scanCacheKeys(planBytes: Array[Byte]): Set[String] = {
+    var keys = Set.empty[String]
+    var at = indexOf(planBytes, cacheKeyMarker, 0)
+    while (at >= 0) {
+      val start = at + keyLinePrefix.length
+      var end = start
+      while (end < planBytes.length && planBytes(end) != '\n'.toByte) end += 1
+      if (at == 0 || planBytes(at - 1) != '\n'.toByte || end == planBytes.length) {
+        parsedPlans.incrementAndGet()
+        return cacheKeys(Plan.parseFrom(planBytes))
+      }
+      keys += new String(planBytes, start, end - start, StandardCharsets.UTF_8)
+      at = indexOf(planBytes, cacheKeyMarker, end)
+    }
+    keys
+  }
+
+  private def indexOf(bytes: Array[Byte], pattern: Array[Byte], from: Int): Int = {
+    val last = bytes.length - pattern.length
+    var i = from
+    while (i <= last) {
+      if (bytes(i) == pattern(0)) {
+        var j = 1
+        while (j < pattern.length && bytes(i + j) == pattern(j)) j += 1
+        if (j == pattern.length) return i
+      }
+      i += 1
+    }
+    -1
   }
 
   private[omni] def cacheKeys(message: Message): Set[String] = {
@@ -201,7 +268,23 @@ object OmniBroadcastCacheRpc extends Logging {
       val pc: PluginContext,
       val rpcEnv: RpcEnv,
       val ref: RpcEndpointRef,
-      val incarnation: String)
+      val incarnation: String) {
+    // executionId -> keys the driver accepted for this executor incarnation.
+    private val accepted = new ConcurrentHashMap[String, java.util.Set[String]]()
+
+    def isAccepted(executionId: String, key: String): Boolean = {
+      val keys = accepted.get(executionId)
+      keys != null && keys.contains(key)
+    }
+
+    def markAccepted(executionId: String, key: String): Unit = {
+      accepted.computeIfAbsent(executionId, _ => ConcurrentHashMap.newKeySet[String]()).add(key)
+    }
+
+    def forgetExecution(executionId: String): Unit = {
+      accepted.remove(executionId)
+    }
+  }
 
   private final class DriverState {
     private val rpcEnv = SparkEnv.get.rpcEnv

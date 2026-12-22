@@ -92,7 +92,21 @@ public class ShuffleColumnarBatchOutIterator extends ClosableIterator implements
             vecs[i] = ShuffleDataSerializer
                     .buildVector(typeIdArray[i], vecNativeIdArray[i], rowCount, precisionArray[i], scaleArray[i]);
         }
-        return new ColumnarBatch(vecs, rowCount);
+        ColumnarBatch result = new ColumnarBatch(vecs, rowCount);
+        if (org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.enabled()) {
+            nova.hetu.omniruntime.vector.Vec[] nativeVectors = new nova.hetu.omniruntime.vector.Vec[vecCount];
+            for (int i = 0; i < vecCount; ++i) nativeVectors[i] = ((OmniColumnVector) vecs[i]).getVec();
+            // A new VecBatch is a non-owning container; closing it does not close its Vecs.
+            try (nova.hetu.omniruntime.vector.VecBatch borrowed =
+                    new nova.hetu.omniruntime.vector.VecBatch(nativeVectors, rowCount)) {
+                org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.checkBatch(
+                        borrowed.getNativeVectorBatch(), "shuffle/read/" + iterHandle);
+            } catch (RuntimeException error) {
+                result.close();
+                throw error;
+            }
+        }
+        return result;
     }
 
     @Override

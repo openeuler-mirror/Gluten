@@ -26,6 +26,12 @@ import org.apache.gluten.exception.GlutenException;
  * @since 2025-06-04
  */
 public class Metrics implements IMetrics {
+    // Separate from numeric performance metrics; populated only by an audit kernel.
+    private String stringViewAudit;
+
+    public String getStringViewAudit() { return stringViewAudit; }
+
+    public void setStringViewAudit(String value) { stringViewAudit = value; }
     /** number of input rows */
     private long[] inputRows;
 

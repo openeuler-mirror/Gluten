@@ -21,7 +21,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution._
 import org.apache.gluten.expression.OmniExpressionAdaptor.isSimpleProjectForAll
-import org.apache.spark.sql.catalyst.expressions.NamedExpression
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, NamedExpression, StringViewToOmniVarcharCast}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
@@ -77,7 +77,7 @@ case class CombineProject ()
         } else {
           child match {
             case child: FilterExecTransformerBase =>
-              if (pf.projectList.forall(e => isSimpleProjectForAll(e))) {
+              if (pf.projectList.forall(e => isSimpleProjectForAll(e) || isStringViewDowngrade(e))) {
                 val projectList: collection.immutable.Seq[NamedExpression] = pf.projectList.to[collection.immutable.Seq]
                 val filter = OmniFilterExecTransformer(
                   child.cond,
@@ -92,5 +92,13 @@ case class CombineProject ()
           }
         }
     }
+  }
+
+  // StringViewFallbackRule's boundary cast of a StringView column to VARCHAR. CollapseProject folds it
+  // into the column-pruning Project above a Filter; keeping the pair mergeable preserves the 930
+  // filter+project operator instead of a separate Project pass.
+  private def isStringViewDowngrade(e: NamedExpression): Boolean = e match {
+    case Alias(StringViewToOmniVarcharCast(_: AttributeReference), _) => true
+    case _ => false
   }
 }

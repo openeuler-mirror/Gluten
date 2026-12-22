@@ -194,6 +194,11 @@ trait UnaryTransformSupport extends TransformSupport with UnaryExecNode {
   }
 }
 
+object WholeStageTransformer {
+  private[gluten] def outputSchemaFromAttributes(attrs: Seq[Attribute]): TypeNode =
+    TypeBuilder.makeStruct(false, ConverterUtils.collectAttributeTypeNodes(attrs))
+}
+
 case class WholeStageTransformer(child: SparkPlan, materializeInput: Boolean = false)(
     val transformStageId: Int
 ) extends WholeStageTransformerGenerateTreeStringShim
@@ -222,12 +227,7 @@ case class WholeStageTransformer(child: SparkPlan, materializeInput: Boolean = f
   private var outputSchemaForPlan: Option[TypeNode] = None
 
   private def inferSchemaFromAttributes(attrs: Seq[Attribute]): TypeNode = {
-    val outputTypeNodeList = new java.util.ArrayList[TypeNode]()
-    for (attr <- attrs) {
-      outputTypeNodeList.add(ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
-    }
-
-    TypeBuilder.makeStruct(false, outputTypeNodeList)
+    WholeStageTransformer.outputSchemaFromAttributes(attrs)
   }
 
   def setOutputSchemaForPlan(expectOutput: Seq[Attribute]): Unit = {

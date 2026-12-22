@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.catalyst.expressions
 
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StringType}
 
 /**
@@ -23,12 +25,21 @@ import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StringTy
  * VARCHAR. It deliberately does not reuse Spark's generic Cast(StringType -> StringType), because
  * the Omni StringView switch maps ordinary Spark StringType to StringView globally.
  */
-case class StringViewToOmniVarcharCast(child: Expression) extends UnaryExpression with Unevaluable {
+case class StringViewToOmniVarcharCast(child: Expression) extends UnaryExpression {
   override def dataType: DataType = StringType
 
   override def nullable: Boolean = child.nullable
 
   override def prettyName: String = "string_view_to_omni_varchar_cast"
+
+  // This marker is natively materialized by Omni.  It must nevertheless be
+  // executable by Spark when Project validation deliberately falls back at a
+  // StringView/VARCHAR boundary; otherwise the fallback plan is rejected
+  // because Unevaluable expressions cannot run in a vanilla ProjectExec.
+  override def eval(input: InternalRow): Any = child.eval(input)
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    child.genCode(ctx)
 
   override protected def withNewChildInternal(newChild: Expression): StringViewToOmniVarcharCast =
     copy(child = newChild)
@@ -40,13 +51,28 @@ case class StringViewToOmniVarcharCast(child: Expression) extends UnaryExpressio
  * for a literal compared (EQ/NEQ) with a StringView column, so native resolves the {SV,SV} comparison
  * (native has no {SV,VARCHAR} comparison overload). The Catalyst dataType stays StringType.
  */
-case class StringViewLiteral(literal: Literal) extends UnaryExpression with Unevaluable {
+case class StringViewLiteral(literal: Literal) extends UnaryExpression {
   override def child: Expression = literal
   override def dataType: DataType = StringType
   override def nullable: Boolean = literal.nullable
   override def prettyName: String = "string_view_literal"
+  override def foldable: Boolean = literal.foldable
+  override def eval(input: InternalRow): Any = literal.eval(input)
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    literal.genCode(ctx)
   override protected def withNewChildInternal(newChild: Expression): StringViewLiteral =
     copy(literal = newChild.asInstanceOf[Literal])
+}
+
+/** Explicit native VARCHAR-to-StringView producer used to align Union branches. */
+case class OmniVarcharToStringViewCast(child: Expression) extends UnaryExpression {
+  override def dataType: DataType = StringType
+  override def nullable: Boolean = child.nullable
+  override def prettyName: String = "omni_varchar_to_string_view_cast"
+  override def eval(input: InternalRow): Any = child.eval(input)
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = child.genCode(ctx)
+  override protected def withNewChildInternal(newChild: Expression): OmniVarcharToStringViewCast =
+    copy(child = newChild)
 }
 
 object StringViewToOmniVarcharCast {
@@ -74,4 +100,47 @@ object StringViewToOmniVarcharCast {
   /** True if `attr` is a StringType column whose physical Omni type is StringView. */
   def isPhysicalStringView(attr: Attribute): Boolean =
     attr.dataType == StringType && isPhysicalStringView(attr.metadata)
+
+  /** Physical result inference. Only value inputs select an overload; predicates do not. */
+  def producesStringView(expr: Expression, physical: Attribute => Boolean): Boolean = {
+    def sv(e: Expression): Boolean = producesStringView(e, physical)
+    def values(es: Seq[Expression]): Boolean =
+      es.nonEmpty && es.forall(_.dataType == StringType) &&
+        (es.exists(sv) || es.forall(_.isInstanceOf[Literal]))
+    expr.dataType == StringType && (expr match {
+      case a: Attribute => physical(a)
+      case _: StringViewLiteral | _: OmniVarcharToStringViewCast => true
+      case _: StringViewToOmniVarcharCast => false
+      case a: Alias => sv(a.child)
+      case s: Substring => sv(s.str)
+      case u: Upper => sv(u.child)
+      case l: Lower => sv(l.child)
+      case t: StringTrim => t.trimStr.isEmpty && sv(t.srcStr)
+      case t: StringTrimLeft => t.trimStr.isEmpty && sv(t.srcStr)
+      case t: StringTrimRight => t.trimStr.isEmpty && sv(t.srcStr)
+      case c: Concat => c.children.exists(sv)
+      case i: If => values(Seq(i.trueValue, i.falseValue))
+      case c: CaseWhen => values(c.branches.map(_._2) ++ c.elseValue.toSeq)
+      case c: Coalesce => values(c.children)
+      case _ => false
+    })
+  }
+
+  def markStringViewValues(expr: Expression, physical: Attribute => Boolean): Expression = {
+    def mark(e: Expression): Expression = e match {
+      case l: Literal if l.dataType == StringType => StringViewLiteral(l)
+      case other if other.dataType == StringType && !producesStringView(other, physical) =>
+        OmniVarcharToStringViewCast(other)
+      case other => other
+    }
+    if (!producesStringView(expr, physical)) return expr
+    expr match {
+      case i: If => i.copy(trueValue = mark(i.trueValue), falseValue = mark(i.falseValue))
+      case c: CaseWhen => c.copy(
+        branches = c.branches.map { case (condition, value) => condition -> mark(value) },
+        elseValue = Some(mark(c.elseValue.getOrElse(Literal(null, StringType)))))
+      case c: Coalesce => c.copy(children = c.children.map(mark))
+      case other => other
+    }
+  }
 }

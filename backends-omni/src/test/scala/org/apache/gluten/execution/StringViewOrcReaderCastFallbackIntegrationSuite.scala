@@ -204,8 +204,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val hasSortTransformer = nodes.exists(_.isInstanceOf[SortExecTransformer])
         val hasSparkSort = nodes.exists(_.getClass.getSimpleName == "SortExec")
 
-        // Sanity check (from previous tests)
-        assert(hasFallbackCast, "expected StringViewToOmniVarcharCast materialize")
+        // Sanity check (from previous tests): Sort is now SV-capable -- no cast at all.
+        assert(!hasFallbackCast, "did not expect StringViewToOmniVarcharCast materialize")
         assert(hasSortTransformer, "expected SortExecTransformer")
         assert(!hasSparkSort, "should not fall back to vanilla Spark SortExec")
 
@@ -213,11 +213,10 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         assertPlan("AFTER", testId, plan,"""
           OmniColumnarToRow
           +- SortExecTransformer [s ASC NULLS FIRST], false, 0
-          +- ProjectExecTransformer [string_view_to_omni_varchar_cast(s) AS s]
           +- FileScanTransformer orc-native [s] Batched: true, DataFilters: [], Format: ORC-NATIVE, Location: InMemoryFileIndex(1 paths)[file:path], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<s:string> NativeFilters: []
         """.stripMargin)
 
-        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 1)
+        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 100)
 
         // Query execution's result check
         val rows = df.collect().map(_.getString(0)).toSeq
@@ -230,8 +229,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("s")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast anywhere, Sort is SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 100)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted
@@ -294,12 +293,11 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         assertPlan("AFTER", testId, plan,"""
           OmniColumnarToRow
           +- SortExecTransformer [color ASC NULLS FIRST], false, 0
-          +- ProjectExecTransformer [string_view_to_omni_varchar_cast(color) AS color]
-          +- FilterExecTransformer (((isnotnull(name) AND isnotnull(color)) AND NOT (name = string_view_literal(Mark))) AND NOT (color = string_view_literal(shortcol)))
+          +- OmniFilterExecTransformer (((isnotnull(name) AND isnotnull(color)) AND NOT (name = string_view_literal(Mark))) AND NOT (color = string_view_literal(shortcol))), [color]
           +- FileScanTransformer orc-native [name,color] Batched: true, DataFilters: [], Format: ORC-NATIVE, Location: InMemoryFileIndex(1 paths)[file:path], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<name:string,color:string> NativeFilters: []
         """.stripMargin)
 
-        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 2)
+        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 100)
 
         // Execute the query
         val rows = df.collect().map(_.getString(0)).toSeq
@@ -311,8 +309,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("color")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast anywhere, Filter and Sort are both SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 100)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted
@@ -384,8 +382,7 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
 
         val plan = df.queryExecution.executedPlan
 
-        // After StringView falls back to Varchar, it does not return to StringView,
-        // even if later operators support StringView
+        // Window consumes StringView directly, so no cast Project is inserted below it.
         assertPlan("AFTER", testId, plan,"""
           OmniColumnarToRow
           +- ProjectExecTransformer [rank, name]
@@ -394,12 +391,12 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
           +- RowToOmniColumnar
           +- Exchange
           +- OmniColumnarToRow
-          +- ProjectExecTransformer [string_view_to_omni_varchar_cast(name) AS name, score]
-          +- FilterExecTransformer (isnotnull(subject) AND (subject = string_view_literal(Mathematics)))
+          +- OmniFilterExecTransformer (isnotnull(subject) AND (subject = string_view_literal(Mathematics))), [name, score]
           +- FileScanTransformer orc-native [name,subject,score] Batched: true, DataFilters: [], Format: ORC-NATIVE, Location: InMemoryFileIndex(1 paths)[file:path], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<name:string,subject:string,score:int> NativeFilters: []
         """.stripMargin)
 
-        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 2)
+        // No operator materializes VARCHAR: name stays StringView from the scan through Window.
+        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 100)
 
         val rows = df.collect().map(el => (el.getInt(0), el.getString(1))).toSeq
         val expected = Seq((1, "Max"), (2, "Adam"), (3, "Dean"), (4, "Michael"), (5, "John"), (6, "Victor"))
@@ -411,8 +408,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("name")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast, Sort alone is SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 100)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted
@@ -483,6 +480,7 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
 
         val plan = df.queryExecution.executedPlan
 
+        // Window consumes StringView directly, so no cast Project is inserted below it.
         assertPlan("AFTER", testId, plan,"""
           OmniColumnarToRow
           +- ProjectExecTransformer [subject, sum_gradeL]
@@ -491,11 +489,12 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
           +- RowToOmniColumnar
           +- Exchange
           +- OmniColumnarToRow
-          +- ProjectExecTransformer [string_view_to_omni_varchar_cast(subject) AS subject, grade]
+          +- ProjectExecTransformer [subject, grade]
           +- FileScanTransformer orc-native [school_id,subject,grade] Batched: true, DataFilters: [isnotnull(school_id), (school_id = 1)], Format: ORC-NATIVE, Location: InMemoryFileIndex(1 paths)[file:path], PartitionFilters: [], PushedFilters: [IsNotNull(school_id), EqualTo(school_id,1)], ReadSchema: struct<school_id:int,subject:string,grade:int> NativeFilters: [isnotnull(school_id),(school_id = 1)]
         """.stripMargin)
 
-        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 1)
+        // No operator materializes VARCHAR: subject stays StringView from the scan through Window.
+        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 100)
 
         val rows = df.collect().map(el => (el.getString(0), el.getLong(1))).toSeq
         val expected = Seq(("Mathematics", 12), ("Mathematics", 12), ("Mathematics", 12), ("Geography", 2), ("History", 5), ("History", 5))
@@ -508,8 +507,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("subject")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast, Sort alone is SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 100)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted
@@ -581,8 +580,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("s")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast, Sort alone is SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, infinity)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted
@@ -659,8 +658,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("name")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast, Sort alone is SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, infinity)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted
@@ -676,7 +675,7 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
     }
   }
 
-  test("aggr-sql: SQL query, aggregation doesn't support SV") {
+  test("aggr-sql: SQL query, HashAggregate now supports SV group keys natively") {
     withTempPath { dir =>
       import testImplicits._
 
@@ -733,6 +732,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
 
         val plan = df.queryExecution.executedPlan
 
+        // HashAggregate now accepts a StringView group key natively (flag on) -- Filter and the
+        // scan both stay StringView too, no cast anywhere.
         assertPlan("AFTER", testId, plan,"""
           OmniColumnarToRow
           +- OmniHashAggregateTransformer(keys=[sport], functions=[sum(score)], isStreamingAgg=false, output=[sport, team_scoreL])
@@ -741,12 +742,11 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
           +- Exchange
           +- OmniColumnarToRow
           +- OmniAdaptiveHashAggregateTransformer(keys=[sport], functions=[partial_sum(score)], isStreamingAgg=false, output=[sport, sumL])
-          +- ProjectExecTransformer [string_view_to_omni_varchar_cast(sport) AS sport, score]
-          +- FilterExecTransformer (isnotnull(name) AND NOT (name = string_view_literal(Michael)))
+          +- OmniFilterExecTransformer (isnotnull(name) AND NOT (name = string_view_literal(Michael))), [sport, score]
           +- FileScanTransformer orc-native [name,sport,score] Batched: true, DataFilters: [], Format: ORC-NATIVE, Location: InMemoryFileIndex(1 paths)[file:path], PartitionFilters: [], PushedFilters: [], ReadSchema: struct<name:string,sport:string,score:int> NativeFilters: []
         """.stripMargin)
 
-        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 2)
+        probeStringViewToOmniVarcharCast("AFTER", testId, plan, 100)
 
         val rows = df.collect().map(el => (el.getString(0), el.getLong(1))).toSeq
         val expected = Seq(("Basketball-long-long", 24), ("Football", 25)).map(el => (el._1, el._2.toLong))
@@ -757,8 +757,8 @@ class StringViewOrcReaderCastFallbackIntegrationSuite extends SharedSparkSession
         val path2 = s"${path}/idempotent"
         val tempDF = spark.read.orc(path)
           .sortWithinPartitions("name")
-        // Orc read + sort triggers SV->Varchar cast
-        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 1)
+        // Orc read + sort: no cast, Sort alone is SV-capable.
+        probeStringViewToOmniVarcharCast("IDEMPOTENT", testId, tempDF.queryExecution.executedPlan, 100)
         tempDF.repartition(1).write.orc(path2)
 
         // Execution of the same query, but on data that has been casted

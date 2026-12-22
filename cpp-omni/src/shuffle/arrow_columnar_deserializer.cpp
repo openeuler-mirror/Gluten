@@ -92,11 +92,6 @@ void DeserializeArrowBufferToOmniVector(
     }
   } else if (pt == OmniPhysicalType::BINARY) {
     // ---- variable-width: offsets + values ----
-    auto charVec =
-        reinterpret_cast<Vector<LargeStringContainer<std::string_view>>*>(
-            omniVec);
-    charVec->Expand(rowCount);
-
     if (bufIdx + 1 >= buffers.size()) {
       LogsError("DeserializeArrowBufferToOmniVector BINARY offsets/values buffer index out of range: "
                 "bufIdx=%zu buffersSize=%zu typeId=%d rowCount=%d",
@@ -112,14 +107,56 @@ void DeserializeArrowBufferToOmniVector(
       throw std::runtime_error("DeserializeArrowBufferToOmniVector: BINARY buffer is null");
     }
 
-    char* valuesAddress =
-        unsafe::UnsafeStringVector::ExpandStringBuffer(charVec,
-                                                       values->size());
-    auto offsetsAddress =
-        static_cast<uint8_t*>(VectorHelper::UnsafeGetOffsetsAddr(omniVec));
-
-    std::memcpy(valuesAddress, values->data(), values->size());
-    std::memcpy(offsetsAddress, offsets->data(), offsets->size());
+    if (desc.typeId == omniruntime::type::OMNI_STRING_VIEW) {
+      auto stringViewVec = reinterpret_cast<Vector<StringView>*>(omniVec);
+      stringViewVec->Expand(rowCount);
+      const auto* offsetData = reinterpret_cast<const int32_t*>(offsets->data());
+      if (offsets->size() != static_cast<int64_t>(rowCount + 1) * sizeof(int32_t) ||
+          offsetData[0] != 0) {
+        throw std::runtime_error("DeserializeArrowBufferToOmniVector: invalid StringView offsets");
+      }
+      // Batch materialization (same scheme as the broadcast JNI path in jni_vector.cpp):
+      // pass 1 validates every offset and sizes the non-inline payload, so the vector's string
+      // buffer is allocated once; pass 2 writes descriptors directly. The previous per-row
+      // SetValue re-checked capacity on every row and, on each GrowStringBuffer, relocated all
+      // descriptors written so far -- the dominant read-side cost for long-string shuffles.
+      uint64_t nonInlineBytes = 0;
+      for (int32_t row = 0; row < rowCount; ++row) {
+        const int32_t start = offsetData[row];
+        const int32_t end = offsetData[row + 1];
+        if (start < 0 || end < start || end > values->size()) {
+          throw std::runtime_error("DeserializeArrowBufferToOmniVector: invalid StringView offset range");
+        }
+        if (static_cast<size_t>(end - start) > StringView::kInlineSize) {
+          nonInlineBytes += static_cast<uint64_t>(end - start);
+        }
+      }
+      char* dest = nonInlineBytes > 0 ? stringViewVec->AllocateStringBytes(nonInlineBytes) : nullptr;
+      const char* src = reinterpret_cast<const char*>(values->data());
+      for (int32_t row = 0; row < rowCount; ++row) {
+        const int32_t start = offsetData[row];
+        const int32_t length = offsetData[row + 1] - start;
+        if (static_cast<size_t>(length) <= StringView::kInlineSize) {
+          // Inline payload is copied into the 16-byte descriptor itself. Null slots carry an
+          // empty range here; the null bitmap is written below.
+          stringViewVec->SetNoCopy(row, StringView(length == 0 ? "" : src + start, length));
+          continue;
+        }
+        std::memcpy(dest, src + start, static_cast<size_t>(length));
+        stringViewVec->SetNoCopy(row, StringView(dest, length));
+        dest += length;
+      }
+      // Every non-inline byte now lives in this vector's own string buffer.
+      stringViewVec->MarkVerifiedOwnedPayload();
+    } else
+    {
+      auto charVec = reinterpret_cast<Vector<LargeStringContainer<std::string_view>>*>(omniVec);
+      charVec->Expand(rowCount);
+      char* valuesAddress = unsafe::UnsafeStringVector::ExpandStringBuffer(charVec, values->size());
+      auto offsetsAddress = static_cast<uint8_t*>(VectorHelper::UnsafeGetOffsetsAddr(omniVec));
+      std::memcpy(valuesAddress, values->data(), values->size());
+      std::memcpy(offsetsAddress, offsets->data(), offsets->size());
+    }
 
     if (validity != nullptr) {
       uint8_t* omniNulls = unsafe::UnsafeBaseVector::GetNulls(omniVec);

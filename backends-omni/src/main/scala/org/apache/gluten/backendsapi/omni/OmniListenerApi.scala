@@ -59,7 +59,7 @@ class OmniListenerApi extends ListenerApi with Logging {
     }
     // The coordinator follows each SparkContext even when native/UDF static
     // initialization was already completed in this JVM.
-    if (conf.getBoolean("spark.gluten.omni.buildHashTableOncePerExecutor.enabled", false)) {
+    if (buildHashTableOncePerExecutor(conf)) {
       OmniBroadcastCacheRpc.startDriver(sc)
     }
   }
@@ -90,8 +90,19 @@ class OmniListenerApi extends ListenerApi with Logging {
     OmniBroadcastCacheRpc.onDriverMessage(message)
   }
 
+  // BHJ hash-table reuse: explicit spark.gluten.omni.buildHashTableOncePerExecutor.enabled wins,
+  // unset follows spark.omni.stringview.enabled. Must match what native reads from the runtime
+  // conf (GlutenConfig.getOmniConf applies the same resolver).
+  private def buildHashTableOncePerExecutor(conf: SparkConf): Boolean =
+    GlutenConfig.followsOmniStringView(
+      conf.getOption, GlutenConfig.OMNI_BUILD_HASH_TABLE_ONCE_PER_EXECUTOR_KEY)
+
   private def startBroadcastCache(conf: SparkConf, pc: PluginContext): Unit = {
-    if (!conf.getBoolean("spark.gluten.omni.buildHashTableOncePerExecutor.enabled", false)) {
+    val enabled = buildHashTableOncePerExecutor(conf)
+    logInfo(s"${GlutenConfig.OMNI_BUILD_HASH_TABLE_ONCE_PER_EXECUTOR_KEY} effective=$enabled " +
+      s"(explicit=${conf.getOption(GlutenConfig.OMNI_BUILD_HASH_TABLE_ONCE_PER_EXECUTOR_KEY)}, " +
+      s"stringview=${conf.getOption(GlutenConfig.OMNI_STRING_VIEW_ENABLED_KEY)})")
+    if (!enabled) {
       return
     }
     initializeBroadcastCache(conf)
@@ -106,7 +117,7 @@ class OmniListenerApi extends ListenerApi with Logging {
   }
 
   private def initializeBroadcastCache(conf: SparkConf): Unit = {
-    if (!conf.getBoolean("spark.gluten.omni.buildHashTableOncePerExecutor.enabled", false)) {
+    if (!buildHashTableOncePerExecutor(conf)) {
       return
     }
     val maxBytes = conf.getSizeAsBytes(

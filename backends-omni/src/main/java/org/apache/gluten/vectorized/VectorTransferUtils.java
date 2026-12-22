@@ -243,6 +243,7 @@ public class VectorTransferUtils {
             case "BinaryTypeNode":
             case "VarCharTypeNode":
             case "StringTypeNode":
+            case "OmniStringViewTypeNode":
             case "FixedCharTypeNode":
                 VarcharVec varcharVec = new VarcharVec(size, taskPoolAddress);
                 if (value == null) {

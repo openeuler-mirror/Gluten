@@ -34,11 +34,14 @@ object OmniExecUtil extends Logging {
                     newChild: SparkPlan): RDD[OmniSerializerResult] = {
     val sparkContext = newChild.session.sparkContext
     val nullBatchCount = sparkContext.longAccumulator("nullBatchCount")
+    val audit = org.apache.gluten.backendsapi.omni.StringViewAudit.collector(sparkContext)
+    val auditEdge = "broadcast/write/" + newChild.id
     var nullRelationFlag = false
     newChild
       .executeColumnar()
       .mapPartitionsInternal {
         iter =>
+          org.apache.gluten.backendsapi.omni.StringViewAudit.attach(audit)
           val serializer = VecBatchSerializerFactory.create()
           mode match {
             case hashRelMode: HashedRelationBroadcastMode =>
@@ -68,14 +71,15 @@ object OmniExecUtil extends Logging {
               }
               val vectors = transColBatchToOmniVecs(batch)
               val vecBatch = new VecBatch(vectors, batch.numRows())
-
-              val vecBatchSer = serializer.serialize(vecBatch)
-
-              val result = OmniSerializerResult(vecBatch.getRowCount, vecBatchSer)
-              // close omni vec
-              vecBatch.releaseAllVectors()
-              vecBatch.close()
-              result
+              try {
+                if (org.apache.gluten.backendsapi.omni.StringViewAudit.enabled) {
+                  org.apache.gluten.backendsapi.omni.StringViewAudit.checkBatch(
+                    vecBatch.getNativeVectorBatch, auditEdge)
+                }
+                OmniSerializerResult(vecBatch.getRowCount, serializer.serialize(vecBatch))
+              } finally {
+                try vecBatch.releaseAllVectors() finally vecBatch.close()
+              }
             }
           }
       }

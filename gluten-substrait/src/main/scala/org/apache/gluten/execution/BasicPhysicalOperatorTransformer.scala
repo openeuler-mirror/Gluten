@@ -22,16 +22,20 @@ import org.apache.gluten.expression.{ConverterUtils, ExpressionConverter, Expres
 import org.apache.gluten.extension.ValidationResult
 import org.apache.gluten.extension.columnar.transition.Convention
 import org.apache.gluten.metrics.MetricsUpdater
+import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.substrait.`type`.TypeBuilder
 import org.apache.gluten.substrait.SubstraitContext
 import org.apache.gluten.substrait.extensions.ExtensionBuilder
 import org.apache.gluten.substrait.rel.{RelBuilder, RelNode}
 
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.plans.physical.BroadcastPartitioning
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
+import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.utils.StructTypeFWD
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -223,6 +227,25 @@ abstract class ProjectExecTransformerBase(val list: Seq[NamedExpression], val in
 
   override protected def outputExpressions: Seq[NamedExpression] = list
 
+  override def doExecuteBroadcast[T](): Broadcast[T] = {
+    val mode = outputPartitioning match {
+      case BroadcastPartitioning(broadcastMode) => broadcastMode
+      case other =>
+        throw new UnsupportedOperationException(
+          s"$nodeName cannot execute broadcast with non-broadcast partitioning: $other")
+    }
+    val numOutputRows = SQLMetrics.createMetric(sparkContext, "number of output rows")
+    val dataSize = SQLMetrics.createSizeMetric(sparkContext, "data size")
+    val relation = BackendsApiManager.getSparkPlanExecApiInstance.createBroadcastRelation(
+      mode,
+      this,
+      numOutputRows,
+      dataSize)
+    SparkShimLoader.getSparkShims
+      .broadcastInternal(sparkContext, relation.asInstanceOf[Any])
+      .asInstanceOf[Broadcast[T]]
+  }
+
   def getRelNode(
       context: SubstraitContext,
       projectList: Seq[NamedExpression],
@@ -238,13 +261,13 @@ abstract class ProjectExecTransformerBase(val list: Seq[NamedExpression], val in
     if (!validation) {
       RelBuilder.makeProjectRel(input, projExprNodeList, context, operatorId, emitStartIndex)
     } else {
-      // Use a extension node to send the input types through Substrait plan for validation.
-      // NOTE: type-only here (NOT attr-aware). A cast/downgrade ProjectExec sits directly above R2C
-      // in some plan shapes; declaring its input as StringView made native ProjectRel validation
-      // reject it (supportsColumnar=false), which then crashes as a stage-boundary column-support
-      // mismatch. Filter is where StringView inputs actually need attr-aware type emission (for EQ).
+      // Use an extension node to send the input types through the Substrait plan for validation.
+      // This must preserve each attribute's physical variation. In particular, an SV-to-VARCHAR
+      // fallback Project references a type-26 input and produces a type-0 result; describing that
+      // input as plain StringType makes the field reference and the input schema disagree, causing
+      // native ProjectRel validation to reject the whole stage.
       val inputTypeNodeList = originalInputAttributes
-        .map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        .map(ConverterUtils.getTypeNode)
         .asJava
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(

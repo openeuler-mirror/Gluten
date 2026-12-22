@@ -31,6 +31,7 @@ import nova.hetu.omniruntime.vector.DoubleVec;
 import nova.hetu.omniruntime.vector.IntVec;
 import nova.hetu.omniruntime.vector.LongVec;
 import nova.hetu.omniruntime.vector.ShortVec;
+import nova.hetu.omniruntime.vector.StringViewVec;
 import nova.hetu.omniruntime.vector.VarcharVec;
 import nova.hetu.omniruntime.vector.FloatVec;
 import nova.hetu.omniruntime.vector.ByteVec;
@@ -192,6 +193,10 @@ public class ShuffleDataSerializer {
                 type = DataTypes.StringType;
                 vec = new VarcharVec(vecNativeId);
                 break;
+            case OMNI_STRING_VIEW:
+                type = DataTypes.StringType;
+                vec = new StringViewVec(vecNativeId);
+                break;
             case OMNI_DECIMAL128:
                 type = DataTypes.createDecimalType(precision, scale);
                 vec = new Decimal128Vec(vecNativeId);
@@ -280,6 +285,7 @@ public class ShuffleDataSerializer {
             case OMNI_VARBINARY:
             case OMNI_VARCHAR:
             case OMNI_CHAR:
+            case OMNI_STRING_VIEW:
                 return DataTypes.StringType;
             case OMNI_DECIMAL128:
                 if (omniDataType instanceof DecimalDataType) {

@@ -9,14 +9,19 @@
 
 #include <nlohmann/json.hpp>
 
+#include "type/decimal128.h"
 #include "util/omni_exception.h"
 #include "vector/string_view.h"
 #include "vector/vector_helper.h"
 
 namespace gluten {
 using omniruntime::type::DataTypeId;
+using omniruntime::type::Decimal128;
+using omniruntime::type::int128_t;
 using omniruntime::type::OMNI_BOOLEAN;
 using omniruntime::type::OMNI_BYTE;
+using omniruntime::type::OMNI_DECIMAL128;
+using omniruntime::type::OMNI_DECIMAL64;
 using omniruntime::type::OMNI_DOUBLE;
 using omniruntime::type::OMNI_FLOAT;
 using omniruntime::type::OMNI_INT;
@@ -80,9 +85,37 @@ DataTypeId SparkTypeToOmniType(const nlohmann::json &typeNode)
     if (typeName == "string") {
         return OMNI_STRING_VIEW;
     }
+    // Spark's DecimalType.typeName serializes as "decimal(precision,scale)"; scale isn't needed
+    // here (it's carried by the query's own output schema, not by this raw-bytes converter). Only
+    // precision decides the UnsafeRow layout: Spark stores a "compact" decimal (precision <=
+    // Decimal.MAX_LONG_DIGITS, i.e. 18) as a fixed 8-byte long in the row's fixed-width region
+    // (same layout FillPrimitiveColumn<int64_t> already reads for OMNI_LONG); a wider decimal is
+    // stored like a variable-length field (offset+length pointing at a big-endian two's-complement
+    // BigInteger byte array), matching OMNI_VARCHAR's (offset,length) layout but different content.
+    if (typeName.rfind("decimal(", 0) == 0) {
+        const auto commaPos = typeName.find(',');
+        if (commaPos != std::string::npos && commaPos > 8) {
+            const auto precision = std::stoi(typeName.substr(8, commaPos - 8));
+            constexpr int32_t kMaxCompactDecimalPrecision = 18; // Spark Decimal.MAX_LONG_DIGITS
+            return precision <= kMaxCompactDecimalPrecision ? OMNI_DECIMAL64 : OMNI_DECIMAL128;
+        }
+    }
 
     throw omniruntime::exception::OmniException("UNSUPPORTED_ERROR",
         "Unsupported Spark type for Omni native row-to-columnar: " + typeName);
+}
+
+// Spark's UnsafeRow stores a non-compact Decimal's unscaled value the same way it stores a
+// variable-length field: an (offset, length) pair pointing at `BigInteger.toByteArray()` — the
+// minimal-length, big-endian, two's-complement byte encoding. Convert that directly into an
+// int128_t (sign-extending from the leading byte's sign bit), then into a Decimal128.
+Decimal128 BigEndianBytesToDecimal128(const uint8_t *bytes, int32_t length)
+{
+    int128_t value = (length > 0 && (bytes[0] & 0x80) != 0) ? -1 : 0;
+    for (int32_t i = 0; i < length; ++i) {
+        value = static_cast<int128_t>((static_cast<unsigned __int128>(value) << 8)) | bytes[i];
+    }
+    return Decimal128(value);
 }
 
 template <typename T>
@@ -214,6 +247,26 @@ void OmniRowToColumnarConverter::FillColumn(BaseVector *vector,
         case OMNI_DOUBLE:
             FillPrimitiveColumn<double>(vector, columnIdx, fieldOffset, rowOffsets, memoryAddress);
             return;
+        case OMNI_DECIMAL64:
+            // Compact decimal (precision <= 18): Spark stores the unscaled value as a plain 8-byte
+            // long in the row's fixed-width region, identical layout to OMNI_LONG.
+            FillPrimitiveColumn<int64_t>(vector, columnIdx, fieldOffset, rowOffsets, memoryAddress);
+            return;
+        case OMNI_DECIMAL128: {
+            auto *typedVector = reinterpret_cast<Vector<Decimal128> *>(vector);
+            for (int32_t pos = 0; pos < static_cast<int32_t>(rowOffsets.size()); ++pos) {
+                auto *rowAddress = memoryAddress + rowOffsets[pos];
+                if (IsNull(rowAddress, columnIdx)) {
+                    typedVector->SetNull(pos);
+                    continue;
+                }
+                const auto bytes = ReadUnsafeRowString(rowAddress, fieldOffset);
+                typedVector->SetValue(pos,
+                    BigEndianBytesToDecimal128(
+                        reinterpret_cast<const uint8_t *>(bytes.data()), static_cast<int32_t>(bytes.size())));
+            }
+            return;
+        }
         case OMNI_VARCHAR: {
             auto *typedVector = reinterpret_cast<Vector<LargeStringContainer<std::string_view>> *>(vector);
             for (int32_t pos = 0; pos < static_cast<int32_t>(rowOffsets.size()); ++pos) {

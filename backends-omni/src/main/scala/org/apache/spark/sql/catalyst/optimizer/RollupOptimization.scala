@@ -4,9 +4,10 @@ import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution.{ExpandExecTransformer, OmniHashAggregateExecTransformer, OmniRollUpOptimizeTransformer, OmniAdaptiveHashAggregateExecTransformer, HashAggregateExecTransformer}
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.expressions.{Literal, StringViewToOmniVarcharCast}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.types.StringType
 
 import scala.math.pow
 
@@ -44,7 +45,16 @@ case class RollupOptimization(session: SparkSession) extends Rule[SparkPlan] {
 
   def transformer(p: HashAggregateExecTransformer): SparkPlan = {
     val expand = p.child.asInstanceOf[ExpandExecTransformer]
-    val isMatchRollupOptimization = matchRollupOptimization(expand)
+    // The native GroupingOperator aggregates the finest grouping set once and rolls the coarser sets
+    // up from that result; StringView grouping keys flow through it (vectorized projections, SV
+    // HashAgg keys). Only a string-valued aggregate over a StringView input (MIN/MAX/FIRST/LAST) has
+    // an intermediate buffer type this transformer does not declare as StringView, so keep the
+    // plain Expand + HashAgg path for that shape.
+    val stringViewStringAggregate = p.aggregateExpressions.exists { ae =>
+      ae.aggregateFunction.dataType == StringType &&
+        ae.aggregateFunction.references.exists(a => StringViewToOmniVarcharCast.isPhysicalStringView(a))
+    }
+    val isMatchRollupOptimization = !stringViewStringAggregate && matchRollupOptimization(expand)
     if (isMatchRollupOptimization) {
       // The sparkPlan: ColumnarExpandExec -> ColumnarHashAggExec => ColumnarExpandExec -> ColumnarHashAggExec -> ColumnarOptRollupExec.
       // ColumnarHashAggExec handles the first combination by Partial mode, i.e. projections[0].

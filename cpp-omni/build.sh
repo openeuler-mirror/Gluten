@@ -59,14 +59,12 @@ if [ $# != 0 ] ; then
     options="$options -DCMAKE_BUILD_TYPE=Release"
   fi
   cmake .. $options \
-    -DBUILD_CPP_TESTS=ON \
-    -DSTRINGVIEW_ENABLE=${STRINGVIEW_ENABLE:-OFF}
+    -DBUILD_CPP_TESTS=ON
 else
   echo "-- Enable Release"
   cmake .. \
     -DCMAKE_BUILD_TYPE=Release \
-    -DBUILD_CPP_TESTS=OFF \
-    -DSTRINGVIEW_ENABLE=${STRINGVIEW_ENABLE:-OFF}
+    -DBUILD_CPP_TESTS=OFF
 fi
 
 make -j$(nproc)
