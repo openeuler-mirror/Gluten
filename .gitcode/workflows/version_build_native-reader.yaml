@@ -12,6 +12,13 @@ on:
       Gluten_branch:
         required: true
         type: string
+    secrets:
+      BOOSTKIT_OBS_OIDC_TRUST_Nightly:
+        description: '华为云 OBS OIDC 身份提供商名称（Nightly）'
+        required: true
+      BOOSTKIT_OBS_IAM_ACCOUNT_Nightly:
+        description: '华为云 OBS IAM 账号 ID（Nightly）'
+        required: true
 jobs:
   JOB_Compile:
     name: native reader Build
@@ -36,7 +43,7 @@ jobs:
         run: |-
           git clone -b ${{ env.boostkit_bigdata_branch }} ${{ env.boostkit_bigdata_url }} boostkit-bigdata
           bash gluten/.gitcode/scripts/native_reader_build.sh
-      - name: upload native reader artifact
+      - name: upload gluten artifact
         uses: upload-artifact
         with:
           name: buildcache/omniop_native_reader/${{ env.boostkit_bigdata_branch }}/${{ inputs.module }}/latest
@@ -44,10 +51,10 @@ jobs:
       - name: oidc-auth
         uses: huaweicloud-oidc-auth
         with:
-          audience: boostkit_nightly_trust
+          audience: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
           region: cn-north-4
-          agency_urn: iam::ac0cbc538fb4420586273f8cd64df3e0:agency:boostkit_nightly_trust
-          provider_urn: iam::ac0cbc538fb4420586273f8cd64df3e0:oidcProvider:boostkit_nightly_trust
+          agency_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:agency:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          provider_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:oidcProvider:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
       - name: upload native reader latest
         id: upload_obs_latest
         uses: obs-upload

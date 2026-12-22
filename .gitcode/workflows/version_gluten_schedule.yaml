@@ -1,8 +1,9 @@
 name: Gluten Version Schedule
 
 on:
+  workflow_dispatch:
   schedule:
-    - cron: '55 22 * * 1-7'
+    - cron: '55 22 * * *'
 
 env:
   docker_img_openeuler2203: swr.cn-north-4.myhuaweicloud.com/cloud_boostkit/openeuler_22.03_lts_sp3:omnioperator_arm_02
@@ -19,6 +20,9 @@ stages:
           docker_img: ${{ env.docker_img_openeuler2203 }}
           module: openEuler22.03_JDK8
           Gluten_branch: master
+        secrets:
+          BOOSTKIT_OBS_OIDC_TRUST_Nightly: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          BOOSTKIT_OBS_IAM_ACCOUNT_Nightly: ${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}
   stage2:
     name: Gluten release
     select: selected_by_default
@@ -32,6 +36,9 @@ stages:
           jdk_version: '8'
           Gluten_branch: master
           componentVersion: '26.3.0.B001'
+        secrets:
+          BOOSTKIT_OBS_OIDC_TRUST_Nightly: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          BOOSTKIT_OBS_IAM_ACCOUNT_Nightly: ${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}
       gluten_omni_commercial_1230:
         name: gluten omni_commercial_1230
         uses: .gitcode/workflows/version_build_gluten.yaml
@@ -41,7 +48,10 @@ stages:
           jdk_version: '8'
           Gluten_branch: omni_commercial_1230
           componentVersion: '26.3.0.B001'
-      gluten_gluten_1.3.0_velox_930:
+        secrets:
+          BOOSTKIT_OBS_OIDC_TRUST_Nightly: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          BOOSTKIT_OBS_IAM_ACCOUNT_Nightly: ${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}
+      gluten_gluten_1_3_0_velox_930:
         name: gluten gluten_1.3.0_velox_930
         uses: .gitcode/workflows/version_build_gluten.yaml
         with:
@@ -50,3 +60,6 @@ stages:
           jdk_version: '8'
           Gluten_branch: gluten_1.3.0_velox_930
           componentVersion: '26.3.0.B001'
+        secrets:
+          BOOSTKIT_OBS_OIDC_TRUST_Nightly: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          BOOSTKIT_OBS_IAM_ACCOUNT_Nightly: ${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}
