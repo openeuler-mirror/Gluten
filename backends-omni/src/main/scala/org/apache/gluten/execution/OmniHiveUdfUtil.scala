@@ -23,6 +23,8 @@ import org.apache.spark.sql.expression.UDFResolver
  * Detects whether an expression is a Spark Hive UDF (Simple/Generic/UDAF/UDTF).
  */
 object OmniHiveUdfUtil {
+  def isHiveUdtf(expr: Expression): Boolean = expr.isInstanceOf[HiveGenericUDTF]
+
   def isHiveUdf(expr: Expression): Boolean = expr match {
     case _: HiveSimpleUDF => true
     case _: HiveGenericUDF => true
