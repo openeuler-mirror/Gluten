@@ -39,6 +39,17 @@ public class OmniColumnarBatchInIterator extends ColumnarBatchInIterator{
   public long next() {
     // Get ColumnarBatch and transfer to VecBatch, then pass to native.
     final ColumnarBatch next = delegated.next();
-    return VectorTransferUtils.nativeColumnarBatch2VecBatch(next).getNativeVectorBatch();
+    final nova.hetu.omniruntime.vector.VecBatch batch = VectorTransferUtils.nativeColumnarBatch2VecBatch(next);
+    try {
+      if (org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.enabled()) {
+        org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.checkBatch(batch.getNativeVectorBatch(),
+            "jni/input/" + System.identityHashCode(this));
+      }
+      return batch.getNativeVectorBatch(); // ownership transfers to native
+    } catch (RuntimeException error) {
+      batch.close(); // detach the temporary container; input still owns its Vecs
+      next.close();
+      throw error;
+    }
   }
 }

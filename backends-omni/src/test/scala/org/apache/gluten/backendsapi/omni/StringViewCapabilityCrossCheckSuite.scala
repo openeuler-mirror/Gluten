@@ -54,6 +54,8 @@ class StringViewCapabilityCrossCheckSuite extends SparkFunSuite {
     "Ascii" -> "ascii",
     "Concat" -> "concat",
     "Substring" -> "substr",
+    "Upper" -> "upper",
+    "Lower" -> "lower",
     "StringTrim" -> "Trim",
     "StringTrimLeft" -> "LTrim",
     "StringTrimRight" -> "RTrim")

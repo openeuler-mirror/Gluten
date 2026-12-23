@@ -20,7 +20,7 @@ package org.apache.gluten.utils
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import nova.hetu.omniruntime.`type`._
-import nova.hetu.omniruntime.vector.{ByteVec, BooleanVec, Decimal128Vec, DoubleVec, FloatVec, IntVec, LongVec, ShortVec, VarcharVec, ArrayVec, Vec, VecBatch}
+import nova.hetu.omniruntime.vector.{ByteVec, BooleanVec, Decimal128Vec, DoubleVec, FloatVec, IntVec, LongVec, ShortVec, VarcharVec, StringViewVec, ArrayVec, Vec, VecBatch}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{NullType, ByteType, BooleanType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructType, TimestampType, ArrayType, BinaryType, Metadata}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -64,7 +64,14 @@ class MergeIterator(iter: Iterator[ColumnarBatch], localSchema: StructType,
             vecs(index) = new ByteVec(rowSize, taskPoolAddress)
           case StringType | BinaryType =>
             val vecType: DataType = sparkTypeToOmniType(field.dataType, field.metadata)
-            vecs(index) = new VarcharVec(rowSize, taskPoolAddress)
+            // Dispatch on the real native type: a StringView-marked column (metadata set by
+            // StringViewFallbackRule) must be wrapped in a StringViewVec, not a VarcharVec, or
+            // downstream VariableWidthVec calls (e.g. getValueOffsetsNative) fail with
+            // GET_OFFSETS_FAILED because a StringView vector has no offsets array.
+            vecs(index) = vecType match {
+              case _: StringViewDataType => new StringViewVec(rowSize, taskPoolAddress)
+              case _ => new VarcharVec(rowSize, taskPoolAddress)
+            }
           case ArrayType(elementType, _) =>
             vecs(index) = new ArrayVec(new ArrayDataType(sparkTypeToOmniTypeWithComplex(elementType, Metadata.empty)), 0)
           case dt: DecimalType =>

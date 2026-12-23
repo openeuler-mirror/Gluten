@@ -16,6 +16,7 @@
  */
 package org.apache.gluten.expression
 
+import org.apache.gluten.substrait.`type`.TypeBuilder
 import org.apache.gluten.substrait.expression.{ExpressionBuilder, ExpressionNode}
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
@@ -60,6 +61,22 @@ trait BinaryExpressionTransformer extends ExpressionTransformer {
 }
 
 // ==== Expression transformer basic interface end ====
+
+case class StringViewResultExpressionTransformer(
+    substraitExprName: String,
+    children: Seq[ExpressionTransformer],
+    original: Expression)
+  extends ExpressionTransformer {
+  override def doTransform(args: java.lang.Object): ExpressionNode = {
+    val functionMap = args.asInstanceOf[java.util.HashMap[String, java.lang.Long]]
+    val funcName: String =
+      ConverterUtils.makeFuncName(substraitExprName, original.children.map(_.dataType))
+    val functionId = ExpressionBuilder.newScalarFunction(functionMap, funcName)
+    val childNodes = children.map(_.doTransform(args)).asJava
+    val typeNode = TypeBuilder.makeOmniStringView(nullable)
+    ExpressionBuilder.makeScalarFunction(functionId, childNodes, typeNode)
+  }
+}
 
 case class GenericExpressionTransformer(
     substraitExprName: String,

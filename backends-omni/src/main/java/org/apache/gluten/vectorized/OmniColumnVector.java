@@ -161,6 +161,7 @@ public class OmniColumnVector extends WritableColumnVector {
                 return DataTypes.LongType;
             case "VarCharTypeNode":
             case "StringTypeNode":
+            case "OmniStringViewTypeNode":
             case "FixedCharTypeNode":
                 return DataTypes.StringType;
             case "BinaryTypeNode":

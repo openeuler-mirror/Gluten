@@ -68,14 +68,12 @@ object SubstraitUtil {
   }
 
   def createEnhancement(output: Seq[Attribute]): com.google.protobuf.Any = {
-    val inputTypeNodes = output.map {
-      attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable)
-    }
+    val inputTypeNodes = ConverterUtils.collectAttributeTypeNodes(output)
     // Normally, the enhancement node is only used for plan validation. But here the enhancement
     // is also used in the execution phase. In this case, an empty typeUrlPrefix needs to be passed,
     // so that it can be correctly parsed into JSON string on the cpp side.
     BackendsApiManager.getTransformerApiInstance.packPBMessage(
-      TypeBuilder.makeStruct(false, inputTypeNodes.asJava).toProtobuf)
+      TypeBuilder.makeStruct(false, inputTypeNodes).toProtobuf)
   }
 
   def toSubstraitExpression(

@@ -29,8 +29,13 @@ import org.apache.gluten.extension.columnar.transition.{InsertTransitions, Remov
 import org.apache.gluten.extension.columnar.validator.{Validator, Validators}
 import org.apache.gluten.extension.injector.{Injector, SparkInjector}
 import org.apache.gluten.extension.injector.GlutenInjector.{LegacyInjector, RasInjector}
-import org.apache.gluten.extension.{OmniHLLRewriteRule, OmniPartialProjectRule, RewriteAQEShuffleRead}
-import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject, StringViewFallbackRule}
+import org.apache.gluten.extension.{
+  OmniHLLRewriteRule,
+  OmniPartialProjectRule,
+  RewriteAQEShuffleRead,
+  StringViewBroadcastCastPushdownRule
+}
+import org.apache.spark.sql.catalyst.optimizer.{CombineJoinedAggregates, DedupLeftSemiJoin, MergeSubqueryFilters, PushOrderedLimitThroughAgg, ReorderJoinEnhances, RewriteSelfJoinInInPredicate, RollupOptimization, ShuffleJoinStrategy, RewriteTopNSort, CombineWindowSort, OmniRewriteSubqueryBroadcast, CombineProject, StringViewFallbackRule, StringViewFallbackTagReconcileRule}
 import org.apache.gluten.extension.{FallbackBroadcastHashJoin, FallbackBroadcastHashJoinPrepQueryStage, PushDownFilterToOmniScan, OmniRewriteCollectFuncRule, RewriteAQEShuffleRead, OmniRewriteJoin, AdaptiveHashAggregateRule}
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.internal.Logging
@@ -57,6 +62,9 @@ object OmniRuleApi {
     injector.injectQueryStagePrepRule(FallbackBroadcastHashJoinPrepQueryStage.apply)
     injector.injectQueryStagePrepRule(DedupLeftSemiJoin.apply)
     injector.injectQueryStagePrepRule(s => OmniPartialProjectRule(s))
+    // AQE creates BroadcastQueryStage/InputIterator boundaries after the ordinary post rules
+    // have run. Move a StringView fallback cast inside that stage while it is being prepared.
+    injector.injectQueryStagePrepRule(_ => StringViewBroadcastCastPushdownRule())
     injector.injectPlannerStrategy(_ => ShuffleJoinStrategy)
     injector.injectOptimizerRule(OmniRewriteCollectFuncRule.apply)
     injector.injectOptimizerRule(OmniHLLRewriteRule.apply)
@@ -99,6 +107,12 @@ object OmniRuleApi {
       c => intercept(HeuristicTransform.WithRewrites(validatorBuilder(c.glutenConf), rewrites, offloads)))
 
     // Legacy: Post-transform rules.
+    // Runs right after AddFallbackTags/offload (both inside HeuristicTransform, which runs between
+    // preTransform and postTransform) -- cleans up any StringView physical-type marker left stale on
+    // a FallbackTags-tagged node's own output by StringViewFallbackRule's earlier, pre-validation
+    // optimistic marking (see StringViewFallbackTagReconcileRule's own doc for the full mechanism and
+    // the native crash this fixes).
+    injector.injectPostTransform(_ => StringViewFallbackTagReconcileRule())
     injector.injectPostTransform(_ => V2WritePostRule())
     injector.injectPostTransform(_ => UnionTransformerRule())
     injector.injectPostTransform(_ => RemoveNativeWriteFilesSortAndProject())
@@ -124,6 +138,9 @@ object OmniRuleApi {
       .getExtendedColumnarPostRules()
       .foreach(each => injector.injectPost(c => each(c.session)))
     injector.injectPost(c => ColumnarCollapseTransformStages(c.glutenConf))
+    // After ColumnarCollapseTransformStages inserts InputIteratorTransformer: relocate SV cast
+    // projects off the broadcast build-side consumer edge (TPC-DS q15/q19/q24).
+    injector.injectPost(_ => StringViewBroadcastCastPushdownRule())
 
     // Gluten columnar: Final rules.
     injector.injectFinal(c => RollupOptimization.apply(c.session))

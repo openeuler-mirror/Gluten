@@ -353,11 +353,15 @@ int32_t DecompressionStream::columnarShuffleParseArrowBatch(
             auto dataType = DescriptorToOmniType(desc);
             vecs[i] = omniruntime::vec::VectorHelper::CreateComplexVector(taskPool_, dataType.get(), rowCount);
         } else if (vectorDataTypeId == OMNI_VARCHAR || vectorDataTypeId == OMNI_CHAR ||
-                   vectorDataTypeId == OMNI_VARBINARY) {
+                   vectorDataTypeId == OMNI_VARBINARY
+                   || vectorDataTypeId == OMNI_STRING_VIEW
+        ) {
             // A string column's buffers are [validity, offsets, values]. Size the string buffer
             // to this block's values: the 32 KB default turns a block of a few rows into 32 KB per
-            // column, and downstream operators can keep these vectors alive (the shuffle writer
-            // holds string vectors until it spills or finishes).
+            // column, and downstream operators can keep these vectors alive (e.g. Window PagesIndex
+            // or the shuffle writer holding string vectors until it spills or finishes).
+            // For OMNI_STRING_VIEW, valuesBytes is an upper bound on non-inline payload bytes,
+            // avoiding both 32 KB over-allocation on tiny blocks and GrowStringBuffer reallocations.
             const std::size_t valuesIdx = bufIdx + 2;
             const int64_t valuesBytes = (valuesIdx < batch.buffers.size() && batch.buffers[valuesIdx] != nullptr)
                 ? batch.buffers[valuesIdx]->size() : 0;

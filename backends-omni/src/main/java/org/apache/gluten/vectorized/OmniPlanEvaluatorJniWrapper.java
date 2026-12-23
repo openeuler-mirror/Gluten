@@ -86,4 +86,13 @@ public class OmniPlanEvaluatorJniWrapper implements RuntimeAware {
      * @return indexed entries, builds, hits, retirements, outstanding Spark storage bytes
      */
     public static native long[] nativeBroadcastCacheSnapshot();
+
+    /**
+     * Releases executor-level cached broadcast hash tables that no task currently uses, giving
+     * their Spark storage reservation back so execution memory can grow. Tables in use stay.
+     *
+     * @param targetBytes bytes the caller is short of
+     * @return bytes released (estimate)
+     */
+    public static native long nativeEvictIdleBroadcastHashTables(long targetBytes);
 }

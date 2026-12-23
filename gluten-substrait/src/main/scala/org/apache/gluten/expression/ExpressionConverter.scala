@@ -228,6 +228,9 @@ object ExpressionConverter extends SQLConfHelper with Logging {
     }
 
     expr match {
+      case c: OmniVarcharToStringViewCast =>
+        return OmniVarcharToStringViewCastTransformer(
+          c.prettyName, replaceWithExpressionTransformer0(c.child, attributeSeq, expressionsMap), c)
       case c: StringViewToOmniVarcharCast =>
         return StringViewToOmniVarcharCastTransformer(
           "string_view_to_omni_varchar_cast",
@@ -238,7 +241,34 @@ object ExpressionConverter extends SQLConfHelper with Logging {
       case _ =>
     }
 
+    def boundIsStringView(a: Attribute): Boolean =
+      StringViewToOmniVarcharCast.isPhysicalStringView(
+        Option(attributeSeq).flatMap(_.find(_.exprId == a.exprId)).getOrElse(a))
+    val nativeSv = org.apache.gluten.config.GlutenConfig.get.enableOmniStringView &&
+      StringViewToOmniVarcharCast.producesStringView(expr, boundIsStringView)
+    if (nativeSv) {
+      val marked = StringViewToOmniVarcharCast.markStringViewValues(expr, boundIsStringView)
+      if (marked != expr) return replaceWithExpressionTransformer0(marked, attributeSeq, expressionsMap)
+      expr match {
+        case c: Concat if c.children.size == 1 =>
+          return replaceWithExpressionTransformer0(c.children.head, attributeSeq, expressionsMap)
+        case c: Coalesce if c.children.size == 1 =>
+          return replaceWithExpressionTransformer0(c.children.head, attributeSeq, expressionsMap)
+        case c: Concat if c.children.size > 2 =>
+          val folded = c.children.reduceLeft((left, right) => Concat(Seq(left, right)))
+          return replaceWithExpressionTransformer0(folded, attributeSeq, expressionsMap)
+        case _ =>
+      }
+    }
     val substraitExprName: String = getAndCheckSubstraitName(expr, expressionsMap)
+    if (nativeSv && (expr match {
+      case _: Substring | _: Upper | _: Lower | _: StringTrim | _: StringTrimLeft |
+          _: StringTrimRight | _: Concat | _: Coalesce => true
+      case _ => false
+    })) {
+      return StringViewResultExpressionTransformer(substraitExprName,
+        expr.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)), expr)
+    }
     expr match {
       case c: CreateArray =>
         val children =

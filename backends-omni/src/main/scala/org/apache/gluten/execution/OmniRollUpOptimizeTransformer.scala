@@ -405,8 +405,9 @@ case class OmniRollUpOptimizeTransformer(
       originalInputAttributes: Seq[Attribute] = Seq.empty): AdvancedExtensionNode = {
     val enhancement = if (validation) {
       // Use a extension node to send the input types through Substrait plan for validation.
+      // Attribute-aware: physical-StringView Expand outputs are declared as variation 21.
       val inputTypeNodeList = originalInputAttributes
-        .map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        .map(attr => ConverterUtils.getTypeNode(attr))
         .asJava
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         TypeBuilder.makeStruct(false, inputTypeNodeList).toProtobuf)

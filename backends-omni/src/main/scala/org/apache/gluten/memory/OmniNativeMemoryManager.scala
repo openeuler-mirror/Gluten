@@ -22,6 +22,7 @@ import org.apache.gluten.memory.listener.ReservationListeners
 import org.apache.gluten.memory.memtarget.{MemoryTarget, Spiller, Spillers}
 import org.apache.gluten.proto.MemoryUsageStats
 import org.apache.gluten.utils.ConfigUtil
+import org.apache.gluten.vectorized.OmniPlanEvaluatorJniWrapper
 
 import org.apache.spark.TaskContext
 import org.apache.spark.task.{TaskResource, TaskResources}
@@ -149,6 +150,18 @@ object OmniNativeMemoryManager {
     // The embedded pool is immutable for the NMM lifetime. Resolve the native
     // address once per task instead of crossing JNI for every vector wrapper.
     private val poolAddress = OmniNativeMemoryManagerJniWrapper.getPoolAddress(handle)
+    // The broadcast hash table cache (buildHashTableOncePerExecutor) holds Spark storage memory
+    // as a reservation Spark cannot evict. Before this task spills its own data, give back
+    // cached tables no task is using, so the retried borrow can take that memory. Nothing of
+    // this task is freed, so the spiller reports 0 and repays nothing.
+    spillers.append(new Spiller() {
+      override def spill(self: MemoryTarget, phase: Spiller.Phase, size: Long): Long = {
+        spillInPhase(phase) {
+          OmniPlanEvaluatorJniWrapper.nativeEvictIdleBroadcastHashTables(size)
+          0L
+        }
+      }
+    })
     spillers.append(new Spiller() {
       override def spill(self: MemoryTarget, phase: Spiller.Phase, size: Long): Long = {
         spillInPhase(phase) {

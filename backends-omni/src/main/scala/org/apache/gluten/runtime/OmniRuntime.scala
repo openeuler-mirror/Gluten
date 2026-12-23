@@ -67,8 +67,11 @@ object OmniRuntime {
     val runtimeConf =
       Option(SparkEnv.get).map(_.conf.getAll.toMap).getOrElse(Map.empty[String, String]) ++
         SQLConf.get.getAllConfs
-    val bytes = ConfigUtil.serialize(
-      GlutenConfig.getOmniConf(backendName, GlutenConfigUtil.parseConfig(runtimeConf)))
+    val values = GlutenConfig.getOmniConf(backendName, GlutenConfigUtil.parseConfig(runtimeConf))
+    // Native side resolves the StringView audit mode from the runtime conf (once per task).
+    values.put(org.apache.gluten.backendsapi.omni.StringViewAudit.ModeKey,
+      org.apache.gluten.backendsapi.omni.StringViewAudit.mode)
+    val bytes = ConfigUtil.serialize(values)
     if (context != null) {
       cachedConf.set(new CachedConf(context, backendName, bytes))
     }

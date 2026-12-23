@@ -551,7 +551,74 @@ class GlutenConfig(conf: SQLConf) extends Logging {
   // VARCHAR -> the native comparison bound VARCHAR and read the StringView vector via
   // LargeStringContainer -> SIGSEGV. Both sides must read the flag identically.
   def enableOmniStringView: Boolean =
-    conf.getConfString("spark.omni.stringview.enabled", "false").toBoolean
+    conf.getConfString(OMNI_STRING_VIEW_ENABLED_KEY, "false").toBoolean
+
+  // Default of the StringView operator gates below and of nativeRowToColumnar: an unset key
+  // follows spark.omni.stringview.enabled, an explicit value always wins. The gates were staged
+  // rollout flags (default false); they are validated on TPC-DS SF1000/SF10000 and are part of
+  // every measured StringView run, so stringview.enabled alone now turns the full path on.
+  private def stringViewDefault: String = enableOmniStringView.toString
+
+  // Selects the native RowToColumnar converter. Required whenever an R2C boundary carries
+  // StringView columns (RowToOmniColumnarExec throws otherwise), so it follows stringview.enabled
+  // when unset.
+  def enableOmniNativeRowToColumnar: Boolean =
+    conf.getConfString(OMNI_NATIVE_ROW_TO_COLUMNAR_KEY, stringViewDefault).toBoolean
+
+  // Allow non-streaming batch HashAggregateExec to carry StringView grouping keys and StringView
+  // predicates nested in numeric aggregate arguments. String-valued aggregate inputs still fall
+  // back selectively, and streaming state-store aggregation remains unsupported. Default true and
+  // required by StringViewShuffleIntegrationSuite's native aggregate-key coverage. Read via
+  // getConfString like enableOmniStringView (see the note above) to avoid the same
+  // getConf(ConfigEntry)/getConfString mismatch.
+  def enableOmniStringViewHashAggregate: Boolean =
+    conf.getConfString("spark.omni.stringview.hashAggregate.enabled", "true").toBoolean
+
+  // When true (default), a BroadcastHashJoin whose build side carries string PAYLOAD columns
+  // (but no string join keys) stays columnar under StringView; when false it falls back to vanilla
+  // (the pre-fix blanket guard). Toggle to disable payload broadcast if a regression surfaces.
+  def enableOmniStringViewBroadcastPayload: Boolean =
+    conf.getConfString("spark.omni.stringview.broadcastPayload.enabled", "true").toBoolean
+
+  // Staged rollout flag for the "key" counterpart of enableOmniStringViewBroadcastPayload above.
+  // Unset follows spark.omni.stringview.enabled (see stringViewDefault). When true, a
+  // BroadcastHashJoin whose join key is String-typed is
+  // no longer unconditionally kicked back to row execution by
+  // StringViewBroadcastHashJoinFallback.stringKeyReason. Native join build/probe already handle a
+  // build-side-VARCHAR / probe-side-StringView key mismatch correctly (both sides serialize to the
+  // same content-addressed StringRef before hash/compare, confirmed by reading
+  // join_hash_table_variants.cpp / vector_marshaller.cpp / crc_hasher.h / string_ref.h).
+  def enableOmniStringViewBroadcastKey: Boolean =
+    conf.getConfString("spark.omni.stringview.broadcastKey.enabled", stringViewDefault).toBoolean
+
+  // Staged rollout flag for SortMergeJoinExec, same convention as enableOmniStringViewBroadcastKey
+  // above. Native key comparison handles StringView in SortMergeJoinScanner::keyCompareFuncs; the
+  // flag follows spark.omni.stringview.enabled when unset.
+  def enableOmniStringViewSortMergeJoin: Boolean =
+    conf.getConfString("spark.omni.stringview.sortMergeJoin.enabled", stringViewDefault).toBoolean
+
+  // Staged rollout flag for ExpandExec (ROLLUP/GROUPING SETS), same convention as the flags above.
+  // Native Expand evaluates each grouping set as a vectorized projection: a StringView field is a
+  // zero-copy slice and a nulled-out grouping column is a StringView null literal. Unset follows
+  // spark.omni.stringview.enabled.
+  def enableOmniStringViewExpand: Boolean =
+    conf.getConfString("spark.omni.stringview.expand.enabled", stringViewDefault).toBoolean
+
+  def enableOmniStringViewWrite: Boolean =
+    conf.getConfString("spark.omni.stringview.write.enabled", "false").toBoolean
+
+  // Staged rollout flag for ShuffledHashJoinExec's non-Inner join types (LeftOuter/RightOuter/
+  // FullOuter/LeftSemi/LeftAnti/ExistenceJoin) -- Inner is already unconditionally supported.
+  // Unset follows spark.omni.stringview.enabled. Native is already
+  // join-type-agnostic for StringView here: hash_builder.cpp's InitVariant selects the build-side
+  // key type purely by column type (STRING_VIEW falls to the same StringRef key as VARCHAR,
+  // independent of join type); join_hash_table_variants.cpp's MaterializeStringViewColumns has no
+  // joinType branch; lookup_join.cpp's ConstructBuildStringViewColumn is templated on an
+  // isInnerJoin bool and already handles the non-inner unmatched-row case; lookup_outer_join.cpp's
+  // AppendTo<STRING_VIEW> already covers the FULL/RIGHT-outer unvisited-build-row emitter.
+  def enableOmniStringViewShuffledHashJoinNonInner: Boolean =
+    conf.getConfString(
+      "spark.omni.stringview.shuffledHashJoin.nonInner.enabled", stringViewDefault).toBoolean
 
   def omniRowShuffleColumnsThreshold: Int =
     conf.getConf(COLUMNAR_OMNI_ROW_SHUFFLE_COLUMNS_THRESHOLD)
@@ -823,6 +890,22 @@ object GlutenConfig {
     }
   }
 
+  val OMNI_STRING_VIEW_ENABLED_KEY = "spark.omni.stringview.enabled"
+  val OMNI_NATIVE_ROW_TO_COLUMNAR_KEY =
+    "spark.gluten.sql.columnar.backend.omni.nativeRowToColumnar.enabled"
+  // Omni BHJ hash-table reuse (build once per executor, broadcast cache). Read on the JVM side at
+  // driver/executor start and by native WholeStageResultIterator from the runtime conf.
+  val OMNI_BUILD_HASH_TABLE_ONCE_PER_EXECUTOR_KEY =
+    "spark.gluten.omni.buildHashTableOncePerExecutor.enabled"
+
+  /**
+   * Resolves a switch that follows StringView: an explicit value of `key` wins; when unset it
+   * takes the value of spark.omni.stringview.enabled (false when that is unset too). Used where
+   * only a raw key lookup is available (SparkConf at plugin start, the native runtime conf map).
+   */
+  def followsOmniStringView(lookup: String => Option[String], key: String): Boolean =
+    lookup(key).orElse(lookup(OMNI_STRING_VIEW_ENABLED_KEY)).exists(_.trim.toBoolean)
+
   def prefixOf(backendName: String): String = {
     GLUTEN_CONFIG_PREFIX + backendName
   }
@@ -867,6 +950,10 @@ object GlutenConfig {
       GLUTEN_NUM_TASK_SLOTS_PER_EXECUTOR_KEY)
     nativeConfMap.putAll(conf.filter(e => keys.contains(e._1)).asJava)
     nativeConfMap.putAll(conf.filter(e => e._1.contains("omni")).asJava)
+    // BHJ hash-table reuse follows StringView when unset; native reads only this key.
+    nativeConfMap.put(
+      OMNI_BUILD_HASH_TABLE_ONCE_PER_EXECUTOR_KEY,
+      followsOmniStringView(conf.get, OMNI_BUILD_HASH_TABLE_ONCE_PER_EXECUTOR_KEY).toString)
     // return
     nativeConfMap
   }

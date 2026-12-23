@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.getRawTypeString
 import org.apache.spark.sql.execution
 import org.apache.spark.sql.types.{DataType, _}
+import org.apache.spark.unsafe.types.CalendarInterval
 import com.google.gson.{JsonArray, JsonElement, JsonObject, JsonParser}
 import org.apache.gluten.sql.shims.SparkShimLoader
 import nova.hetu.omniruntime.`type`._
@@ -214,18 +215,33 @@ object OmniExpressionAdaptor extends Logging {
         }
 
       case sub: Subtract =>
-        new JsonObject().put("exprType", "BINARY")
-          .addOmniExpJsonType("returnType", returnDatatype)
-          .put("operator", "SUBTRACT")
-          .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(sub.left, exprsIndexMap))
-          .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(sub.right, exprsIndexMap))
+        tryRewriteDateIntervalArithmetic(sub.left, sub.right, subtract = true, returnDatatype, exprsIndexMap)
+          .getOrElse {
+            new JsonObject().put("exprType", "BINARY")
+              .addOmniExpJsonType("returnType", returnDatatype)
+              .put("operator", "SUBTRACT")
+              .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(sub.left, exprsIndexMap))
+              .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(sub.right, exprsIndexMap))
+          }
 
       case add: Add =>
-        new JsonObject().put("exprType", "BINARY")
-          .addOmniExpJsonType("returnType", returnDatatype)
-          .put("operator", "ADD")
-          .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(add.left, exprsIndexMap))
-          .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(add.right, exprsIndexMap))
+        tryRewriteDateIntervalArithmetic(add.left, add.right, subtract = false, returnDatatype, exprsIndexMap)
+          .orElse(tryRewriteDateIntervalArithmetic(add.right, add.left, subtract = false, returnDatatype, exprsIndexMap))
+          .getOrElse {
+            new JsonObject().put("exprType", "BINARY")
+              .addOmniExpJsonType("returnType", returnDatatype)
+              .put("operator", "ADD")
+              .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(add.left, exprsIndexMap))
+              .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(add.right, exprsIndexMap))
+          }
+
+      case dateAdd: DateAdd =>
+        dateArithmeticFunctionJson(
+          "date_add",
+          dateAdd.startDate,
+          dateAdd.days,
+          returnDatatype,
+          exprsIndexMap)
 
       case mult: Multiply =>
         new JsonObject().put("exprType", "BINARY")
@@ -322,7 +338,16 @@ object OmniExpressionAdaptor extends Logging {
           exprsIndexMap,
           alias.dataType,
           alias.metadata)
+      case c: OmniVarcharToStringViewCast =>
+        new JsonObject().put("exprType", "FUNCTION").put("function_name", "CAST")
+          .addOmniExpJsonType("returnType", StringType,
+            StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty))
+          .put("arguments", new JsonArray().put(
+            rewriteToOmniJsonExpressionLiteralJsonObject(c.child, exprsIndexMap)))
       case literal: Literal => toOmniJsonLiteral(literal)
+      // The master gate enables explicit native StringView literals.
+      case StringViewLiteral(literal) if GlutenConfig.get.enableOmniStringView =>
+        toOmniJsonLiteral(literal, stringView = literal.dataType == StringType)
 
       case not: Not =>
         not.child match {
@@ -378,14 +403,22 @@ object OmniExpressionAdaptor extends Logging {
 
       // Substring
       case subString: Substring =>
+        // Select SubstrStringViewFunction only when its string input is physical StringView.
+        // The return type must match that input: otherwise planner metadata says SV while the
+        // native JSON picks the VARCHAR overload, or vice versa.
+        val stringViewInput = hasPhysicalStringViewInput(subString.str)
+        val childMetadata =
+          if (stringViewInput) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+          else Metadata.empty
         new JsonObject()
           .put("exprType", "FUNCTION")
-          .addOmniExpJsonType("returnType", subString.dataType, metadata)
+          .addOmniExpJsonType("returnType", subString.dataType, childMetadata)
           .put("function_name", "substr")
           .put(
             "arguments",
             new JsonArray()
-              .put(rewriteToOmniJsonExpressionLiteralJsonObject(subString.str, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(
+                subString.str, exprsIndexMap, subString.str.dataType, childMetadata))
               .put(rewriteToOmniJsonExpressionLiteralJsonObject(subString.pos, exprsIndexMap))
               .put(rewriteToOmniJsonExpressionLiteralJsonObject(subString.len, exprsIndexMap))
           )
@@ -434,7 +467,7 @@ object OmniExpressionAdaptor extends Logging {
       case lower: Lower =>
         new JsonObject()
           .put("exprType", "FUNCTION")
-          .addOmniExpJsonType("returnType", lower.dataType)
+          .addOmniExpJsonType("returnType", lower.dataType, physicalStringMetadata(lower))
           .put("function_name", "lower")
           .put(
             "arguments",
@@ -442,19 +475,24 @@ object OmniExpressionAdaptor extends Logging {
               rewriteToOmniJsonExpressionLiteralJsonObject(lower.child, exprsIndexMap)))
 
       case upper: Upper =>
+        val stringViewInput = hasPhysicalStringViewInput(upper.child)
+        val childMetadata =
+          if (stringViewInput) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+          else Metadata.empty
         new JsonObject()
           .put("exprType", "FUNCTION")
-          .addOmniExpJsonType("returnType", upper.dataType)
+          .addOmniExpJsonType("returnType", upper.dataType, childMetadata)
           .put("function_name", "upper")
           .put(
             "arguments",
             new JsonArray().put(
-              rewriteToOmniJsonExpressionLiteralJsonObject(upper.child, exprsIndexMap)))
+              rewriteToOmniJsonExpressionLiteralJsonObject(
+                upper.child, exprsIndexMap, upper.child.dataType, childMetadata)))
 
       case trim: StringTrim if trim.trimStr.isEmpty =>
         new JsonObject()
           .put("exprType", "FUNCTION")
-          .addOmniExpJsonType("returnType", trim.dataType, metadata)
+          .addOmniExpJsonType("returnType", trim.dataType, physicalStringMetadata(trim))
           .put("function_name", "Trim")
           .put(
             "arguments",
@@ -464,7 +502,7 @@ object OmniExpressionAdaptor extends Logging {
       case trim: StringTrimLeft if trim.trimStr.isEmpty =>
         new JsonObject()
           .put("exprType", "FUNCTION")
-          .addOmniExpJsonType("returnType", trim.dataType, metadata)
+          .addOmniExpJsonType("returnType", trim.dataType, physicalStringMetadata(trim))
           .put("function_name", "LTrim")
           .put(
             "arguments",
@@ -474,7 +512,7 @@ object OmniExpressionAdaptor extends Logging {
       case trim: StringTrimRight if trim.trimStr.isEmpty =>
         new JsonObject()
           .put("exprType", "FUNCTION")
-          .addOmniExpJsonType("returnType", trim.dataType, metadata)
+          .addOmniExpJsonType("returnType", trim.dataType, physicalStringMetadata(trim))
           .put("function_name", "RTrim")
           .put(
             "arguments",
@@ -506,57 +544,83 @@ object OmniExpressionAdaptor extends Logging {
 
       // In
       case in: In =>
+        // Spark preserves small literal lists as In and only converts larger lists to InSet.  Keep
+        // the same physical type contract for both representations: when the value is SV (or a
+        // declared SV-out expression), encode every string literal as type 26. Dynamic In stays
+        // VARCHAR because StringViewCapability deliberately does not whitelist it.
+        val stringViewChild = in.list.forall(_.isInstanceOf[Literal]) &&
+          hasPhysicalStringViewInput(in.value)
+        val childMetadata =
+          if (stringViewChild) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+          else Metadata.empty
+        val arguments = new JsonArray().put(
+          rewriteToOmniJsonExpressionLiteralJsonObject(
+            in.value, exprsIndexMap, in.value.dataType, childMetadata))
+        in.list.foreach { value =>
+          value match {
+            case literal: Literal if stringViewChild && literal.dataType == StringType =>
+              arguments.put(toOmniJsonLiteral(literal, stringView = true))
+            case other => arguments.put(rewriteToOmniJsonExpressionLiteralJsonObject(other, exprsIndexMap))
+          }
+        }
         new JsonObject()
           .put("exprType", "IN")
           .addOmniExpJsonType("returnType", in.dataType)
-          .put(
-            "arguments",
-            new JsonArray().addFromArray(
-              in.children
-                .map(child => rewriteToOmniJsonExpressionLiteralJsonObject(child, exprsIndexMap))
-                .toArray))
+          .put("arguments", arguments)
 
       // coming from In expression with optimizerInSetConversionThreshold
       case inSet: InSet =>
+        // A direct SV attribute, or an SV-out expression fed from one, must make both the child
+        // result and all StringType constants type 26.  InSet carries constants as raw Scala
+        // values, so this cannot be delegated to StringViewLiteral rewriting.
+        val stringViewChild = hasPhysicalStringViewInput(inSet.child)
+        val childMetadata =
+          if (stringViewChild) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+          else Metadata.empty
         val jSONObject = new JsonObject()
           .put("exprType", "IN")
           .addOmniExpJsonType("returnType", inSet.dataType)
         val jsonArray = new JsonArray().put(
-          rewriteToOmniJsonExpressionLiteralJsonObject(inSet.child, exprsIndexMap))
+          rewriteToOmniJsonExpressionLiteralJsonObject(
+            inSet.child, exprsIndexMap, inSet.child.dataType, childMetadata))
         inSet.set.foreach(
-          child => jsonArray.put(toOmniJsonLiteral(Literal(child, inSet.child.dataType))))
+          child => jsonArray.put(toOmniJsonLiteral(
+            Literal(child, inSet.child.dataType), stringViewChild)))
         jSONObject.put("arguments", jsonArray)
         jSONObject
 
       case ifExp: If =>
-        new JsonObject()
-          .put("exprType", "IF")
-          .addOmniExpJsonType("returnType", ifExp.dataType)
-          .put(
-            "condition",
-            rewriteToOmniJsonExpressionLiteralJsonObject(ifExp.predicate, exprsIndexMap))
-          .put(
-            "if_true",
-            rewriteToOmniJsonExpressionLiteralJsonObject(ifExp.trueValue, exprsIndexMap))
-          .put(
-            "if_false",
-            rewriteToOmniJsonExpressionLiteralJsonObject(ifExp.falseValue, exprsIndexMap))
+        val sv = StringViewToOmniVarcharCast.producesStringView(
+          ifExp, a => StringViewToOmniVarcharCast.isPhysicalStringView(a))
+        val outputMetadata = if (sv) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+          else Metadata.empty
+        new JsonObject().put("exprType", "IF")
+          .addOmniExpJsonType("returnType", ifExp.dataType, outputMetadata)
+          .put("condition", rewriteToOmniJsonExpressionLiteralJsonObject(ifExp.predicate, exprsIndexMap))
+          .put("if_true", rewriteCaseWhenValue(ifExp.trueValue, exprsIndexMap, sv))
+          .put("if_false", rewriteCaseWhenValue(ifExp.falseValue, exprsIndexMap, sv))
 
       case caseWhen: CaseWhen =>
         procCaseWhenExpression(caseWhen, exprsIndexMap)
 
       case coalesce: Coalesce =>
+        val stringViewOutput = hasPhysicalStringViewInput(coalesce)
+        val outputMetadata =
+          if (stringViewOutput) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+          else Metadata.empty
+        def rewriteValue(value: Expression): JsonObject =
+          rewriteCaseWhenValue(value, exprsIndexMap, stringViewOutput)
         def buildNestedCoalesce(exprs: List[Expression]): JsonObject = {
           exprs match {
             case Nil =>
               throw new IllegalArgumentException("COALESCE must have at least one argument")
             case head :: Nil =>
-              rewriteToOmniJsonExpressionLiteralJsonObject(head, exprsIndexMap)
+              rewriteValue(head)
             case head :: tail =>
               new JsonObject()
                 .put("exprType", "COALESCE")
-                .addOmniExpJsonType("returnType", coalesce.dataType)
-                .put("value1", rewriteToOmniJsonExpressionLiteralJsonObject(head, exprsIndexMap))
+                .addOmniExpJsonType("returnType", coalesce.dataType, outputMetadata)
+                .put("value1", rewriteValue(head))
                 .put("value2", buildNestedCoalesce(tail))
           }
         }
@@ -809,6 +873,61 @@ object OmniExpressionAdaptor extends Logging {
     }
   }
 
+  /** Native vectorization registers date_add/date_sub, not binary ADD on DATE + INTERVAL. */
+  private def dateArithmeticFunctionJson(
+      functionName: String,
+      dateExpr: Expression,
+      daysExpr: Expression,
+      returnType: DataType,
+      exprsIndexMap: Map[ExprId, Int]): JsonObject = {
+    new JsonObject()
+      .put("exprType", "FUNCTION")
+      .addOmniExpJsonType("returnType", returnType)
+      .put("function_name", functionName)
+      .put(
+        "arguments",
+        new JsonArray()
+          .put(rewriteToOmniJsonExpressionLiteralJsonObject(dateExpr, exprsIndexMap))
+          .put(rewriteToOmniJsonExpressionLiteralJsonObject(daysExpr, exprsIndexMap)))
+  }
+
+  private def extractDayIntervalLiteral(expr: Expression): Option[Literal] = {
+    def fromDays(days: Int): Literal = Literal(days, IntegerType)
+
+    def unwrapIntervalDays(intervalExpr: Expression): Option[Int] = intervalExpr match {
+      case Literal(interval: CalendarInterval, CalendarIntervalType) =>
+        if (interval.months == 0 && interval.microseconds == 0L) Some(interval.days) else None
+      case Literal(micros: Long, dt: DayTimeIntervalType) =>
+        (dt.startField, dt.endField) match {
+          case (0, 0) => Some((micros / 1000000L / 3600L / 24L).toInt)
+          case _ => None
+        }
+      case ExtractANSIIntervalDays(child) => unwrapIntervalDays(child)
+      case _ => None
+    }
+
+    expr match {
+      case UnaryMinus(child, _) => unwrapIntervalDays(child).map(d => fromDays(-d))
+      case other => unwrapIntervalDays(other).map(fromDays)
+    }
+  }
+
+  private def tryRewriteDateIntervalArithmetic(
+      dateExpr: Expression,
+      intervalExpr: Expression,
+      subtract: Boolean,
+      returnType: DataType,
+      exprsIndexMap: Map[ExprId, Int]): Option[JsonObject] = {
+    if (!dateExpr.dataType.isInstanceOf[DateType]) {
+      return None
+    }
+    extractDayIntervalLiteral(intervalExpr).map {
+      daysLit =>
+        val functionName = if (subtract) "date_sub" else "date_add"
+        dateArithmeticFunctionJson(functionName, dateExpr, daysLit, returnType, exprsIndexMap)
+    }
+  }
+
   private def getJsonExprArgumentsByChildren(
       children: Seq[Expression],
       exprsIndexMap: Map[ExprId, Int]): JsonArray = {
@@ -836,31 +955,22 @@ object OmniExpressionAdaptor extends Logging {
       concat: Concat,
       exprsIndexMap: Map[ExprId, Int],
       metadata: Metadata): JsonObject = {
-    val children: Seq[Expression] = concat.children
+    val children = concat.children
     checkInputDataTypes(children)
-
-    if (children.length == 1) {
-      return rewriteToOmniJsonExpressionLiteralJsonObject(children.head, exprsIndexMap)
-    }
-    val res = new JsonObject()
-      .put("exprType", "FUNCTION")
-      .addOmniExpJsonType("returnType", concat.dataType, metadata)
+    if (children.isEmpty) return toOmniJsonLiteral(Literal(""))
+    if (children.size == 1) return rewriteToOmniJsonExpressionLiteralJsonObject(children.head, exprsIndexMap)
+    // Select each binary prefix's actual result type. A VARCHAR/VARCHAR prefix before a later
+    // SV argument must not claim SV until that argument participates in the concat.
+    val folded = children.reduceLeft((left, right) => Concat(Seq(left, right)))
+    if (children.size > 2) return rewriteToOmniJsonExpressionLiteralJsonObject(folded, exprsIndexMap)
+    val outputMetadata = if (hasPhysicalStringViewInput(concat))
+      StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty) else Metadata.empty
+    new JsonObject().put("exprType", "FUNCTION")
+      .addOmniExpJsonType("returnType", concat.dataType, outputMetadata)
       .put("function_name", "concat")
-      .put(
-        "arguments",
-        new JsonArray()
-          .put(rewriteToOmniJsonExpressionLiteralJsonObject(children.head, exprsIndexMap))
-          .put(rewriteToOmniJsonExpressionLiteralJsonObject(children(1), exprsIndexMap))
-      )
-    for (i <- 2 until children.length) {
-      val preResJson = new JsonObject().addAll(res)
-      res.put(
-        "arguments",
-        new JsonArray()
-          .put(preResJson)
-          .put(rewriteToOmniJsonExpressionLiteralJsonObject(children(i), exprsIndexMap)))
-    }
-    res
+      .put("arguments", new JsonArray()
+        .put(rewriteToOmniJsonExpressionLiteralJsonObject(children.head, exprsIndexMap))
+        .put(rewriteToOmniJsonExpressionLiteralJsonObject(children(1), exprsIndexMap)))
   }
 
   private def getGreatestJsonStr(
@@ -984,7 +1094,15 @@ object OmniExpressionAdaptor extends Logging {
   }
 
   def toOmniJsonLeafExpression(attr: LeafExpression, colVal: Int): JsonObject = {
-    val omniDataType = sparkTypeToOmniExpType(attr.dataType)
+    val metadata = attr match {
+      case attribute: Attribute => attribute.metadata
+      case _ => Metadata.empty
+    }
+    val omniDataType = attr.dataType match {
+      case StringType if StringViewToOmniVarcharCast.isPhysicalStringView(metadata) =>
+        OMNI_STRING_VIEW_TYPE
+      case other => sparkTypeToOmniExpType(other)
+    }
     attr.dataType match {
       case StringType =>
         new JsonObject()
@@ -1012,20 +1130,55 @@ object OmniExpressionAdaptor extends Logging {
     }
   }
 
-  def toOmniJsonLiteral(literal: Literal): JsonObject = {
+  def toOmniJsonLiteral(literal: Literal): JsonObject = toOmniJsonLiteral(literal, stringView = false)
+
+  private def physicalStringMetadata(e: Expression): Metadata =
+    if (hasPhysicalStringViewInput(e)) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+    else Metadata.empty
+
+  private def hasPhysicalStringViewInput(e: Expression): Boolean =
+    StringViewToOmniVarcharCast.producesStringView(e,
+      a => StringViewToOmniVarcharCast.isPhysicalStringView(a))
+
+  // CaseWhen is serialized as nested IF expressions.  It is a physical StringView producer only
+  // when every value branch can enter the IF overload as type 26: literals are encoded as type 26,
+  // and VARCHAR value branches are explicitly promoted by a native batch producer.
+  private def caseWhenProducesStringView(caseWhen: CaseWhen): Boolean =
+    hasPhysicalStringViewInput(caseWhen)
+
+  private def rewriteCaseWhenValue(
+      value: Expression,
+      exprsIndexMap: Map[ExprId, Int],
+      stringViewOutput: Boolean): JsonObject = value match {
+    case literal: Literal if stringViewOutput && literal.dataType == StringType =>
+      toOmniJsonLiteral(literal, stringView = true)
+    case StringViewLiteral(literal) => toOmniJsonLiteral(literal, stringView = stringViewOutput)
+    case other if stringViewOutput && other.dataType == StringType && !hasPhysicalStringViewInput(other) =>
+      rewriteToOmniJsonExpressionLiteralJsonObject(OmniVarcharToStringViewCast(other), exprsIndexMap)
+    case other => rewriteToOmniJsonExpressionLiteralJsonObject(other, exprsIndexMap)
+  }
+
+  // InSet stores its constants as Scala values rather than child Expressions, so StringViewLiteral
+  // cannot wrap them. Emit type 26 directly when its Attribute child is physically StringView.
+  private def toOmniJsonLiteral(literal: Literal, stringView: Boolean): JsonObject = {
     val omniType = sparkTypeToOmniExpType(literal.dataType)
     val value = literal.value
     if (value == null) {
-      return new JsonObject()
-        .put("exprType", "LITERAL")
-        .addOmniExpJsonType("dataType", literal.dataType)
-        .put("isNull", true)
+      val nullLiteral = new JsonObject().put("exprType", "LITERAL")
+      // Native InExpr dispatches from the literal vector type. Keep a StringView
+      // InSet homogeneous even when the set contains a NULL member.
+      if (literal.dataType == StringType && stringView) {
+        nullLiteral.put("dataType", OMNI_STRING_VIEW_TYPE.toInt)
+      } else {
+        nullLiteral.addOmniExpJsonType("dataType", literal.dataType)
+      }
+      return nullLiteral.put("isNull", true)
     }
     literal.dataType match {
       case StringType =>
         new JsonObject()
           .put("exprType", "LITERAL")
-          .put("dataType", omniType.toInt)
+          .put("dataType", if (stringView) OMNI_STRING_VIEW_TYPE.toInt else omniType.toInt)
           .put("isNull", false)
           .put("value", value.toString)
           .put("width", value.toString.length)
@@ -1547,9 +1700,15 @@ object OmniExpressionAdaptor extends Logging {
     // Format consumed by JSONParser::ParseJSONSwitchGeneral:
     //   {"exprType":"SWITCH_GENERAL","returnType":R,"numOfCases":N,
     //    "Case1":{"when":<cond>,"result":<res>},...,"else":<else>}
+    // A StringView CASE declares a type-26 result and emits every result and the else as
+    // StringView, so the native merge sees one physical type.
+    val stringViewOutput = caseWhenProducesStringView(caseWhen)
+    val outputMetadata =
+      if (stringViewOutput) StringViewToOmniVarcharCast.stringViewMetadata(Metadata.empty)
+      else Metadata.empty
     val jsonObject = new JsonObject()
       .put("exprType", "SWITCH_GENERAL")
-      .addOmniExpJsonType("returnType", caseWhen.dataType)
+      .addOmniExpJsonType("returnType", caseWhen.dataType, outputMetadata)
       .put("numOfCases", caseWhen.branches.length)
     var elseValue = caseWhen.elseValue
     if (elseValue.isEmpty) {
@@ -1562,10 +1721,10 @@ object OmniExpressionAdaptor extends Logging {
           rewriteToOmniJsonExpressionLiteralJsonObject(caseWhen.branches(i)._1, exprsIndexMap))
         .put(
           "result",
-          rewriteToOmniJsonExpressionLiteralJsonObject(caseWhen.branches(i)._2, exprsIndexMap))
+          rewriteCaseWhenValue(caseWhen.branches(i)._2, exprsIndexMap, stringViewOutput))
       jsonObject.put("Case" + (i + 1), caseJson)
     }
-    jsonObject.put("else", rewriteToOmniJsonExpressionLiteralJsonObject(elseValue.get, exprsIndexMap))
+    jsonObject.put("else", rewriteCaseWhenValue(elseValue.get, exprsIndexMap, stringViewOutput))
     jsonObject
   }
 

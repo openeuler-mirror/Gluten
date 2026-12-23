@@ -47,8 +47,12 @@ public class OmniIteratorMetricsJniWrapper implements RuntimeAware {
      * @return Metrics
      */
     public Metrics fetch(OmniColumnarBatchOutIterator out) {
-        return nativeFetchMetrics(out.itrHandle());
+        Metrics metrics = nativeFetchMetrics(out.itrHandle());
+        metrics.setStringViewAudit(nativeFetchStringViewAudit(out.itrHandle()));
+        return metrics;
     }
+
+    private native String nativeFetchStringViewAudit(long itrHandle);
 
     private native Metrics nativeFetchMetrics(long itrHandle);
 

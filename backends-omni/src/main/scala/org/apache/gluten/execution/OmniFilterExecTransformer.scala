@@ -81,12 +81,16 @@ case class OmniFilterExecTransformer(condition: Expression, child: SparkPlan, pr
   }
 
   override def output: Seq[Attribute] = {
-    projectList.map { expr =>
-      val baseAttr = expr.toAttribute
-      child.output.find(_.exprId == baseAttr.exprId) match {
-        case Some(childAttr) => baseAttr.withMetadata(childAttr.metadata)
-        case None => baseAttr
-      }
+    projectList.map {
+      // A StringView-to-VARCHAR cast keeps the column's ExprId, so the child lookup below would hand
+      // back the StringView metadata; the cast's own (VARCHAR) metadata is what this filter emits.
+      case cast @ Alias(_: StringViewToOmniVarcharCast, _) => cast.toAttribute
+      case expr =>
+        val baseAttr = expr.toAttribute
+        child.output.find(_.exprId == baseAttr.exprId) match {
+          case Some(childAttr) => baseAttr.withMetadata(childAttr.metadata)
+          case None => baseAttr
+        }
     }
   }
 }

@@ -88,7 +88,8 @@ case class ExpandExecTransformer(
       // Use a extension node to send the input types through Substrait plan for a validation.
       val inputTypeNodeList = new java.util.ArrayList[TypeNode]()
       for (attr <- originalInputAttributes) {
-        inputTypeNodeList.add(ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        // Attribute-aware: a physical-StringView input must be declared as variation 21.
+        inputTypeNodeList.add(ConverterUtils.getTypeNode(attr))
       }
 
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(

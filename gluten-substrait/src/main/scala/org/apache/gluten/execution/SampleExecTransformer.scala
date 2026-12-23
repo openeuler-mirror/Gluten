@@ -88,7 +88,8 @@ case class SampleExecTransformer(
     } else {
       // Use a extension node to send the input types through Substrait plan for validation.
       val inputTypeNodeList = originalInputAttributes
-        .map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        // attr-aware: Sample passes its input through, so a StringView column may reach it.
+        .map(attr => ConverterUtils.getTypeNode(attr))
         .asJava
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(

@@ -86,7 +86,11 @@ public class OmniColumnarBatchOutIterator extends ClosableIterator implements Ru
      */
     @Override
     public boolean hasNext0() throws IOException {
-        return nativeHasNext(iterHandle);
+        boolean available = nativeHasNext(iterHandle);
+        if (!available) {
+            org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.observeEmptyOutput(iterHandle);
+        }
+        return available;
     }
 
     /**
@@ -96,15 +100,28 @@ public class OmniColumnarBatchOutIterator extends ClosableIterator implements Ru
     public ColumnarBatch next0() throws IOException {
         long batchHandle = nativeNext(iterHandle);
         if (batchHandle == -1L) {
+            org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.observeEmptyOutput(iterHandle);
             return null; // stream ended
         }
         VecBatch vecBatch = transform(batchHandle);
+        try {
+            if (org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.enabled()) {
+                org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.checkBatch(
+                        vecBatch.getNativeVectorBatch(), "jni/output/" + iterHandle);
+            }
+        } catch (RuntimeException error) {
+            vecBatch.releaseAllVectors();
+            vecBatch.close();
+            throw error;
+        }
         OmniColumnVector[] omniColumnVectors = OmniColumnVector.allocateColumns(vecBatch.getRowCount(),
                 outputTypes.toArray(new TypeNode[0]), false);
         for (int i = 0; i < omniColumnVectors.length; i++) {
             omniColumnVectors[i].setVec(vecBatch.getVector(i));
         }
-        return new ColumnarBatch(omniColumnVectors, vecBatch.getRowCount());
+        int rowCount = vecBatch.getRowCount();
+        vecBatch.close(); // columns now own the Vecs; release only the native container
+        return new ColumnarBatch(omniColumnVectors, rowCount);
     }
 
     private VecBatch transform(long nativeBatch) {

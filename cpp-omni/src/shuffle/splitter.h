@@ -25,6 +25,7 @@
 #include <vector>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <list>
 #include <atomic>
 #include <mutex>
@@ -178,6 +179,19 @@ class Splitter : public omniruntime::op::SpillableOperator {
     template<bool HasNull>
     void SplitBinaryVector(BaseVector *varcharVector, int col_schema);
 
+    template<bool HasNull>
+    void SplitStringViewVector(BaseVector *stringViewVector, int col_schema);
+
+    // True when a flat StringView input vector may be kept in varcharVectorCache until cache
+    // materialization (like a VARCHAR vector), so its payload is copied exactly once. Requires every
+    // non-inline descriptor to point into the vector's own string buffer (kept alive by the vector)
+    // and the buffer not to be much larger than the payload it backs. `retainedOverhead` returns the
+    // extra bytes kept alive beyond the payload, for spill accounting.
+    bool CanRetainStringViewSource(BaseVector *vector, uint64_t &retainedOverhead) const;
+
+    template<bool HasNull>
+    void SplitRetainedStringViewRows(BaseVector *stringViewVector, const StringView *flatValues, int col_schema);
+
     // bufferPool: where newly built buffers come from; nullptr means arrow_pool_.
     int CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::MemoryPool *bufferPool = nullptr);
 
@@ -244,6 +258,26 @@ class Splitter : public omniruntime::op::SpillableOperator {
     std::vector<uint32_t> partition_used_;
     std::vector<uint32_t> partition_row_offset_base_;
     std::vector<SimpleArenaAllocator> partition_arena_;
+    // StringView shuffle payloads: one contiguous copy per input vector (see SplitStringViewVector),
+    // released together with varcharVectorCache in ReleaseVarcharVector. SimpleArenaAllocator has no
+    // default ctor any more (it must be bound to an allocator), so this is built in Split_Init with the
+    // same pool-bound allocator as partition_arena_.
+    std::optional<SimpleArenaAllocator> string_view_payload_arena_;
+    // Retain eligible StringView source vectors instead of copying their payload into
+    // string_view_payload_arena_ (single copy at cache materialization). Executor env
+    // OMNI_SHUFFLE_SV_RETAIN_SOURCE=0 restores the copy-per-input-vector path for A/B tests.
+    bool retain_string_view_source_ = true;
+    // A retained StringView buffer may back at most this multiple of the payload it carries (plus
+    // retain_slack_bytes_) before copying the payload compactly becomes cheaper in memory than
+    // keeping the whole buffer alive until the next cache materialization. Executor env
+    // OMNI_SHUFFLE_SV_RETAIN_MAX_RATIO / OMNI_SHUFFLE_SV_RETAIN_SLACK_BYTES override them.
+    // No slack by default: retained vectors live until spill or stop, and every StringView vector
+    // starts with a 32KB buffer. A 64KB slack retained that buffer for every few-row batch (q24b
+    // SF10000 hash-join output, ~13 rows per batch), so one task kept GBs of mostly empty buffers
+    // and forced its shuffled hash join to spill.
+    uint64_t retain_max_buffer_to_payload_ratio_ = 2;
+    uint64_t retain_slack_bytes_ = 0;
+    std::vector<uint32_t> string_view_row_offsets_;
     // column number
     uint32_t num_row_splited_; // cached row number
     uint64_t cached_vectorbatch_size_; // cache total vectorbatch size in bytes
@@ -352,8 +386,10 @@ class Splitter : public omniruntime::op::SpillableOperator {
 
 private:
     int64_t EstimateSplitReservation(VectorBatch& vb);
-    int64_t RowBookkeepingBytes(int32_t incomingRows) const;
-    void ChargeRowBookkeeping(int32_t incomingRows);
+    int64_t RowBookkeepingBytes(bool includeCurrentBatch) const;
+    void ChargeRowBookkeeping();
+    // Pointer slots partition `pid` needs to take `incomingRows` more rows.
+    uint64_t RowSlotCapacity(int32_t pid, uint64_t incomingRows) const;
     void TrimRowBookkeeping();
     void ReserveForSplit(VectorBatch& vb, const char *site);
 
@@ -372,6 +408,10 @@ private:
             delete *it;
         }
         varcharVectorCache.clear();
+        // StringView payload copies have the same lifetime as the retained VARCHAR vectors.
+        if (string_view_payload_arena_) {
+            string_view_payload_arena_->Reset();
+        }
     }
 
     void ReleaseVectorBatch(VectorBatch *vb)
@@ -493,6 +533,9 @@ public:
             for (const auto& b : batches) sum += b.rowCount;
         return sum;
     }
+    // Number of VARCHAR source vectors retained until cache materialization (test observability).
+    size_t RetainedVarcharVectorCount() const { return varcharVectorCache.size(); }
+
     const std::vector<std::vector<ArrowColumnarCachedBatch>>& ArrowCachedBatches() const {
         return partition_arrow_batch_;
     }

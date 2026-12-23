@@ -115,7 +115,8 @@ case class EvalPythonExecTransformer(
       // Use a extension node to send the input types through Substrait plan for validation.
       val inputTypeNodeList = new JArrayList[TypeNode]()
       for (attr <- inputAttributes) {
-        inputTypeNodeList.add(ConverterUtils.getTypeNode(attr.dataType, attr.nullable))
+        // attr-aware: EvalPython passes its input through, so a StringView column may reach it.
+        inputTypeNodeList.add(ConverterUtils.getTypeNode(attr))
       }
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(

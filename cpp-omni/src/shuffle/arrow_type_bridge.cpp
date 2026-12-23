@@ -32,6 +32,7 @@ OmniPhysicalType PhysicalTypeOf(const OmniTypeDescriptor& d)
         case OMNI_INT:        return OmniPhysicalType::INT32;
         case OMNI_LONG:       return OmniPhysicalType::INT64;
         case OMNI_TIMESTAMP:  return OmniPhysicalType::INT64;
+        case OMNI_DATE64:     return OmniPhysicalType::INT64;
         case OMNI_DOUBLE:     return OmniPhysicalType::INT64;  // 8B
         case OMNI_FLOAT:      return OmniPhysicalType::INT32;  // 4B
         case OMNI_DATE32:     return OmniPhysicalType::INT32;
@@ -39,6 +40,7 @@ OmniPhysicalType PhysicalTypeOf(const OmniTypeDescriptor& d)
         case OMNI_DECIMAL128: return OmniPhysicalType::DECIMAL128;
         case OMNI_CHAR:
         case OMNI_VARCHAR:
+        case OMNI_STRING_VIEW:
         case OMNI_VARBINARY:  return OmniPhysicalType::BINARY;
         case OMNI_ARRAY:      return OmniPhysicalType::LIST;
         case OMNI_MAP:        return OmniPhysicalType::MAP;
@@ -119,6 +121,7 @@ std::shared_ptr<omniruntime::type::DataType> DescriptorToOmniType(const OmniType
         case OMNI_DATE64:     return Date64DataType::Instance();
         case OMNI_TIMESTAMP:  return TimestampDataType::Instance();
         case OMNI_VARCHAR:    return VarcharDataType::Instance();
+        case OMNI_STRING_VIEW:return StringViewDataType::Instance();
         case OMNI_CHAR:       return CharDataType::Instance();
         case OMNI_VARBINARY:  return VarBinaryDataType::Instance();
         case OMNI_DECIMAL64:  return std::make_shared<Decimal64DataType>(d.precision, d.scale);

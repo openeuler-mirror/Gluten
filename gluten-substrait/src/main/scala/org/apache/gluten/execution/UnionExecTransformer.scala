@@ -79,7 +79,9 @@ case class UnionExecTransformer(children: Seq[SparkPlan]) extends TransformSuppo
       val inputTypeNodes =
         inputAttributes.map(
           attributes =>
-            attributes.map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable)).asJava)
+            // attr-aware: Union is StringView-capable, so a still-StringView input column must be
+            // declared as variation 21; downgraded and plain columns still emit 0.
+            attributes.map(attr => ConverterUtils.getTypeNode(attr)).asJava)
       val extensionNode = ExtensionBuilder.makeAdvancedExtension(
         BackendsApiManager.getTransformerApiInstance.packPBMessage(
           TypeBuilder

@@ -455,17 +455,11 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(const ::substrait::Expressio
             return new LiteralExpr(substraitLit.timestamp(), TimestampType());
         case ::substrait::Expression_Literal::LiteralTypeCase::kString: {
             auto *stringVal = new std::string(substraitLit.string());
-#ifdef STRINGVIEW_ENABLE
             // Self-describing: the literal's own type_variation_reference decides SV vs VARCHAR,
             // independent of conf. 21 -> StringView, else -> VARCHAR (closed default).
             if (substraitLit.type_variation_reference() ==
                 SubstraitParser::OMNI_STRING_VIEW_TYPE_VARIATION_REFERENCE) {
                 return new LiteralExpr(stringVal, StringViewType());
-            }
-#endif
-            if (substraitLit.type_variation_reference() ==
-                SubstraitParser::OMNI_STRING_VIEW_TYPE_VARIATION_REFERENCE) {
-                OMNI_THROW("StringView disabled", "StringView literal was requested but this native build was configured with STRINGVIEW_ENABLE=OFF");
             }
             return new LiteralExpr(stringVal, VarcharType(stringVal->length()));
         }
@@ -612,15 +606,43 @@ TypedExprPtr SubstraitOmniExprConverter::ToOmniExpr(
         return fail(whenClause, nullptr);
     }
 
-    if (TypeUtil::IsStringType(elseExpr->GetReturnTypeId()) && elseExpr->GetType() == ExprType::LITERAL_E &&
-        static_cast<LiteralExpr *>(elseExpr)->stringVal->compare("null") == 0) {
-        delete elseExpr;
-        auto literalExpr = ParserHelper::GetDefaultValueForType(whenClause[0].second->GetReturnTypeId());
-        if (literalExpr == nullptr) {
-            return fail(whenClause, nullptr);
+    // A string NULL value arrives as a plain-string (VARCHAR) literal even when the other values are
+    // StringView columns (e.g. the implicit ELSE of `CASE WHEN ... THEN sv_col END`). Give every such
+    // NULL the string type of the first non-NULL string value: IF/CASE over STRING_VIEW and VARCHAR has
+    // no vectorized merge, so TPC-DS q86's `CASE WHEN grouping-bit THEN i_category END` fell back to
+    // codegen. The former check compared the literal text with "null", which never matched
+    // GetDefaultValueForType's "NULL", and its replacement lost isNull.
+    auto isStringLike = [](DataTypeId id) { return TypeUtil::IsStringType(id) || id == OMNI_STRING_VIEW; };
+    auto isNullString = [&isStringLike](const Expr *e) {
+        const auto *literal = dynamic_cast<const LiteralExpr *>(e);
+        return literal != nullptr && literal->isNull && isStringLike(literal->GetReturnTypeId());
+    };
+    DataTypeId stringType = OMNI_INVALID;
+    for (auto &when : whenClause) {
+        if (!isNullString(when.second) && isStringLike(when.second->GetReturnTypeId())) {
+            stringType = when.second->GetReturnTypeId();
+            break;
         }
-        return new SwitchExpr(whenClause, literalExpr);
     }
+    if (stringType == OMNI_INVALID && !isNullString(elseExpr) && isStringLike(elseExpr->GetReturnTypeId())) {
+        stringType = elseExpr->GetReturnTypeId();
+    }
+    auto retypeNullString = [&](Expr *&value) {
+        if (stringType == OMNI_INVALID || !isNullString(value) || value->GetReturnTypeId() == stringType) {
+            return;
+        }
+        auto *retyped = ParserHelper::GetDefaultValueForType(stringType);
+        if (retyped == nullptr) {
+            return;
+        }
+        retyped->isNull = true;
+        delete value;
+        value = retyped;
+    };
+    for (auto &when : whenClause) {
+        retypeNullString(when.second);
+    }
+    retypeNullString(elseExpr);
     // A single WHEN is nullif/if. SwitchExpr has no vector function, so array and
     // struct results fail validation. IfExpr is registered for those types.
     if (whenClause.size() == 1) {

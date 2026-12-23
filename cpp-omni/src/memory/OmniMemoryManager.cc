@@ -120,6 +120,12 @@ OmniMemoryManager::OmniMemoryManager(const std::string& kind, std::unique_ptr<Al
     // layout. Member order keeps the adapter and block wrapper alive for teardown.
     poolListener_ = std::make_unique<OmniPoolAllocationListener>(*blockWrap_);
     pool_ = std::make_unique<omniruntime::mem::OmniTaskMemoryPool>(poolListener_.get());
+    // Keep up to 8 MiB of freed bytes as headroom instead of repaying Spark on every free.
+    // Each repay and borrow takes Spark's global MemoryManager lock; with the broadcast hash
+    // table cache on, SF1000 q24b decodes and drops ~74K build-side batches per task and
+    // its 200 tasks spent most of the join stage waiting on that lock. Spill (reclaim) and
+    // task teardown still hand the headroom back.
+    pool_->setFreeRetainBytes(omniruntime::mem::OmniTaskMemoryPool::kTaskFreeRetainBytes);
 
     // arrowPool_: arrow::default_memory_pool() returns an Arrow-owned singleton;
     // we hold a non-owning raw ptr. This pool is not listened (no Spark visibility

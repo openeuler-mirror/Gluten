@@ -85,7 +85,8 @@ abstract class GenerateExecTransformerBase(
   protected def getExtensionNodeForValidation: AdvancedExtensionNode = {
     // Use a extension node to send the input types through Substrait plan for validation.
     val inputTypeNodeList =
-      child.output.map(attr => ConverterUtils.getTypeNode(attr.dataType, attr.nullable)).asJava
+      // attr-aware: Generate passes its input through, so a StringView column may reach it.
+      child.output.map(attr => ConverterUtils.getTypeNode(attr)).asJava
     ExtensionBuilder.makeAdvancedExtension(
       BackendsApiManager.getTransformerApiInstance.packPBMessage(
         TypeBuilder.makeStruct(false, inputTypeNodeList).toProtobuf))

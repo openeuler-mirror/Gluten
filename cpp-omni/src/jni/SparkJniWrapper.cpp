@@ -31,11 +31,9 @@
 #include "substrait/SubstraitToOmniPlanValidator.h"
 #include "compute/WholeStageResultIterator.h"
 #include "compute/Runtime.h"
-#ifdef STRINGVIEW_ENABLE
 #include "compute/OmniRowToColumnarConverter.h"
 #include "memory/allocator.h"
 #include "memory/omni_task_memory_pool.h"
-#endif
 #include "config/OmniConfig.h"
 #include "util/config/QueryConfig.h"
 #include "compute/ProtobufUtils.h"
@@ -570,7 +568,6 @@ JNIEXPORT jobject JNICALL Java_org_apache_gluten_vectorized_OmniColumnarBatchOut
     JNI_FUNC_END(runtimeExceptionClass)
 }
 
-#ifdef STRINGVIEW_ENABLE
 JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWrapper_init(JNIEnv *env,
     jobject wrapper, jstring schemaJson, jlong taskPoolAddress)
 {
@@ -658,43 +655,6 @@ JNIEXPORT void JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWra
         allocator->Free(reinterpret_cast<void *>(address), size);
     JNI_FUNC_END_VOID(runtimeExceptionClass)
 }
-#else
-namespace {
-void ThrowStringViewDisabled(JNIEnv *env)
-{
-    env->ThrowNew(runtimeExceptionClass,
-        "StringView row-to-columnar was requested but this native build was configured with STRINGVIEW_ENABLE=OFF");
-}
-} // namespace
-
-JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWrapper_init(
-    JNIEnv *env, jobject, jstring, jlong)
-{
-    ThrowStringViewDisabled(env);
-    return 0;
-}
-
-JNIEXPORT jobject JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWrapper_nativeConvertRowToColumnar(
-    JNIEnv *env, jobject, jlong, jlongArray, jlong)
-{
-    ThrowStringViewDisabled(env);
-    return nullptr;
-}
-
-JNIEXPORT void JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWrapper_close(JNIEnv *, jobject, jlong)
-{}
-
-JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWrapper_allocateRowBuffer(
-    JNIEnv *env, jobject, jlong, jlong)
-{
-    ThrowStringViewDisabled(env);
-    return 0;
-}
-
-JNIEXPORT void JNICALL Java_org_apache_gluten_vectorized_OmniRowToColumnarJniWrapper_freeRowBuffer(
-    JNIEnv *, jobject, jlong, jlong, jlong)
-{}
-#endif
 
 JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniColumnarBatchOutIterator_nativeNext(JNIEnv *env,
     jobject wrapper, jlong iterHandle)
@@ -813,6 +773,56 @@ JNIEXPORT jobject JNICALL Java_org_apache_gluten_metrics_OmniIteratorMetricsJniW
     JNI_FUNC_END(runtimeExceptionClass)
 }
 
+extern "C" JNIEXPORT jstring JNICALL Java_org_apache_gluten_metrics_OmniIteratorMetricsJniWrapper_nativeFetchStringViewAudit(
+    JNIEnv *env, jobject, jlong handle)
+{
+    JNI_FUNC_START
+        auto *raw = reinterpret_cast<omniruntime::ResultIterator *>(handle);
+        OMNI_CHECK(raw != nullptr, "StringView audit requested for a closed iterator");
+        auto *iter = dynamic_cast<omniruntime::WholeStageResultIterator *>(raw->GetInputIter());
+        OMNI_CHECK(iter != nullptr, "StringView audit requires a native whole-stage iterator");
+        auto evidence = iter->task()->GetStringViewAudit();
+        if (evidence.is_null()) return nullptr;
+        return env->NewStringUTF(evidence.dump().c_str());
+    JNI_FUNC_END(runtimeExceptionClass)
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_StringViewBatchAuditJni_create(
+    JNIEnv *env, jclass, jstring mode)
+{
+    JNI_FUNC_START
+        return reinterpret_cast<jlong>(new omniruntime::vec::StringViewAudit(JStringToCString(env, mode)));
+    JNI_FUNC_END(runtimeExceptionClass)
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_apache_gluten_vectorized_StringViewBatchAuditJni_check(
+    JNIEnv *env, jclass, jlong handle, jlong batch, jstring edge)
+{
+    JNI_FUNC_START
+        auto *audit = reinterpret_cast<omniruntime::vec::StringViewAudit *>(handle);
+        OMNI_CHECK(audit != nullptr && batch != 0, "Missing StringView boundary audit handle/batch");
+        audit->Check(JStringToCString(env, edge), reinterpret_cast<omniruntime::vec::VectorBatch *>(batch));
+    JNI_FUNC_END_VOID(runtimeExceptionClass)
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_org_apache_gluten_vectorized_StringViewBatchAuditJni_snapshot(
+    JNIEnv *env, jclass, jlong handle)
+{
+    JNI_FUNC_START
+        auto *audit = reinterpret_cast<omniruntime::vec::StringViewAudit *>(handle);
+        OMNI_CHECK(audit != nullptr, "Missing StringView boundary audit handle");
+        return env->NewStringUTF(audit->Snapshot().dump().c_str());
+    JNI_FUNC_END(runtimeExceptionClass)
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_apache_gluten_vectorized_StringViewBatchAuditJni_close(
+    JNIEnv *env, jclass, jlong handle)
+{
+    JNI_FUNC_START
+        delete reinterpret_cast<omniruntime::vec::StringViewAudit *>(handle);
+    JNI_FUNC_END_VOID(runtimeExceptionClass)
+}
+
 JNIEXPORT void JNICALL Java_org_apache_gluten_init_OmniNativeBackendInitializer_initialize(JNIEnv *env, jclass,
     jbyteArray conf)
 {
@@ -886,7 +896,7 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_ShuffleColumnarBatchOu
         return -1;
     }
 
-    VectorBatch *batch = iter->Next();
+    std::unique_ptr<VectorBatch> batch(iter->Next());
     if (batch == nullptr) {
         return -1;
     }
@@ -938,6 +948,14 @@ JNIEXPORT jlongArray JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluator
     }
     env->SetLongArrayRegion(result, 0, 5, values);
     return result;
+    JNI_FUNC_END(runtimeExceptionClass)
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeEvictIdleBroadcastHashTables(
+    JNIEnv *env, jclass, jlong targetBytes)
+{
+    JNI_FUNC_START
+    return static_cast<jlong>(omniruntime::op::EvictIdleBroadcastCacheEntries(static_cast<int64_t>(targetBytes)));
     JNI_FUNC_END(runtimeExceptionClass)
 }
 
