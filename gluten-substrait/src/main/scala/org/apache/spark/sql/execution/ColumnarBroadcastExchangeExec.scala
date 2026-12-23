@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{BroadcastMode, BroadcastPar
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, BroadcastExchangeLike}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.SparkFatalException
 
 import java.util.UUID
@@ -144,6 +145,14 @@ case class ColumnarBroadcastExchangeExec(mode: BroadcastMode, child: SparkPlan)
   override def doExecute(): RDD[InternalRow] = {
     throw new UnsupportedOperationException(
       "ColumnarBroadcastExchange does not support the execute() code path.")
+  }
+
+  // The exchange can also be consumed via the columnar path by adapters (e.g.
+  // ColumnarToRowExec) inserted above it; forward to child the same way
+  // ColumnarInputAdapter does, otherwise SparkPlan's default implementation
+  // throws "has column support mismatch".
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] = {
+    child.executeColumnar()
   }
 
   override protected[sql] def doExecuteBroadcast[T](): broadcast.Broadcast[T] = {

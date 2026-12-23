@@ -17,7 +17,7 @@
 package org.apache.gluten.sql.shims
 
 import org.apache.gluten.expression.Sig
-import org.apache.spark.{SparkContext, TaskContext}
+import org.apache.spark.{SparkConf, SparkContext, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.scheduler.TaskInfo
@@ -35,8 +35,9 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.read.{InputPartition, Scan}
+import org.apache.spark.sql.connector.write.WriterCommitMessage
 import org.apache.spark.sql.execution.{FileSourceScanExec, GlobalLimitExec, SparkPlan, TakeOrderedAndProjectExec}
-import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.command.{DataWritingCommand, DataWritingCommandExec}
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFilters
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -62,6 +63,8 @@ case class SparkShimDescriptor(major: Int, minor: Int, patch: Int) extends ShimD
 
 trait SparkShims {
   def getShimDescriptor: ShimDescriptor
+
+  def configureExecutorJavaOptions(conf: SparkConf): Unit = {}
 
   // for this purpose, change HashClusteredDistribution to ClusteredDistribution
   // https://github.com/apache/spark/pull/32875
@@ -247,6 +250,20 @@ trait SparkShims {
       conf: SQLConf,
       schema: MessageType,
       caseSensitive: Option[Boolean] = None): ParquetFilters
+
+  def getPushedDownFilters(
+      relation: HadoopFsRelation,
+      dataFilters: Seq[Expression]): Seq[org.apache.spark.sql.sources.Filter]
+
+  def executeWriteFiles(plan: SparkPlan, writeFilesSpec: Any): org.apache.spark.rdd.RDD[WriterCommitMessage]
+
+  def taskFailedWhileWritingRowsError(path: String, cause: Throwable): Throwable =
+    new RuntimeException(s"Task failed while writing rows to $path", cause)
+
+  def getNativeWriteFormatForHiveCommand(
+      cmd: DataWritingCommand,
+      formatMapping: Map[String, String],
+      isRegistered: String => Boolean): Option[String] = None
 
   def genDecimalRoundExpressionOutput(decimalType: DecimalType, toScale: Int): DecimalType = {
     val p = decimalType.precision

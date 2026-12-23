@@ -146,7 +146,12 @@ object ConverterUtils extends Logging {
     nullability == Type.Nullability.NULLABILITY_NULLABLE
   }
 
-  def parseFromSubstraitType(substraitType: Type): (DataType, Boolean) = {
+  def parseFromSubstraitType(substraitType: Type): (DataType, Boolean) =
+    parseFromSubstraitType(substraitType, preserveStructNames = false)
+
+  def parseFromSubstraitType(
+      substraitType: Type,
+      preserveStructNames: Boolean): (DataType, Boolean) = {
     substraitType.getKindCase match {
       case Type.KindCase.BOOL =>
         (BooleanType, isNullable(substraitType.getBool.getNullability))
@@ -177,20 +182,24 @@ object ConverterUtils extends Logging {
         (DecimalType(precision, scale), isNullable(decimal.getNullability))
       case Type.KindCase.STRUCT =>
         val struct_ = substraitType.getStruct
-        val fields = struct_.getTypesList.asScala.map {
-          typ =>
-            val (field, nullable) = parseFromSubstraitType(typ)
-            StructField("", field, nullable)
+        val fields = struct_.getTypesList.asScala.zipWithIndex.map {
+          case (typ, index) =>
+            val (field, nullable) = parseFromSubstraitType(typ, preserveStructNames)
+            val name =
+              if (preserveStructNames && index < struct_.getNamesCount) struct_.getNames(index)
+              else ""
+            StructField(name, field, nullable)
         }
         (StructType(fields.toSeq), isNullable(substraitType.getStruct.getNullability))
       case Type.KindCase.LIST =>
         val list = substraitType.getList
-        val (elementType, containsNull) = parseFromSubstraitType(list.getType)
+        val (elementType, containsNull) = parseFromSubstraitType(list.getType, preserveStructNames)
         (ArrayType(elementType, containsNull), isNullable(substraitType.getList.getNullability))
       case Type.KindCase.MAP =>
         val map = substraitType.getMap
-        val (keyType, _) = parseFromSubstraitType(map.getKey)
-        val (valueType, valueContainsNull) = parseFromSubstraitType(map.getValue)
+        val (keyType, _) = parseFromSubstraitType(map.getKey, preserveStructNames)
+        val (valueType, valueContainsNull) =
+          parseFromSubstraitType(map.getValue, preserveStructNames)
         (
           MapType(keyType, valueType, valueContainsNull),
           isNullable(substraitType.getMap.getNullability))

@@ -17,6 +17,7 @@
 package org.apache.gluten.expression
 
 import org.apache.gluten.backendsapi.BackendsApiManager
+import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.exception.GlutenNotSupportException
 import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.gluten.test.TestStats
@@ -40,18 +41,29 @@ trait Transformable {
 
 object ExpressionConverter extends SQLConfHelper with Logging {
 
+  private final class InputAttributes(val attrs: Seq[Attribute]) {
+    private lazy val reuseIndex = BackendsApiManager.getSettings.reuseInputAttributeIndex &&
+      conf.getConf(GlutenConfig.REUSE_INPUT_ATTRIBUTE_INDEX_ENABLED)
+
+    // Spark builds its ExprId to ordinal index lazily on the AttributeSeq instance.
+    private lazy val sharedIndex = new AttributeSeq(attrs)
+
+    def indexed: AttributeSeq = if (reuseIndex) sharedIndex else new AttributeSeq(attrs)
+  }
+
   def replaceWithExpressionTransformer(
       exprs: Seq[Expression],
       attributeSeq: Seq[Attribute]): Seq[ExpressionTransformer] = {
     val expressionsMap = ExpressionMappings.expressionsMap
-    exprs.map(expr => replaceWithExpressionTransformer0(expr, attributeSeq, expressionsMap))
+    val input = new InputAttributes(attributeSeq)
+    exprs.map(expr => replaceWithExpressionTransformer0(expr, input, expressionsMap))
   }
 
   def replaceWithExpressionTransformer(
       expr: Expression,
       attributeSeq: Seq[Attribute]): ExpressionTransformer = {
     val expressionsMap = ExpressionMappings.expressionsMap
-    replaceWithExpressionTransformer0(expr, attributeSeq, expressionsMap)
+    replaceWithExpressionTransformer0(expr, new InputAttributes(attributeSeq), expressionsMap)
   }
 
   def canReplaceWithExpressionTransformer(
@@ -75,7 +87,7 @@ object ExpressionConverter extends SQLConfHelper with Logging {
 
   private def replacePythonUDFWithExpressionTransformer(
       udf: PythonUDF,
-      attributeSeq: Seq[Attribute],
+      attributeSeq: InputAttributes,
       expressionsMap: Map[Class[_], String]): ExpressionTransformer = {
     val substraitExprName = UDFMappings.pythonUDFMap.get(udf.name)
     substraitExprName match {
@@ -91,40 +103,31 @@ object ExpressionConverter extends SQLConfHelper with Logging {
 
   private def replaceScalaUDFWithExpressionTransformer(
       udf: ScalaUDF,
-      attributeSeq: Seq[Attribute],
+      attributeSeq: InputAttributes,
       expressionsMap: Map[Class[_], String]): ExpressionTransformer = {
-    BackendsApiManager.getSparkPlanExecApiInstance.genScalaUDFTransformer(udf, attributeSeq)
-  }
-
-  private def tryArithmeticNames(
-      arithmetic: BinaryArithmetic): Option[(String, String)] = arithmetic match {
-    case _: Add => Some(ExpressionNames.TRY_ADD -> ExpressionNames.CHECKED_ADD)
-    case _: Subtract => Some(ExpressionNames.TRY_SUBTRACT -> ExpressionNames.CHECKED_SUBTRACT)
-    case _: Multiply => Some(ExpressionNames.TRY_MULTIPLY -> ExpressionNames.CHECKED_MULTIPLY)
-    case _: Divide => Some(ExpressionNames.TRY_DIVIDE -> ExpressionNames.CHECKED_DIVIDE)
-    case _ => None
-  }
-
-  private def genTryArithmeticTransformer(
-      arithmetic: BinaryArithmetic,
-      original: Expression,
-      attributeSeq: Seq[Attribute],
-      expressionsMap: Map[Class[_], String]): ExpressionTransformer = {
-    val (tryArithmeticName, checkedArithmeticName) = tryArithmeticNames(arithmetic).getOrElse {
-      throw new GlutenNotSupportException(s"${arithmetic.prettyName} is not a TRY arithmetic")
-    }
-    BackendsApiManager.getSparkPlanExecApiInstance.genTryArithmeticTransformer(
-      tryArithmeticName,
-      replaceWithExpressionTransformer0(arithmetic.left, attributeSeq, expressionsMap),
-      replaceWithExpressionTransformer0(arithmetic.right, attributeSeq, expressionsMap),
-      original,
-      checkedArithmeticName)
+    BackendsApiManager.getSparkPlanExecApiInstance
+      .genNativeScalaUDFTransformer(udf, attributeSeq.attrs)
+      .getOrElse {
+        if (udf.udfName.isEmpty) {
+          throw new GlutenNotSupportException("UDF name is not found!")
+        }
+        val substraitExprName = UDFMappings.scalaUDFMap.get(udf.udfName.get)
+        substraitExprName match {
+          case Some(name) =>
+            GenericExpressionTransformer(
+              name,
+              udf.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
+              udf)
+          case _ =>
+            throw new GlutenNotSupportException(s"Not supported scala udf: $udf.")
+        }
+      }
   }
 
   private def genRescaleDecimalTransformer(
       substraitName: String,
       b: BinaryArithmetic,
-      attributeSeq: Seq[Attribute],
+      attributeSeq: InputAttributes,
       expressionsMap: Map[Class[_], String]): DecimalArithmeticExpressionTransformer = {
     val rescaleBinary = DecimalArithmeticUtil.rescaleLiteral(b)
     val (left, right) = DecimalArithmeticUtil.rescaleCastForDecimal(
@@ -145,7 +148,7 @@ object ExpressionConverter extends SQLConfHelper with Logging {
 
   private def replaceWithExpressionTransformer0(
       expr: Expression,
-      attributeSeq: Seq[Attribute],
+      attributeSeq: InputAttributes,
       expressionsMap: Map[Class[_], String]): ExpressionTransformer = {
     logDebug(
       s"replaceWithExpressionTransformer expr: $expr class: ${expr.getClass} " +
@@ -159,7 +162,7 @@ object ExpressionConverter extends SQLConfHelper with Logging {
       case _ if HiveUDFTransformer.isHiveUDF(expr) =>
         return BackendsApiManager.getSparkPlanExecApiInstance.genHiveUDFTransformer(
           expr,
-          attributeSeq)
+          attributeSeq.attrs)
       case i: StaticInvoke =>
         val objectName = i.staticObject.getName.stripSuffix("$")
         if (objectName.endsWith("UrlCodec")) {
@@ -254,7 +257,7 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           substraitExprName,
           replaceWithExpressionTransformer0(p.child, attributeSeq, expressionsMap),
           p,
-          attributeSeq)
+          attributeSeq.attrs)
       case i: Inline =>
         BackendsApiManager.getSparkPlanExecApiInstance.genInlineTransformer(
           substraitExprName,
@@ -284,12 +287,12 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           f
         )
       case a: AttributeReference =>
-        if (attributeSeq == null) {
+        if (attributeSeq.attrs == null) {
           throw new UnsupportedOperationException(s"attributeSeq should not be null.")
         }
         try {
           val bindReference =
-            BindReferences.bindReference(expr, attributeSeq, allowFailures = false)
+            BindReferences.bindReference(expr, attributeSeq.indexed, allowFailures = false)
           val b = bindReference.asInstanceOf[BoundReference]
           AttributeReferenceTransformer(substraitExprName, a, b)
         } catch {
@@ -416,13 +419,16 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           m)
       case getStructField: GetStructField =>
         try {
-          val bindRef =
-            bindGetStructField(getStructField, attributeSeq)
+          val ordinal =
+            BackendsApiManager.getSparkPlanExecApiInstance.resolveStructFieldOrdinal(
+              getStructField,
+              attributeSeq.attrs,
+              bindGetStructField(getStructField, attributeSeq.indexed).ordinal)
           // Different backends may have different result.
           BackendsApiManager.getSparkPlanExecApiInstance.genGetStructFieldTransformer(
             substraitExprName,
             replaceWithExpressionTransformer0(getStructField.child, attributeSeq, expressionsMap),
-            bindRef.ordinal,
+            ordinal,
             getStructField)
         } catch {
           case e: IllegalStateException =>
@@ -476,7 +482,7 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           namedStruct.children.map(
             replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
           namedStruct,
-          attributeSeq)
+          attributeSeq.attrs)
       case namedLambdaVariable: NamedLambdaVariable =>
         // namedlambdavariable('acc')-> <Integer, notnull>
         GenericExpressionTransformer(
@@ -517,7 +523,8 @@ object ExpressionConverter extends SQLConfHelper with Logging {
       case PromotePrecision(c @Cast(child, _: DecimalType, _, _))
           if child.dataType
             .isInstanceOf[DecimalType] && !BackendsApiManager.getSettings.transformCheckOverflow =>
-        BackendsApiManager.getSparkPlanExecApiInstance.genPromotePrecisionTransformer(c, attributeSeq)
+        BackendsApiManager.getSparkPlanExecApiInstance
+          .genPromotePrecisionTransformer(c, attributeSeq.attrs)
       case _: NormalizeNaNAndZero | _: PromotePrecision | _: TaggingExpression |
           _: DynamicPruningExpression =>
         ChildTransformer(
@@ -535,10 +542,6 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           substraitExprName,
           expr.children.map(replaceWithExpressionTransformer0(_, attributeSeq, expressionsMap)),
           expr)
-      case c @ CheckOverflow(b: BinaryArithmetic, _, _)
-          if SparkShimLoader.getSparkShims.withTryEvalMode(b) &&
-            tryArithmeticNames(b).isDefined =>
-        genTryArithmeticTransformer(b, c, attributeSeq, expressionsMap)
       case CheckOverflow(b: BinaryArithmetic, decimalType, _)
           if !BackendsApiManager.getSettings.transformCheckOverflow &&
             DecimalArithmeticUtil.isDecimalArithmetic(b) =>
@@ -558,10 +561,6 @@ object ExpressionConverter extends SQLConfHelper with Logging {
         throw new GlutenNotSupportException(
           "CheckOverflowInTableInsert is used in ANSI mode, but Gluten does not support ANSI mode."
         )
-      case b: BinaryArithmetic
-          if SparkShimLoader.getSparkShims.withTryEvalMode(b) &&
-            tryArithmeticNames(b).isDefined =>
-        genTryArithmeticTransformer(b, b, attributeSeq, expressionsMap)
       case b: BinaryArithmetic if DecimalArithmeticUtil.isDecimalArithmetic(b) =>
         DecimalArithmeticUtil.checkAllowDecimalArithmetic()
         if (!BackendsApiManager.getSettings.transformCheckOverflow) {
@@ -642,11 +641,30 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           replaceWithExpressionTransformer0(arraySort.function, attributeSeq, expressionsMap),
           arraySort
         )
-      case tryEval @ TryEval(CheckOverflow(b: BinaryArithmetic, _, _))
-          if tryArithmeticNames(b).isDefined =>
-        genTryArithmeticTransformer(b, tryEval, attributeSeq, expressionsMap)
-      case tryEval @ TryEval(b: BinaryArithmetic) if tryArithmeticNames(b).isDefined =>
-        genTryArithmeticTransformer(b, tryEval, attributeSeq, expressionsMap)
+      case tryEval @ TryEval(a: Add) =>
+        BackendsApiManager.getSparkPlanExecApiInstance.genTryArithmeticTransformer(
+          substraitExprName,
+          replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
+          replaceWithExpressionTransformer0(a.right, attributeSeq, expressionsMap),
+          tryEval,
+          ExpressionNames.CHECKED_ADD
+        )
+      case tryEval @ TryEval(a: Subtract) =>
+        BackendsApiManager.getSparkPlanExecApiInstance.genTryArithmeticTransformer(
+          substraitExprName,
+          replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
+          replaceWithExpressionTransformer0(a.right, attributeSeq, expressionsMap),
+          tryEval,
+          ExpressionNames.CHECKED_SUBTRACT
+        )
+      case tryEval @ TryEval(a: Divide) =>
+        BackendsApiManager.getSparkPlanExecApiInstance.genTryArithmeticTransformer(
+          substraitExprName,
+          replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
+          replaceWithExpressionTransformer0(a.right, attributeSeq, expressionsMap),
+          tryEval,
+          ExpressionNames.CHECKED_DIVIDE
+        )
       case i: IntegralDivide =>
         BackendsApiManager.getSparkPlanExecApiInstance.genArithmeticTransformer(
           substraitExprName,
@@ -655,7 +673,20 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           i,
           ExpressionNames.CHECKED_DIV
         )
+      case tryEval @ TryEval(a: Multiply) =>
+        BackendsApiManager.getSparkPlanExecApiInstance.genTryArithmeticTransformer(
+          substraitExprName,
+          replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
+          replaceWithExpressionTransformer0(a.right, attributeSeq, expressionsMap),
+          tryEval,
+          ExpressionNames.CHECKED_MULTIPLY
+        )
       case a: Add =>
+        if (SparkShimLoader.getSparkShims.withTryEvalMode(a)) {
+          throw new GlutenNotSupportException(
+            s"Add with TRY evalMode (try_add) is not supported by Gluten, fallback to Spark native execution. Expression: $a"
+          )
+        }
         BackendsApiManager.getSparkPlanExecApiInstance.genArithmeticTransformer(
           substraitExprName,
           replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
@@ -664,6 +695,11 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           ExpressionNames.CHECKED_ADD
         )
       case a: Subtract =>
+        if (SparkShimLoader.getSparkShims.withTryEvalMode(a)) {
+          throw new GlutenNotSupportException(
+            s"Subtract with TRY evalMode (try_subtract) is not supported by Gluten, fallback to Spark native execution. Expression: $a"
+          )
+        }
         BackendsApiManager.getSparkPlanExecApiInstance.genArithmeticTransformer(
           substraitExprName,
           replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
@@ -672,6 +708,11 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           ExpressionNames.CHECKED_SUBTRACT
         )
       case a: Multiply =>
+        if (SparkShimLoader.getSparkShims.withTryEvalMode(a)) {
+          throw new GlutenNotSupportException(
+            s"Multiply with TRY evalMode (try_multiply) is not supported by Gluten, fallback to Spark native execution. Expression: $a"
+          )
+        }
         BackendsApiManager.getSparkPlanExecApiInstance.genArithmeticTransformer(
           substraitExprName,
           replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
@@ -680,6 +721,11 @@ object ExpressionConverter extends SQLConfHelper with Logging {
           ExpressionNames.CHECKED_MULTIPLY
         )
       case a: Divide =>
+        if (SparkShimLoader.getSparkShims.withTryEvalMode(a)) {
+          throw new GlutenNotSupportException(
+            s"Divide with TRY evalMode (try_divide) is not supported by Gluten, fallback to Spark native execution. Expression: $a"
+          )
+        }
         BackendsApiManager.getSparkPlanExecApiInstance.genArithmeticTransformer(
           substraitExprName,
           replaceWithExpressionTransformer0(a.left, attributeSeq, expressionsMap),
@@ -737,14 +783,14 @@ object ExpressionConverter extends SQLConfHelper with Logging {
         LiteralTransformer(SPARK_VERSION_SHORT + " " + SPARK_REVISION)
       case dateAdd: DateAdd =>
         BackendsApiManager.getSparkPlanExecApiInstance.genDateAddTransformer(
-          attributeSeq,
+          attributeSeq.attrs,
           substraitExprName,
           dateAdd.children,
           dateAdd
         )
       case timeAdd: TimeAdd =>
         BackendsApiManager.getSparkPlanExecApiInstance.genDateAddTransformer(
-          attributeSeq,
+          attributeSeq.attrs,
           substraitExprName,
           timeAdd.children,
           timeAdd

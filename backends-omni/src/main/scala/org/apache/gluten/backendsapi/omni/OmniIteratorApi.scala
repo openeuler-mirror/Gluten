@@ -18,6 +18,7 @@ package org.apache.gluten.backendsapi.omni
 
 import org.apache.gluten.backendsapi.{BackendsApiManager, IteratorApi}
 import org.apache.gluten.config.GlutenNumaBindingInfo
+import org.apache.gluten.datasources.text.OmniTextOptionsAdapter
 import org.apache.gluten.execution._
 import org.apache.gluten.iterator.Iterators
 import org.apache.gluten.metrics.{IMetrics, OmniIteratorMetricsJniWrapper}
@@ -27,6 +28,8 @@ import org.apache.gluten.substrait.rel.LocalFilesNode.ReadFileFormat
 import org.apache.gluten.substrait.rel.{LocalFilesBuilder, LocalFilesNode, SplitInfo}
 import org.apache.gluten.utils._
 import org.apache.gluten.vectorized.{ColumnarBatchInIterator, OmniColumnarBatchInIterator, OmniColumnarBatchOutIterator, OmniNativePlanEvaluator, VectorTransferUtils}
+
+import org.apache.commons.codec.binary.Base64
 import org.apache.spark.internal.Logging
 import org.apache.spark.softaffinity.SoftAffinity
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils
@@ -45,8 +48,57 @@ import java.nio.charset.StandardCharsets
 import java.time.ZoneOffset
 import java.util.{UUID, ArrayList => JArrayList, HashMap => JHashMap, Map => JMap}
 import scala.collection.JavaConverters._
+import scala.util.Try
 
 class OmniIteratorApiImpl extends IteratorApi with Logging {
+
+  // Commons Codec versions used by Spark differ in which control bytes count as Base64 whitespace.
+  private lazy val lazySimpleBinaryExtendedWhitespace = Base64.isBase64(Array[Byte](0x1c))
+
+  private def setLazySimpleFileSchema(
+      localFilesNode: LocalFilesNode,
+      scan: BasicScanExecTransformer,
+      properties: Map[String, String]): Unit = {
+    if (properties.get(OmniTextOptionsAdapter.CodecKindKey)
+          .exists(codec => codec == OmniTextOptionsAdapter.LazySimpleCodec ||
+            codec == OmniTextOptionsAdapter.CsvCodec)) {
+      val fileSchema = properties
+        .get(OmniTextOptionsAdapter.FileSchemaKey)
+        .flatMap(value => Try(DataType.fromJson(value)).toOption)
+        .collect { case schema: StructType => schema }
+        .getOrElse(scan.getDataSchema)
+      localFilesNode.setFileSchema(fileSchema)
+    }
+  }
+
+  private def serializeLocalFiles(
+      localFilesNode: LocalFilesNode,
+      scan: BasicScanExecTransformer): Array[Byte] = {
+    if (scan.fileFormat != ReadFileFormat.TextReadFormat) {
+      return localFilesNode.toProtobuf.toByteArray
+    }
+    val properties = scan.getProperties
+    setLazySimpleFileSchema(localFilesNode, scan, properties)
+    val builder = localFilesNode.toProtobuf.toBuilder
+    val paths = (0 until builder.getItemsCount).map(builder.getItems(_).getUriFile)
+    val conf = scan.serializableHadoopConf.value
+    val compression = OmniTextOptionsAdapter
+      .resolveInputCompression(paths, conf)
+      .fold(reason => throw new IllegalArgumentException(reason), identity)
+    val lazySimpleSeparators = properties.get(OmniTextOptionsAdapter.LazySimpleSeparatorsKey)
+    (0 until builder.getItemsCount).foreach { itemIndex =>
+      val item = builder.getItemsBuilder(itemIndex)
+      if (item.hasText) {
+        val textOptions = item.getText.toBuilder.setCompressionCodec(compression)
+        lazySimpleSeparators.foreach { value =>
+          textOptions.setLazySimpleSeparators(value)
+          textOptions.setLazySimpleBinaryExtendedWhitespace(lazySimpleBinaryExtendedWhitespace)
+        }
+        item.setText(textOptions)
+      }
+    }
+    builder.build().toByteArray
+  }
 
   override def genSplitInfo(
       partition: InputPartition,
@@ -56,6 +108,10 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
       properties: Map[String, String]): SplitInfo = {
     partition match {
       case f: FilePartition =>
+        val hiveText = fileFormat == ReadFileFormat.TextReadFormat &&
+          properties
+            .get(OmniTextOptionsAdapter.SourceKindKey)
+            .contains(OmniTextOptionsAdapter.HiveTextSource)
         val (
           paths,
           starts,
@@ -64,7 +120,7 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
           modificationTimes,
           partitionColumns,
           metadataColumns) =
-          constructSplitInfo(partitionSchema, f.files, metadataColumnNames)
+          constructSplitInfo(partitionSchema, f.files, metadataColumnNames, hiveText)
         val preferredLocations =
           SoftAffinity.getFilePartitionLocations(f)
         LocalFilesBuilder.makeLocalFiles(
@@ -95,10 +151,17 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
 
     splitInfos.zipWithIndex.map {
       case (splitInfos, index) =>
+        val serializedSplits = splitInfos.zipWithIndex.map {
+          case (split, scanIndex) =>
+            val localFilesNode = split.asInstanceOf[LocalFilesNode]
+            scans.lift(scanIndex)
+              .map(scan => serializeLocalFiles(localFilesNode, scan))
+              .getOrElse(localFilesNode.toProtobuf.toByteArray)
+        }.toArray
         GlutenPartition(
           index,
           planByteArray,
-          splitInfos.map(_.asInstanceOf[LocalFilesNode].toProtobuf.toByteArray).toArray,
+          serializedSplits,
           splitInfos.flatMap(_.preferredLocations().asScala).toArray
         )
     }
@@ -107,7 +170,8 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
   private def constructSplitInfo(
       schema: StructType,
       files: Array[PartitionedFile],
-      metadataColumnNames: Seq[String]) = {
+      metadataColumnNames: Seq[String],
+      hiveText: Boolean) = {
     val paths = new JArrayList[String]()
     val starts = new JArrayList[JLong]
     val lengths = new JArrayList[JLong]()
@@ -136,7 +200,12 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
           SparkShimLoader.getSparkShims.generateMetadataColumns(file, metadataColumnNames)
         metadataColumns.add(metadataColumn)
         val partitionColumn = new JHashMap[String, String]()
-        for (i <- 0 until file.partitionValues.numFields) {
+        // Hive has already cast each partition value. A missing partition key yields NULL
+        // in SplitReader, leaving literal default partition names distinguishable from NULL.
+        for {
+          i <- 0 until file.partitionValues.numFields
+          if !hiveText || !file.partitionValues.isNullAt(i)
+        } {
           val partitionColumnValue = if (file.partitionValues.isNullAt(i)) {
             ExternalCatalogUtils.DEFAULT_PARTITION_NAME
           } else {
@@ -212,6 +281,7 @@ class OmniIteratorApiImpl extends IteratorApi with Logging {
     val splitInfoByteArray = inputPartition
       .asInstanceOf[GlutenPartition]
       .splitInfosByteArray
+    val glutenPartition = inputPartition.asInstanceOf[GlutenPartition]
     val spillDirPath = SparkDirectoryUtil
       .get()
       .namespace("gluten-spill")

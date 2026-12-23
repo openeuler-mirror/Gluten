@@ -20,19 +20,7 @@ import org.apache.gluten.backendsapi.SparkPlanExecApi
 import org.apache.commons.lang3.ClassUtils
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution._
-import org.apache.gluten.expression.{
-  ExpressionConverter,
-  ExpressionMappings,
-  ExpressionNames,
-  ExpressionTransformer,
-  GenericExpressionTransformer,
-  LiteralTransformer,
-  OmniAliasTransformer,
-  OmniFromUnixTimeTransformer,
-  OmniGetStructFieldTransformer,
-  OmniHashExpressionTransformer,
-  OmniUnixTimestampTransformer,
-  Sig}
+import org.apache.gluten.expression.{ExpressionConverter, ExpressionMappings, ExpressionNames, ExpressionTransformer, GenericExpressionTransformer, LiteralTransformer, OmniAliasTransformer, OmniFromUnixTimeTransformer, OmniGetStructFieldTransformer, OmniHashExpressionTransformer, OmniUnixTimestampTransformer, Sig}
 import org.apache.gluten.expression.aggregate.OmniHLLAdapter
 import org.apache.gluten.extension.columnar.FallbackTags
 import org.apache.spark.{ShuffleDependency, SparkException}
@@ -41,8 +29,8 @@ import org.apache.spark.serializer.Serializer
 import org.apache.spark.shuffle.{GenShuffleWriterParameters, GlutenShuffleWriterWrapper, OmniColumnarBatchSerializer, OmniColumnarShuffleWriter, OmniShuffleUtil}
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, ArrayFilter, ArrayForAll, ArrayTransform, Attribute, AttributeReference, BloomFilterMightContain, Cast, DateDiff, ElementAt, Expression, FromUnixTime, Generator, GetMapValue, GetStructField, HashExpression, IsNotNull, LambdaFunction, Like, MapFilter, Md5, NamedExpression, PosExplode, PythonUDF, SortOrder, UnixTimestamp, Uuid}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, ApproximatePercentile, CollectList, CollectSet, BloomFilterAggregate, MaxBy, MinBy, BitAndAgg, BitOrAgg, BitXorAgg, Skewness, Kurtosis, RegrCount, RegrSlope, RegrIntercept, RegrR2, RegrSXY, RegrReplacement}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, ArrayFilter, ArrayForAll, ArrayTransform, Attribute, AttributeReference, Cast, DateDiff, ElementAt, Expression, FromUnixTime, Generator, GetMapValue, GetStructField, HashExpression, IsNotNull, LambdaFunction, Like, MapFilter, Md5, NamedExpression, PosExplode, PythonUDF, SortOrder, UnixTimestamp, Uuid}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, ApproximatePercentile, CollectList, CollectSet, MaxBy, MinBy, BitAndAgg, BitOrAgg, BitXorAgg, Skewness, Kurtosis}
 import org.apache.spark.sql.catalyst.optimizer.BuildSide
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, BroadcastMode, Partitioning}
@@ -56,15 +44,20 @@ import org.apache.spark.sql.types.{BinaryType, StringType, StructType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.OmniParquetFileFormat
+import org.apache.gluten.datasources.text.OmniTextFileFormat
+import org.apache.gluten.datasources.text.OmniCsvFileFormat
+import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.gluten.exception.GlutenNotSupportException
 import org.apache.gluten.expression.ExpressionConverter.replaceWithExpressionTransformer
+import org.apache.gluten.expression.OmniStructFieldBinding
 import org.apache.gluten.expression.aggregate.{OmniCollectList, OmniCollectSet}
 import org.apache.gluten.extension.PushDownFilterToOmniScan
-import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.hive.OmniHiveTableScanExecTransformer
+import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.hive.{OmniHiveUDFTransformer, OmniScalaUDFTransformer}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.catalyst.expressions._
@@ -74,8 +67,6 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
 
   override def extraExpressionMappings: Seq[Sig] = {
     Seq(
-      Sig[BloomFilterMightContain](ExpressionNames.MIGHT_CONTAIN),
-      Sig[BloomFilterAggregate](ExpressionNames.BLOOM_FILTER_AGG),
       Sig[BitAndAgg](ExpressionNames.BIT_AND_AGG),
       Sig[BitOrAgg](ExpressionNames.BIT_OR_AGG),
       Sig[BitXorAgg](ExpressionNames.BIT_XOR_AGG),
@@ -89,14 +80,9 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       Sig[Skewness](ExpressionNames.SKEWNESS),
       Sig[Kurtosis](ExpressionNames.KURTOSIS),
       Sig[ApproximatePercentile](ExpressionNames.APPROX_PERCENTILE),
-      Sig[RegrCount](ExpressionNames.REGR_COUNT),
-      Sig[RegrSlope](ExpressionNames.REGR_SLOPE),
-      Sig[RegrIntercept](ExpressionNames.REGR_INTERCEPT),
-      Sig[RegrR2](ExpressionNames.REGR_R2),
-      Sig[RegrSXY](ExpressionNames.REGR_SXY),
-      Sig[RegrReplacement](ExpressionNames.REGR_REPLACEMENT),
-      Sig[UserDefinedAggregateFunction](ExpressionNames.UDAF_PLACEHOLDER),
-    )
+      Sig[UserDefinedAggregateFunction](ExpressionNames.UDAF_PLACEHOLDER)
+    ) ++ SparkShimLoader.getSparkShims.bloomFilterExpressionMappings() ++
+      SparkShimLoader.getSparkShims.aggregateExpressionMappings
   }
 
   /**
@@ -153,48 +139,24 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     OmniUnixTimestampTransformer(substraitExprName, children, original)
 
   override def genTryArithmeticTransformer(
-      tryArithmeticExprName: String,
-      left: ExpressionTransformer,
-      right: ExpressionTransformer,
-      original: Expression,
-      checkArithmeticExprName: String): ExpressionTransformer = {
-    // ExpressionConverter calls this entry only after resolving an effective TRY
-    // context. An ANSI child introduced by Spark's implicit cast is the checked
-    // computation protected by TRY, not an unprotected ANSI expression.
-
-    def isPrimitiveNumeric(dataType: DataType): Boolean = dataType match {
-      case ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType => true
-      case _ => false
-    }
-
-    val inputTypes = Seq(left.dataType, right.dataType)
-    val allDecimal = inputTypes.forall(_.isInstanceOf[DecimalType]) &&
-      original.dataType.isInstanceOf[DecimalType]
-    val samePrimitive = inputTypes.forall(isPrimitiveNumeric) &&
-      inputTypes.distinct.size == 1 && original.dataType == inputTypes.head
-    if (!allDecimal && !samePrimitive) {
-      throw new GlutenNotSupportException(
-        s"$tryArithmeticExprName does not support (${left.dataType}, ${right.dataType}) " +
-          s"to ${original.dataType}")
-    }
-    GenericExpressionTransformer(
-      tryArithmeticExprName,
-      Seq(left, right),
-      original,
-      Some(Seq(left.dataType, right.dataType)))
-  }
-
-  override def genArithmeticTransformer(
       substraitExprName: String,
       left: ExpressionTransformer,
       right: ExpressionTransformer,
-      original: Expression,
+      original: TryEval,
       checkArithmeticExprName: String): ExpressionTransformer = {
-    if (SparkShimLoader.getSparkShims.withAnsiEvalMode(original)) {
+    if (SparkShimLoader.getSparkShims.withAnsiEvalMode(original.child)) {
       throw new GlutenNotSupportException(
-        s"${original.prettyName} with ansi mode is not supported")
+        s"${original.child.prettyName} with ansi mode is not supported")
     }
-    GenericExpressionTransformer(substraitExprName, Seq(left, right), original)
+    original.child.dataType match {
+      case LongType | IntegerType | ShortType | ByteType =>
+      case _ => throw new GlutenNotSupportException(s"$substraitExprName is not supported")
+    }
+    // Offload to omni for only IntegralTypes.
+    GenericExpressionTransformer(
+      substraitExprName,
+      Seq(GenericExpressionTransformer(checkArithmeticExprName, Seq(left, right), original)),
+      original)
   }
 
   /** Generate HashAggregateExecTransformer. */
@@ -244,6 +206,13 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
           throw new GlutenNotSupportException(s"Not supported: $expr.")
       }
     case _ => None
+  }
+
+  override def resolveStructFieldOrdinal(
+      structField: GetStructField,
+      input: AttributeSeq,
+      defaultOrdinal: => Int): Int = {
+    OmniStructFieldBinding.resolveOrdinal(structField, input)
   }
 
   /** Generate an ExpressionTransformer to transform GetStructFiled expression. */
@@ -432,7 +401,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       function: ExpressionTransformer,
       expr: ArrayFilter): ExpressionTransformer = {
     expr.function match {
-      case LambdaFunction(IsNotNull(_), arguments, _) if arguments.size == 1 =>
+      case LambdaFunction(IsNotNull(value), arguments, _)
+          if arguments.size == 1 && value.semanticEquals(arguments.head) =>
         GenericExpressionTransformer("array_compact", Seq(argument), expr)
       case _ =>
         GenericExpressionTransformer(substraitExprName, Seq(argument, function), expr)
@@ -603,6 +573,8 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       val effectiveFileFormat = (nativeFormat, fileFormat) match {
         case ("orc", _: OrcFileFormat) => new OmniOrcFileFormat()
         case ("parquet", _: ParquetFileFormat) => new OmniParquetFileFormat()
+        case ("text", _: TextFileFormat) => new OmniTextFileFormat()
+        case ("csv", _: CSVFileFormat) => new OmniCsvFileFormat()
         case _ => fileFormat
       }
       OmniColumnarWriteFilesExec(
@@ -682,11 +654,13 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
   override def maybeCollapseTakeOrderedAndProject(plan: SparkPlan): SparkPlan = {
     // This to-top-n optimization assumes exchange operators were already placed in input plan.
     plan.transformUp {
-      case p @ LimitExecTransformer(SortExecTransformer(sortOrder, _, child, _), 0, count) =>
+      case p @ LimitExecTransformer(SortExecTransformer(sortOrder, _, child, _), offset, count)
+          if offset == 0 || (offset > 0 && offset <= Int.MaxValue - count) =>
         val global = child.outputPartitioning.satisfies(AllTuples)
-        val topN = OmniTopNTransformer(count, sortOrder, global, child)
+        val topN = OmniTopNTransformer(count + offset, sortOrder, global, child)
         if (topN.doValidate().ok()) {
-          topN
+          // TopN retains the candidates, and FetchRel applies the offset.
+          if (offset == 0) topN else p.copy(child = topN)
         } else {
           p
         }
@@ -748,10 +722,10 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
     OmniHiveUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq)
   }
 
-  override def genScalaUDFTransformer(
-                                      expr: Expression,
-                                      attributeSeq: Seq[Attribute]): ExpressionTransformer = {
-    OmniScalaUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq)
+  override def genNativeScalaUDFTransformer(
+      expr: ScalaUDF,
+      attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = {
+    Some(OmniScalaUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq))
   }
 
   override def genHiveTableScanExecTransformer(

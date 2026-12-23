@@ -201,12 +201,12 @@ trait SparkPlanExecApi {
   }
 
   def genTryArithmeticTransformer(
-      tryArithmeticExprName: String,
+      substraitExprName: String,
       left: ExpressionTransformer,
       right: ExpressionTransformer,
-      original: Expression,
+      original: TryEval,
       checkArithmeticExprName: String): ExpressionTransformer = {
-    throw new GlutenNotSupportException(s"$tryArithmeticExprName is not supported")
+    throw new GlutenNotSupportException(s"$checkArithmeticExprName is not supported")
   }
 
   def genTryEvalTransformer(
@@ -402,6 +402,15 @@ trait SparkPlanExecApi {
       resultAttrs: Seq[Attribute],
       child: SparkPlan,
       evalType: Int): SparkPlan
+
+  /**
+   * Resolve a struct field against the input schema before creating its transformer. The default
+   * ordinal is lazy so that a backend override can replace the legacy binding entirely.
+   */
+  def resolveStructFieldOrdinal(
+      structField: GetStructField,
+      input: AttributeSeq,
+      defaultOrdinal: => Int): Int = defaultOrdinal
 
   def genGetStructFieldTransformer(
       substraitExprName: String,
@@ -716,27 +725,9 @@ trait SparkPlanExecApi {
     HiveUDFTransformer.replaceWithExpressionTransformer(expr, attributeSeq)
   }
 
-  def genScalaUDFTransformer(
-      expr: Expression,
-      attributeSeq: Seq[Attribute]): ExpressionTransformer = {
-    expr match {
-      case udf: ScalaUDF =>
-        if (udf.udfName.isEmpty) {
-          throw new GlutenNotSupportException("UDF name is not found!")
-        }
-        UDFMappings.scalaUDFMap.get(udf.udfName.get) match {
-          case Some(name) =>
-            GenericExpressionTransformer(
-              name,
-              replaceWithExpressionTransformer(udf.children, attributeSeq),
-              udf)
-          case _ =>
-            throw new GlutenNotSupportException(s"Not supported scala udf: $udf.")
-        }
-      case _ =>
-        throw new GlutenNotSupportException(s"Expression $expr is not a ScalaUDF")
-    }
-  }
+  def genNativeScalaUDFTransformer(
+      expr: ScalaUDF,
+      attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = None
 
   def genStringSplitTransformer(
       substraitExprName: String,

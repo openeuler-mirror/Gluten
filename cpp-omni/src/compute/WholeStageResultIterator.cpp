@@ -11,6 +11,10 @@
 #include <nlohmann/json.hpp>
 
 namespace omniruntime {
+namespace {
+constexpr int64_t NANOS_PER_MILLI = 1000000;
+}
+
 std::string BoolToString(const bool value)
 {
     return value ? "true" : "false";
@@ -46,7 +50,7 @@ std::unordered_map<std::string, std::string> BuildIcebergCustomSplitInfo(
 {
     auto icebergSplitInfo = std::dynamic_pointer_cast<IcebergSplitInfo>(scanInfo);
     if (icebergSplitInfo == nullptr) {
-        return {};
+        return scanInfo->customSplitInfo;
     }
     std::unordered_map<std::string, std::string> customSplitInfo = {
         {"table_format", "iceberg"}
@@ -104,6 +108,9 @@ WholeStageResultIterator::WholeStageResultIterator(MemoryManager *memoryManager,
         const auto& properties = scanInfo->properties;
         const auto& format = scanInfo->format;
         const auto& partitionColumns = scanInfo->partitionColumns;
+        const auto source = scanInfo->customSplitInfo.find("text.source_kind");
+        const bool hiveText = format == FileFormat::TEXT && source != scanInfo->customSplitInfo.end() &&
+            source->second == "HIVE_TEXT";
         const auto& metadataColumns = scanInfo->metadataColumns;
         std::vector<std::shared_ptr<ConnectorSplit>> connectorSplits;
         connectorSplits.reserve(paths.size());
@@ -111,7 +118,7 @@ WholeStageResultIterator::WholeStageResultIterator(MemoryManager *memoryManager,
             auto partitionColumn = partitionColumns[idx];
             auto metadataColumn = metadataColumns[idx];
             std::unordered_map<std::string, std::optional<std::string>> partitionKeys;
-            ConstructPartitionColumns(partitionKeys, partitionColumn);
+            ConstructPartitionColumns(partitionKeys, partitionColumn, hiveText);
             std::shared_ptr<ConnectorSplit> split;
             split = std::make_shared<HiveConnectorSplit>(
                 kHiveConnectorId(),
@@ -154,12 +161,13 @@ void WholeStageResultIterator::getOrderedNodeIds(const std::shared_ptr<const Pla
 
 void WholeStageResultIterator::ConstructPartitionColumns(
     std::unordered_map<std::string, std::optional<std::string>>& partitionKeys,
-    const std::unordered_map<std::string, std::string>& map)
+    const std::unordered_map<std::string, std::string>& map,
+    bool hiveText)
 {
     for (const auto& partitionColumn : map) {
         auto key = partitionColumn.first;
         const auto value = partitionColumn.second;
-        if (IsNullPartitionMarker(value)) {
+        if (!hiveText && value == kHiveDefaultPartition) {
             partitionKeys[key] = std::nullopt;
         } else {
             partitionKeys[key] = value;
@@ -213,11 +221,6 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
     const std::string &spillDir) const
 {
     std::unordered_map<std::string, std::string> configs = {};
-    const auto getSpillMemoryFraction = [this](const std::string &key) {
-        const config::ConfigBase::Entry<std::string> entry(key, "0.9", config::ToString<std::string>,
-            [](const std::string &, const std::string &value) { return value; });
-        return omniCfg_->Get(entry);
-    };
 
     configs[config::QueryConfig::kSparkPartitionId] = std::to_string(partitionId_);
 
@@ -228,6 +231,12 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
         if (omniCfg_->ValueExists(kSessionTimezone)) {
             configs[config::QueryConfig::kSessionTimezone] = omniCfg_->Get<std::string>(kSessionTimezone, "");
         }
+        configs[config::QueryConfig::kSparkJvmTimezone] =
+            omniCfg_->Get<std::string>("spark.gluten.sql.omni.jvmTimeZone", "");
+        configs[config::QueryConfig::kSparkJvmRawOffsetSeconds] = std::to_string(
+            omniCfg_->Get<int32_t>("spark.gluten.sql.omni.jvmRawOffsetSeconds", 0));
+        configs[config::QueryConfig::kSparkLegacyTimeParserPolicy] =
+            omniCfg_->Get<std::string>(kSparkLegacyTimeParserPolicy, "CORRECTED");
         // Adjust timestamp according to the above configured session timezone.
         configs[config::QueryConfig::kAdjustTimestampToTimezone] = "true";
         configs[config::QueryConfig::KSpillDir] = spillDir;
@@ -238,8 +247,7 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
         }
         configs[config::QueryConfig::kAggregationSpillEnabled] = BoolToString(
             omniCfg_->Get<bool>(kAggregationSpillEnabled, true));
-        // Preserve the fraction text; QueryConfig parses and validates it as double.
-        configs[config::QueryConfig::kMemFraction] = getSpillMemoryFraction(kMemFraction);
+        configs[config::QueryConfig::kMemFraction] = std::to_string(omniCfg_->Get<double>(kMemFraction, 0.9));
         configs[config::QueryConfig::kJoinSpillEnabled] = BoolToString(omniCfg_->Get<bool>(kJoinSpillEnabled, true));
         configs[config::QueryConfig::kOrderBySpillEnabled] = BoolToString(omniCfg_->Get<bool>(kOrderBySpillEnabled,
             true));
@@ -262,8 +270,8 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
             omniCfg_->Get<int32_t>(KSpillHashAggRowThreshold, INT32_MAX));
         configs[config::QueryConfig::KSpillSortRowThreshold] = std::to_string(
             omniCfg_->Get<int32_t>(KSpillSortRowThreshold, INT32_MAX));
-        configs[config::QueryConfig::KColumnarSpillMemThreshold] =
-            getSpillMemoryFraction(KColumnarSpillMemThreshold);
+        configs[config::QueryConfig::KColumnarSpillMemThreshold] = std::to_string(
+            omniCfg_->Get<double>(KColumnarSpillMemThreshold, 0.9));
         configs[config::QueryConfig::KColumnarSpillWriteBufferSize] = std::to_string(
             omniCfg_->Get<uint64_t>(KColumnarSpillWriteBufferSize, 4121440L));
         configs[config::QueryConfig::KColumnarSpillDirDiskReserveSize] = std::to_string(
@@ -278,14 +286,16 @@ std::unordered_map<std::string, std::string> WholeStageResultIterator::GetQueryC
             omniCfg_->Get<double>(KAdaptivePartialAggregationRatio, 0.8));
         configs[config::QueryConfig::KPreferVectorizationExpression] = BoolToString(
             omniCfg_->Get<bool>(KPreferVectorizationExpression, true));
-        configs[config::QueryConfig::KHashAggNormalizedKeyEnabled] = BoolToString(
-            omniCfg_->Get<bool>(kHashAggNormalizedKeyEnabled, false));
         configs[config::QueryConfig::KMaxBatchSize] = std::to_string(
             omniCfg_->Get<uint64_t>(kSparkBatchSize, 4096));
+        configs[config::QueryConfig::KMaxBatchRowCount] = std::to_string(
+            omniCfg_->Get<uint64_t>(kSparkMaxBatchRowCount, 0));
         configs[config::QueryConfig::kHdfsReadMode] = std::to_string(
             omniCfg_->Get<int32_t>(kHdfsReadMode, 0));
-        configs[config::QueryConfig::KEnableMixedStorage] = BoolToString(
-            omniCfg_->Get<bool>(KEnableMixedStorage, false));
+        if (omniCfg_->ValueExists(config::QueryConfig::kSparkPartitionId)) {
+            configs[config::QueryConfig::kSparkPartitionId] =
+                omniCfg_->Get<std::string>(config::QueryConfig::kSparkPartitionId, "0");
+        }
         if (omniCfg_->Get<bool>(kSparkShuffleSpillCompress, true)) {
             configs[config::QueryConfig::kSpillCompressionKind] = omniCfg_->Get<std::string>(kSpillCompressionKind,
                 omniCfg_->Get<std::string>(kCompressionKind, "lz4"));
@@ -368,16 +378,22 @@ void WholeStageResultIterator::buildMetricsForNative(
         metrics_->get(omniruntime::OmniMetrics::kSpilledFiles)[metricIndex] = second->spilledFiles;
         metrics_->get(omniruntime::OmniMetrics::kScanTime)[metricIndex] =
             static_cast<long>(second->totalScanWallNanos);
-        metrics_->get(omniruntime::OmniMetrics::kAddInputTime)[metricIndex] = second->addInputTime.cpuNanos;
-        metrics_->get(omniruntime::OmniMetrics::kGetOutputTime)[metricIndex] = second->getOutputTime.cpuNanos;
+        // Timing metrics on the Java side (createTimingMetric) expect milliseconds,
+        // while native CpuWallTiming carries nanoseconds. Convert once at egress.
+        metrics_->get(omniruntime::OmniMetrics::kAddInputTime)[metricIndex] =
+            second->addInputTime.cpuNanos / NANOS_PER_MILLI;
+        metrics_->get(omniruntime::OmniMetrics::kGetOutputTime)[metricIndex] =
+            second->getOutputTime.cpuNanos / NANOS_PER_MILLI;
         metrics_->get(omniruntime::OmniMetrics::kAddInputCpuCount)[metricIndex] = second->addInputTime.count;
         metrics_->get(omniruntime::OmniMetrics::kGetOutputCpuCount)[metricIndex] = second->getOutputTime.count;
 
         metrics_->get(omniruntime::OmniMetrics::kBuildInputRows)[metricIndex] = second->buildInputRows;
         metrics_->get(omniruntime::OmniMetrics::kBuildNumInputVecBatches)[metricIndex] =
             second->buildNumInputVecBatches;
-        metrics_->get(omniruntime::OmniMetrics::kBuildAddInputTime)[metricIndex] = second->buildAddInputTime.cpuNanos;
-        metrics_->get(omniruntime::OmniMetrics::kBuildGetOutputTime)[metricIndex] = second->buildGetOutputTime.cpuNanos;
+        metrics_->get(omniruntime::OmniMetrics::kBuildAddInputTime)[metricIndex] =
+            second->buildAddInputTime.cpuNanos / NANOS_PER_MILLI;
+        metrics_->get(omniruntime::OmniMetrics::kBuildGetOutputTime)[metricIndex] =
+            second->buildGetOutputTime.cpuNanos / NANOS_PER_MILLI;
 
         metrics_->get(omniruntime::OmniMetrics::kLookupInputRows)[metricIndex] = second->lookupInputRows;
         metrics_->get(omniruntime::OmniMetrics::kLookupNumInputVecBatches)[metricIndex] =
@@ -386,9 +402,9 @@ void WholeStageResultIterator::buildMetricsForNative(
         metrics_->get(omniruntime::OmniMetrics::kLookupNumOutputVecBatches)[metricIndex] =
             second->lookupNumOutputVecBatches;
         metrics_->get(omniruntime::OmniMetrics::kLookupAddInputTime)[metricIndex] =
-            second->lookupAddInputTime.cpuNanos;
+            second->lookupAddInputTime.cpuNanos / NANOS_PER_MILLI;
         metrics_->get(omniruntime::OmniMetrics::kLookupGetOutputTime)[metricIndex] =
-            second->lookupGetOutputTime.cpuNanos;
+            second->lookupGetOutputTime.cpuNanos / NANOS_PER_MILLI;
         metricIndex += 1;
     }
 }

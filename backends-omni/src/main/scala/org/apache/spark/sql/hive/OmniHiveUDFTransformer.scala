@@ -36,8 +36,12 @@ object OmniHiveUDFTransformer {
     }
 
     if (UDFResolver.UDFNames.contains(udfClassName)) {
+      val genericReturnType = expr match {
+        case g: HiveGenericUDF => Some(g.dataType)
+        case _ => None
+      }
       val udfExpression = UDFResolver
-        .getUdfExpression(udfClassName, udfName)(expr.children)
+        .getUdfExpression(udfClassName, udfName, genericReturnType)(expr.children)
       udfExpression.getTransformer(
         ExpressionConverter.replaceWithExpressionTransformer(udfExpression.children, attributeSeq)
       )

@@ -19,9 +19,81 @@
 
 #include "splitter.h"
 
+#include <algorithm>
+
+std::string CreateTempShuffleFile(const std::string &dir);
+
 using namespace omniruntime::vec;
 using namespace omniruntime::vec::unsafe;
 using namespace omniruntime::type;
+
+void Splitter::AppendComplexTypeRows(std::vector<spark::Vec *> &protoBatches, BaseVector *vector,
+    const std::vector<uint32_t> &row_ids, DataTypePtr dataType)
+{
+    const int32_t batchRowNum = std::max<int32_t>(1, static_cast<int32_t>(options_.spill_batch_row_num));
+    size_t copiedRows = 0;
+    while (copiedRows < row_ids.size()) {
+        if (protoBatches.empty() || protoBatches.back()->size() >= batchRowNum) {
+            protoBatches.push_back(new spark::Vec());
+        }
+        spark::Vec *current = protoBatches.back();
+        size_t takeRows = std::min(static_cast<size_t>(batchRowNum - current->size()), row_ids.size() - copiedRows);
+        std::vector<uint32_t> slice(row_ids.begin() + copiedRows, row_ids.begin() + copiedRows + takeRows);
+        RowSelection selection(slice.data(), static_cast<uint32_t>(slice.size()));
+        if (current->size() == 0) {
+            SerializeColumn(vector, selection, *current, dataType);
+        } else {
+            spark::Vec tmpVec;
+            SerializeColumn(vector, selection, tmpVec, dataType);
+            MergeProtoVec(*current, tmpVec);
+        }
+        copiedRows += takeRows;
+    }
+}
+
+bool Splitter::SerializingComplexColumns(const std::vector<spark::Vec *> &protoBatches, spark::Vec &vec, int curBatch)
+{
+    if (curBatch < 0 || curBatch >= static_cast<int>(protoBatches.size()) || protoBatches[curBatch] == nullptr) {
+        return false;
+    }
+    vec = *protoBatches[curBatch];
+    return true;
+}
+
+void Splitter::ClearComplexTypeBatches(std::vector<spark::Vec *> &protoBatches)
+{
+    for (auto *protoBatch : protoBatches) {
+        delete protoBatch;
+    }
+    protoBatches.clear();
+}
+
+void Splitter::MergeProtoVec(spark::Vec& dst, const spark::Vec& src)
+{
+    dst.set_size(dst.size() + src.size());
+    dst.mutable_nulls()->append(src.nulls());
+    if (!src.values().empty()) {
+        dst.mutable_values()->append(src.values());
+    }
+    if (!src.offsets().empty()) {
+        auto *dstOffsetsStr = dst.mutable_offsets();
+        int32_t dstCount = static_cast<int32_t>(dstOffsetsStr->size() / sizeof(int32_t));
+        auto *dstOffsets = reinterpret_cast<const int32_t *>(dstOffsetsStr->data());
+        int32_t baseOffset = dstOffsets[dstCount - 1];
+        int32_t srcCount = static_cast<int32_t>(src.offsets().size() / sizeof(int32_t));
+        auto *srcOffsets = reinterpret_cast<const int32_t *>(src.offsets().data());
+        std::string adjusted;
+        adjusted.resize((srcCount - 1) * sizeof(int32_t));
+        auto *adjustedData = reinterpret_cast<int32_t *>(adjusted.data());
+        for (int32_t i = 1; i < srcCount; ++i) {
+            adjustedData[i - 1] = srcOffsets[i] + baseOffset;
+        }
+        dstOffsetsStr->append(adjusted);
+    }
+    for (int i = 0; i < src.subvectors_size(); ++i) {
+        MergeProtoVec(*dst.mutable_subvectors(i), src.subvectors(i));
+    }
+}
 
 void Splitter::InitializeMixedColumnarIndices(MixedVectorBatch& mixedBatch)
 {
@@ -1301,6 +1373,22 @@ int32_t Splitter::ProtoWritePartitionByMixed(int32_t partition_id, std::unique_p
     }
     ClearPartitionMixedRefs(partition_id);
 
+    return 0;
+}
+
+int Splitter::SpillToTmpFileByMixed()
+{
+    for (auto pid = 0; pid < num_partitions_; ++pid) {
+        CacheVectorBatchForMixed(pid, true);
+        partition_buffer_size_[pid] = 0;
+    }
+
+    options_.next_spilled_file_dir = CreateTempShuffleFile(NextSpilledFileDir());
+    WriteDataFileProtoByMixed();
+    std::shared_ptr<Buffer> ptrTmp = CaculateSpilledTmpFilePartitionOffsets();
+    spilled_tmp_files_info_[options_.next_spilled_file_dir] = ptrTmp;
+    num_row_splited_ = 0;
+    cached_vectorbatch_size_ = 0;
     return 0;
 }
 

@@ -17,11 +17,15 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.datasources.OmniOrcFormatWriterInjects
 import org.apache.gluten.datasources.orc.OmniOrcFileFormat
 import org.apache.gluten.datasources.parquet.{OmniParquetFileFormat, OmniParquetFormatWriterInjects}
+import org.apache.gluten.datasources.text.{OmniTextFileFormat, OmniTextFormatWriterInjects, OmniTextOptionsAdapter}
 import org.apache.gluten.execution.TransformSupport
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
+import org.apache.gluten.extension.columnar.transition.Transitions
+import org.apache.gluten.sql.shims.SparkShimLoader
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
 import org.apache.hadoop.mapreduce._
@@ -39,13 +43,17 @@ import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils}
 import org.apache.spark.sql.connector.write.WriterCommitMessage
-import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.datasources.FileFormatWriter.ConcurrentOutputWriterSpec
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.text.TextFileFormat
+import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
+import org.apache.spark.sql.hive.execution.OmniHiveFileFormat
+import org.apache.gluten.datasources.text.OmniCsvFileFormat
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.{SerializableConfiguration, Utils}
 
 import java.util.{Date, UUID}
@@ -53,6 +61,23 @@ import java.util.{Date, UUID}
 
 /** A helper object for writing FileFormat data out to a location. */
 object OmniFileFormatWriter extends Logging {
+
+  private[datasources] def resolveTextNativeFormat(
+      nativeEnabled: Boolean,
+      fileFormat: FileFormat,
+      dataSchema: StructType,
+      options: Map[String, String]): Option[String] = fileFormat match {
+    case _: CSVFileFormat if nativeEnabled &&
+        OmniTextOptionsAdapter.validateCsv(OmniTextOptionsAdapter.fromSparkCsv(
+          options, dataSchema, dataSchema, writing = true), writing = true).ok() =>
+      Some("csv")
+    case _: TextFileFormat
+        if nativeEnabled &&
+          OmniTextOptionsAdapter.validateWrite(dataSchema.fields, options).ok() =>
+      Some("text")
+    case _ => None
+  }
+
   /** Describes how output files should be placed in the filesystem. */
   case class OutputSpec(
                          outputPath: String,
@@ -105,8 +130,20 @@ object OmniFileFormatWriter extends Logging {
   : Set[String] = {
     require(partitionColumns.size >= numStaticPartitionCols)
     val writeFilesOpt = V1WritesUtils.getWriteFilesOpt(plan)
+    val textWriteFormat = fileFormat match {
+      case _: TextFileFormat => Some("text")
+      case _: CSVFileFormat => Some("csv")
+      case hive: OmniHiveFileFormat if hive.isTextWrite => Some("text")
+      case _ => None
+    }
     var nativeEnabled =
       "true" == sparkSession.sparkContext.getLocalProperty("isNativeApplicable")
+
+    if (textWriteFormat.exists(format =>
+        !GlutenConfig.get.enableOmniText || !GlutenFormatFactory.isRegistered(format))) {
+      OmniGlutenWriterColumnarRules.injectSparkLocalProperty(sparkSession, None)
+      nativeEnabled = false
+    }
 
     if (writeFilesOpt.isEmpty && nativeEnabled && !(plan.isInstanceOf[TransformSupport] || plan.isInstanceOf[FakeRowAdaptor])) {
       sparkSession.sparkContext.setLocalProperty("isNativeApplicable", "false");
@@ -126,8 +163,7 @@ object OmniFileFormatWriter extends Logging {
     val partitionSet = AttributeSet(partitionColumns)
     // cleanup the internal metadata information of
     // the file source metadata attribute if any before write out
-    val finalOutputSpec = outputSpec.copy(outputColumns = outputSpec.outputColumns
-      .map(FileSourceMetadataAttribute.cleanupFileSourceMetadataInformation))
+    val finalOutputSpec = outputSpec
     val dataColumns = finalOutputSpec.outputColumns.filterNot(partitionSet.contains)
 
     val writerBucketSpec = V1WritesUtils.getWriterBucketSpec(bucketSpec, dataColumns, options)
@@ -136,11 +172,26 @@ object OmniFileFormatWriter extends Logging {
     val caseInsensitiveOptions = CaseInsensitiveMap(options)
 
     val dataSchema = dataColumns.toStructType
-    val nativeFormat = sparkSession.sparkContext.getLocalProperty("nativeFormat")
+    // ORC resolves its writer format from the concrete FileFormat at prepareWrite time. Keep the
+    // same execution-side guarantee for Text, whose format local property may be lost between
+    // physical-plan post rules and nested/AQE write execution. Other formats retain the existing
+    // local-property path unchanged.
+    val textNativeFormat = resolveTextNativeFormat(
+      nativeEnabled, fileFormat, dataSchema, options)
+    if (nativeEnabled && (fileFormat.isInstanceOf[TextFileFormat] ||
+        fileFormat.isInstanceOf[CSVFileFormat]) && textNativeFormat.isEmpty) {
+      // Keep unsupported Text schemas/options on Spark's writer even if a stale write property is
+      // present. This guard is deliberately Text-only; other formats keep their existing path.
+      nativeEnabled = false
+    }
+    val nativeFormat = textNativeFormat.getOrElse(
+      sparkSession.sparkContext.getLocalProperty("nativeFormat"))
     val effectiveFileFormat = if (nativeEnabled) {
       (nativeFormat, fileFormat) match {
         case ("orc", _: OrcFileFormat) => new OmniOrcFileFormat()
         case ("parquet", _: ParquetFileFormat) => new OmniParquetFileFormat()
+        case ("text", _: TextFileFormat) => new OmniTextFileFormat()
+        case ("csv", _: CSVFileFormat) => new OmniCsvFileFormat()
         case _ => fileFormat
       }
     } else {
@@ -149,8 +200,16 @@ object OmniFileFormatWriter extends Logging {
     DataSourceUtils.verifySchema(effectiveFileFormat, dataSchema)
     DataSourceUtils.checkFieldNames(effectiveFileFormat, dataSchema)
     // Note: prepareWrite has side effect. It sets "job".
-    val outputWriterFactory =
-      effectiveFileFormat.prepareWrite(sparkSession, job, caseInsensitiveOptions, dataSchema)
+    val (outputWriterFactory, nativeFormatOverride) = effectiveFileFormat match {
+      case hive: OmniHiveFileFormat if hive.isTextWrite =>
+        val (factory, format) =
+          hive.prepareWriteWithNativeFormat(sparkSession, job, dataSchema, nativeEnabled)
+        nativeEnabled = format.nonEmpty
+        (factory, format)
+      case _ =>
+        (effectiveFileFormat.prepareWrite(sparkSession, job, caseInsensitiveOptions, dataSchema),
+          textNativeFormat)
+    }
 
     val description = new WriteJobDescription(
       uuid = UUID.randomUUID.toString,
@@ -179,7 +238,7 @@ object OmniFileFormatWriter extends Logging {
     // its final plan's ordering, so we have to materialize that plan first
     // it is fine to use plan further down as the final plan is cached in that plan
     def materializeAdaptiveSparkPlan(plan: SparkPlan): SparkPlan = plan match {
-      case a: AdaptiveSparkPlanExec => a.finalPhysicalPlan
+      case a: AdaptiveSparkPlanExec => a
       case p: SparkPlan => p.withNewChildren(p.children.map(materializeAdaptiveSparkPlan))
     }
 
@@ -216,22 +275,53 @@ object OmniFileFormatWriter extends Logging {
         committer = committer,
         concurrentOutputWriterSpecFunc = concurrentOutputWriterSpecFunc
       )
-      executeWrite(sparkSession, plan, writeSpec, job, nativeEnabled)
+      val writePlan = plan match {
+        case write: OmniColumnarWriteFilesExec if textWriteFormat.nonEmpty && !nativeEnabled =>
+          // A preplanned columnar writer may survive command-level validation.
+          WriteFilesExec(
+            Transitions.toRowPlan(write.left),
+            fileFormat,
+            write.partitionColumns,
+            write.bucketSpec,
+            write.options,
+            write.staticPartitions)
+        case _ => plan
+      }
+      executeWrite(sparkSession, writePlan, writeSpec, job, nativeEnabled, nativeFormatOverride)
     } else {
-      executeWrite(sparkSession, plan, job, description, committer, outputSpec,
-        requiredOrdering, partitionColumns, sortColumns, orderingMatched, nativeEnabled)
+      val writePlan = plan match {
+        case FakeRowAdaptor(child) if textWriteFormat.nonEmpty && !nativeEnabled =>
+          Transitions.toRowPlan(child)
+        case child: TransformSupport if !nativeEnabled && textWriteFormat.nonEmpty &&
+            fileFormat.isInstanceOf[OmniHiveFileFormat] =>
+          Transitions.toRowPlan(child)
+        case _ => plan
+      }
+      executeWrite(sparkSession, writePlan, job, description, committer, outputSpec,
+        requiredOrdering, partitionColumns, sortColumns, orderingMatched, nativeEnabled,
+        nativeFormatOverride)
     }
   }
   // scalastyle:on argcount
 
   def nativeWrap(plan: SparkPlan, session: SparkSession): SparkPlan = {
+    nativeWrap(plan, session, None)
+  }
+
+  private def nativeWrap(
+      plan: SparkPlan,
+      session: SparkSession,
+      nativeFormatOverride: Option[String]): SparkPlan = {
     var wrapped: SparkPlan = plan
-    val nativeFormat = session.sparkContext.getLocalProperty("nativeFormat")
+    val nativeFormat = nativeFormatOverride.getOrElse(
+      session.sparkContext.getLocalProperty("nativeFormat"))
     GlutenFormatFactory(nativeFormat) match {
       case orcInjects: OmniOrcFormatWriterInjects =>
         orcInjects.execWriterWrappedSparkPlan(wrapped)
       case parquetInjects: OmniParquetFormatWriterInjects =>
         parquetInjects.execWriterWrappedSparkPlan(wrapped)
+      case textInjects: OmniTextFormatWriterInjects =>
+        textInjects.execWriterWrappedSparkPlan(wrapped)
       case other =>
         throw new IllegalStateException(s"Unexpected GlutenFormatWriterInjects: ${other.getClass.getName}")
     }
@@ -247,10 +337,12 @@ object OmniFileFormatWriter extends Logging {
                             requiredOrdering: Seq[Expression],
                             partitionColumns: Seq[Attribute],
                             sortColumns: Seq[Attribute],
-                            orderingMatched: Boolean, nativeEnabled : Boolean): Set[String] = {
+                            orderingMatched: Boolean,
+                            nativeEnabled: Boolean,
+                            nativeFormatOverride: Option[String]): Set[String] = {
     val projectList = V1WritesUtils.convertEmptyToNull(plan.output, partitionColumns)
     val empty2NullPlan = if (nativeEnabled && projectList.nonEmpty) {
-      nativeWrap(ProjectExec(projectList, plan), sparkSession)
+      nativeWrap(ProjectExec(projectList, plan), sparkSession, nativeFormatOverride)
     } else if (projectList.nonEmpty) {
       ProjectExec(projectList, plan)
     } else {
@@ -263,7 +355,7 @@ object OmniFileFormatWriter extends Logging {
       } else {
         val sortPlan = createSortPlan(empty2NullPlan, requiredOrdering, outputSpec)
         if (nativeEnabled) {
-          (nativeWrap(sortPlan, sparkSession), None)
+          (nativeWrap(sortPlan, sparkSession, nativeFormatOverride), None)
         } else {
           val concurrentOutputWriterSpec = createConcurrentOutputWriterSpec(
             sparkSession, sortPlan, sortColumns)
@@ -292,14 +384,14 @@ object OmniFileFormatWriter extends Logging {
         rdd
       }
 
-      val jobTrackerID = SparkHadoopWriterUtils.createJobTrackerID(new Date())
+      val jobIdInstant = new Date().getTime
       val ret = new Array[WriteTaskResult](rddWithNonEmptyPartitions.partitions.length)
       sparkSession.sparkContext.runJob(
         rddWithNonEmptyPartitions,
         (taskContext: TaskContext, iter: Iterator[InternalRow]) => {
           executeTask(
             description = description,
-            jobTrackerID = jobTrackerID,
+            jobIdInstant = jobIdInstant,
             sparkStageId = taskContext.stageId(),
             sparkPartitionId = taskContext.partitionId(),
             sparkAttemptNumber = taskContext.taskAttemptId().toInt & Integer.MAX_VALUE,
@@ -350,7 +442,9 @@ object OmniFileFormatWriter extends Logging {
                             session: SparkSession,
                             planForWrites: SparkPlan,
                             writeFilesSpec: WriteFilesSpec,
-                            job: Job, nativeEnabled : Boolean): Set[String] = {
+                            job: Job,
+                            nativeEnabled: Boolean,
+                            nativeFormatOverride: Option[String]): Set[String] = {
 
 
     val committer = writeFilesSpec.committer
@@ -361,14 +455,22 @@ object OmniFileFormatWriter extends Logging {
 
     val nPlan = planForWrites match {
       case oldPlan: OmniColumnarWriteFilesExec =>
-        OmniColumnarWriteFilesExec(nativeWrap(oldPlan.left, session), oldPlan.right, oldPlan.t, oldPlan.fileFormat, oldPlan.partitionColumns,
+        OmniColumnarWriteFilesExec(nativeWrap(oldPlan.left, session, nativeFormatOverride), oldPlan.right, oldPlan.t, oldPlan.fileFormat, oldPlan.partitionColumns,
           oldPlan.bucketSpec, oldPlan.options, oldPlan.staticPartitions)
       case _ =>
         planForWrites
     }
 
     writeAndCommit(job, description, committer) {
-      val rdd = nPlan.executeWrite(writeFilesSpec)
+      val rdd = nPlan match {
+        case writeFilesExec: OmniColumnarWriteFilesExec =>
+          writeFilesExec.doExecuteWrite(writeFilesSpec)
+        case writeFilesExec: WriteFilesExec =>
+          SparkShimLoader.getSparkShims.executeWriteFiles(writeFilesExec, writeFilesSpec)
+        case other =>
+          throw new UnsupportedOperationException(
+            s"${other.nodeName} does not support write files execution")
+      }
       val ret = new Array[WriteTaskResult](rdd.partitions.length)
       session.sparkContext.runJob(
         rdd,
@@ -420,7 +522,7 @@ object OmniFileFormatWriter extends Logging {
   /** Writes data out in a single Spark task. */
   private[spark] def executeTask(
                                   description: WriteJobDescription,
-                                  jobTrackerID: String,
+                                  jobIdInstant: Long,
                                   sparkStageId: Int,
                                   sparkPartitionId: Int,
                                   sparkAttemptNumber: Int,
@@ -428,7 +530,7 @@ object OmniFileFormatWriter extends Logging {
                                   iterator: Iterator[InternalRow],
                                   concurrentOutputWriterSpec: Option[ConcurrentOutputWriterSpec]): WriteTaskResult = {
 
-    val jobId = SparkHadoopWriterUtils.createJobID(jobTrackerID, sparkStageId)
+    val jobId = SparkHadoopWriterUtils.createJobID(new Date(jobIdInstant), sparkStageId)
     val taskId = new TaskID(jobId, TaskType.MAP, sparkPartitionId)
     val taskAttemptId = new TaskAttemptID(taskId, sparkAttemptNumber)
 
@@ -483,7 +585,7 @@ object OmniFileFormatWriter extends Logging {
         // We throw the exception and let Executor throw ExceptionFailure to abort the job.
         throw new TaskOutputFileAlreadyExistException(f)
       case t: Throwable =>
-        throw QueryExecutionErrors.taskFailedWhileWritingRowsError(description.path, t)
+        throw SparkShimLoader.getSparkShims.taskFailedWhileWritingRowsError(description.path, t)
     }
   }
 

@@ -153,8 +153,7 @@ std::pair<SubstraitToOmniExprType, std::string> SubstraitParser::FindOmniFunctio
     if (funcName.find(HIVE_SIMPLE_TAG) == 0) {
         return {HIVE_UDF_FUNCTION_OMNI_EXPR_TYPE, funcName.erase(0, HIVE_SIMPLE_TAG.length())};
     }
-    // Same-name cpp so: Java UDFNames uses the Hive class FQCN, which is not in
-    // substraitOmniFunctionMap. Keep it on the vectorization FuncExpr path.
+    // Native plugin names (including JVM class names) are not in the builtin map.
     if (gluten::UdfLoader::isRegisteredUdf(funcName) || gluten::UdfLoader::isRegisteredUdaf(funcName)) {
         return {FUNCTION_OMNI_EXPR_TYPE, funcName};
     }
@@ -254,32 +253,6 @@ bool SubstraitParser::ConfigExistInOptimization(
         }
     }
     return false;
-}
-
-int32_t SubstraitParser::GetIntFromOptimization(
-    const ::substrait::extensions::AdvancedExtension &extension, const std::string &key)
-{
-    if (extension.has_optimization()) {
-        google::protobuf::StringValue msg;
-        extension.optimization().UnpackTo(&msg);
-        const std::string& optimizationStr = msg.value();
-
-        std::size_t pos = optimizationStr.find(key);
-        if (pos != std::string::npos) {
-            std::size_t valueStart = pos + key.length();
-            std::size_t valueEnd = optimizationStr.find('\n', valueStart);
-            if (valueEnd == std::string::npos) {
-                valueEnd = optimizationStr.length();
-            }
-            std::string valueStr = optimizationStr.substr(valueStart, valueEnd - valueStart);
-            try {
-                return std::stoi(valueStr);
-            } catch (...) {
-                return 0;
-            }
-        }
-    }
-    return 0;
 }
 
 template <typename T>
@@ -528,10 +501,6 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"subtract", {BINARY_OMNI_EXPR_TYPE, "SUBTRACT"}},
     {"multiply", {BINARY_OMNI_EXPR_TYPE, "MULTIPLY"}},
     {"divide", {BINARY_OMNI_EXPR_TYPE, "DIVIDE"}},
-    {"try_add", {BINARY_OMNI_EXPR_TYPE, "TRY_ADD"}},
-    {"try_subtract", {BINARY_OMNI_EXPR_TYPE, "TRY_SUBTRACT"}},
-    {"try_multiply", {BINARY_OMNI_EXPR_TYPE, "TRY_MULTIPLY"}},
-    {"try_divide", {BINARY_OMNI_EXPR_TYPE, "TRY_DIVIDE"}},
     {"and", {BINARY_OMNI_EXPR_TYPE, "AND"}},
     {"gt", {BINARY_OMNI_EXPR_TYPE, "GREATER_THAN"}},
     {"gte", {BINARY_OMNI_EXPR_TYPE, "GREATER_THAN_OR_EQUAL"}},
@@ -551,6 +520,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"cast", {FUNCTION_OMNI_EXPR_TYPE, "CAST"}},
     {"abs", {FUNCTION_OMNI_EXPR_TYPE, "abs"}},
     {"array", {FUNCTION_OMNI_EXPR_TYPE, "array"}},
+    {"get_struct_field", {FUNCTION_OMNI_EXPR_TYPE, "get_struct_field"}},
     {"get_array_item", {FUNCTION_OMNI_EXPR_TYPE, "get_array_item"}},
     {"round", {FUNCTION_OMNI_EXPR_TYPE, "round"}},
     {"rlike", {FUNCTION_OMNI_EXPR_TYPE, "RLike"}},
@@ -674,6 +644,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"kurtosis", {FUNCTION_OMNI_EXPR_TYPE, "kurtosis"}},
     {"zip_with", {FUNCTION_OMNI_EXPR_TYPE, "zip_with"}},
     {"transform", {FUNCTION_OMNI_EXPR_TYPE, "transform"}},
+    {"aggregate", {FUNCTION_OMNI_EXPR_TYPE, "aggregate"}},
     {"transform_keys", {FUNCTION_OMNI_EXPR_TYPE, "transform_keys"}},
     {"transform_values", {FUNCTION_OMNI_EXPR_TYPE, "transform_values"}},
     {"map_filter", {FUNCTION_OMNI_EXPR_TYPE, "map_filter"}},
@@ -683,6 +654,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"lambdafunction", {FUNCTION_OMNI_EXPR_TYPE, "lambdafunction"}},
     {"namedlambdavariable", {FUNCTION_OMNI_EXPR_TYPE, "namedlambdavariable"}},
     {"map_from_arrays", {FUNCTION_OMNI_EXPR_TYPE, "map_from_arrays"}},
+    {"sequence", {FUNCTION_OMNI_EXPR_TYPE, "sequence"}},
     {"map_zip_with", {FUNCTION_OMNI_EXPR_TYPE, "map_zip_with"}},
     {"acosh", {FUNCTION_OMNI_EXPR_TYPE, "acosh"}},
     {"acos", {FUNCTION_OMNI_EXPR_TYPE, "acos"}},
@@ -694,6 +666,7 @@ SubstraitParser::substraitOmniFunctionMap = {
     {"atan2", {FUNCTION_OMNI_EXPR_TYPE, "atan2"}},
     {"cos", {FUNCTION_OMNI_EXPR_TYPE, "cos"}},
     {"cosh", {FUNCTION_OMNI_EXPR_TYPE, "cosh"}},
+    {"sin", {FUNCTION_OMNI_EXPR_TYPE, "sin"}},
     {"bit_and", {FUNCTION_OMNI_EXPR_TYPE, "bit_and"}},
     {"bit_or", {FUNCTION_OMNI_EXPR_TYPE, "bit_or"}},
     {"bit_xor", {FUNCTION_OMNI_EXPR_TYPE, "bit_xor"}},

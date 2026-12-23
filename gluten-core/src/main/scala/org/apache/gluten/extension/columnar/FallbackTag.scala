@@ -92,6 +92,8 @@ object FallbackTags {
           exclusive
         case (exclusive: FallbackTag.Exclusive, _) =>
           exclusive
+        case (l: FallbackTag.Appendable, r: FallbackTag.Appendable) if l.reason == r.reason =>
+          l
         case (l: FallbackTag.Appendable, r: FallbackTag.Appendable) =>
           FallbackTag.Appendable(s"${l.reason}; ${r.reason}")
       }

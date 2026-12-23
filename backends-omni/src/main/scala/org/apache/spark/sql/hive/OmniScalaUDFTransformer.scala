@@ -24,7 +24,6 @@ import org.apache.gluten.expression.{
   UDFMappings
 }
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ScalaUDF}
-import org.apache.spark.sql.expression.UDFResolver
 
 object OmniScalaUDFTransformer {
   def replaceWithExpressionTransformer(
@@ -34,8 +33,10 @@ object OmniScalaUDFTransformer {
       case udf: ScalaUDF =>
         OmniScalaUdfUtil.registeredNativeName(udf) match {
           case Some(registeredName) =>
-            val alias = OmniScalaUdfUtil.scalaUdfSqlName(udf).getOrElse(registeredName)
-            val udfExpression = UDFResolver.getUdfExpression(registeredName, alias)(udf.children)
+            val udfExpression = OmniScalaUdfUtil.bindNativeUdf(udf, registeredName).getOrElse {
+              throw new GlutenNotSupportException(
+                s"No matching native signature for Scala UDF $udf ($registeredName).")
+            }
             udfExpression.getTransformer(
               ExpressionConverter.replaceWithExpressionTransformer(
                 udfExpression.children,

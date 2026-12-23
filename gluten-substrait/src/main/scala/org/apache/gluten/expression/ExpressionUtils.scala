@@ -21,7 +21,7 @@ import org.apache.spark.sql.execution.SparkPlan
 
 object ExpressionUtils {
 
-  private def getExpressionTreeDepth(expr: Expression): Integer = {
+  def getExpressionTreeDepth(expr: Expression): Integer = {
     if (expr.isInstanceOf[LeafExpression]) {
       return 0
     }

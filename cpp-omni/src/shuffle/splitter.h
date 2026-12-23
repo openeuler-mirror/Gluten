@@ -54,6 +54,55 @@ struct SplitRowInfo {
 };
 
 class Splitter {
+    // Borrows partition row indices, or owns coalesced child-element ranges.
+    // Serialization consumes selections before the input batch is released.
+    class RowSelection {
+        struct Range { uint32_t offset; uint32_t count; };
+    public:
+        RowSelection() = default;
+        RowSelection(const uint32_t *indices, uint32_t count) : indices_(indices), count_(count) {}
+
+        uint32_t size() const { return count_; }
+
+        bool SingleRangeStart(uint32_t &start) const
+        {
+            if (ranges_.size() != 1) return false;
+            start = ranges_.front().offset;
+            return true;
+        }
+
+        void AddRange(uint32_t offset, uint32_t count)
+        {
+            if (count == 0) return;
+            if (!ranges_.empty() && ranges_.back().offset + ranges_.back().count == offset) {
+                ranges_.back().count += count;
+            } else {
+                ranges_.push_back({offset, count});
+            }
+            count_ += count;
+        }
+
+        template <typename Visit>
+        void ForEach(Visit visit) const
+        {
+            uint32_t index = 0;
+            if (indices_ != nullptr) {
+                for (; index < count_; ++index) visit(index, indices_[index]);
+            } else {
+                for (const auto &range : ranges_) {
+                    for (uint32_t row = 0; row < range.count; ++row) {
+                        visit(index++, range.offset + row);
+                    }
+                }
+            }
+        }
+
+    private:
+        const uint32_t *indices_ = nullptr;
+        uint32_t count_ = 0;
+        std::vector<Range> ranges_;
+    };
+
     virtual int DoSplit(VectorBatch& vb);
 
     int WriteDataFileProto();
@@ -75,50 +124,46 @@ class Splitter {
                                   int curBatch);
 
     void SerializeColumn(BaseVector *vector,
-                         std::vector<uint32_t> rows,
+                         const RowSelection &rows,
                          spark::Vec &vec,
                          DataTypePtr dataType = nullptr);
 
     template<typename T>
     void SerializeFlatVector(BaseVector *vector,
-                             std::vector<uint32_t> row_ids,
+                             const RowSelection &rows,
                              spark::Vec &vec,
                              DataTypePtr dataType = nullptr);
 
     void SerializeStringVector(BaseVector *vector,
-                               std::vector<uint32_t> row_ids,
-                               spark::Vec &vec,
-                               DataTypeId typeId);
+                               const RowSelection &rows,
+                               spark::Vec &vec);
 
     void SerializeArrayVector(BaseVector *vector,
-                              std::vector<uint32_t> row_ids,
+                              const RowSelection &rows,
                               spark::Vec &vec,
                               DataTypePtr dataType = nullptr);
 
     void SerializeMapVector(BaseVector *vector,
-                            std::vector<uint32_t> row_ids,
+                            const RowSelection &rows,
                             spark::Vec &vec,
                             DataTypePtr dataType = nullptr);
 
     void SerializeRowVector(BaseVector *vector,
-                            std::vector<uint32_t> row_ids,
+                            const RowSelection &rows,
                             spark::Vec &vec,
                             DataTypePtr dataType = nullptr);
 
     int SplitComplexColumns(VectorBatch& vb);
 
-    void AppendComplexTypeRows(std::vector<spark::Vec *> &protoBatches,
-                               BaseVector *vector,
-                               const std::vector<uint32_t> &row_ids,
-                               DataTypePtr dataType);
-
+    void AppendComplexTypeRows(std::vector<spark::Vec *> &protoBatches, BaseVector *vector,
+                               const std::vector<uint32_t> &row_ids, DataTypePtr dataType);
     static bool SerializingComplexColumns(const std::vector<spark::Vec *> &protoBatches,
-                                          spark::Vec &vec,
-                                          int curBatch);
-
+                                          spark::Vec &vec, int curBatch);
     static void ClearComplexTypeBatches(std::vector<spark::Vec *> &protoBatches);
-
     void MergeProtoVec(spark::Vec& dst, const spark::Vec& src);
+
+    template <typename ListVector>
+    RowSelection AppendListRows(ListVector *vector, const RowSelection &rows, spark::Vec &vec);
 
     int protoSpillPartition(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream);
 
@@ -155,41 +200,26 @@ class Splitter {
 
     void WriteSplitByRow();
 
-    // Mixed shuffle methods
+    // Mixed shuffle methods, implemented in splitter_mixed.cpp.
     int WriteDataFileProtoByMixed();
-
     int protoSpillPartitionByMixed(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream);
-
-    int32_t ProtoWritePartitionByMixed(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream, void *bufferOut, int32_t &sizeOut);
-
+    int32_t ProtoWritePartitionByMixed(int32_t partition_id, std::unique_ptr<BufferedOutputStream> &bufferStream,
+                                       void *bufferOut, int32_t &sizeOut);
     void MergeSpilledByMixed();
-
     void WriteSplitByMixed();
-
     void InitializeMixedColumnarIndices(MixedVectorBatch& mixedBatch);
-
     int AllocatePartitionBuffersForMixed(int32_t partition_id, int32_t new_size);
-
     int SplitFixedWidthValueBufferForMixed(MixedVectorBatch& mixedBatch);
-
     int SplitFixedWidthValidityBufferForMixed(MixedVectorBatch& mixedBatch);
-
     int SplitBinaryArrayForMixed(MixedVectorBatch& mixedBatch);
-
     template<bool HasNull>
     void SplitBinaryVectorForMixed(BaseVector *varcharVector, int col_schema);
-
     int SplitComplexColumnsForMixed(MixedVectorBatch& mixedBatch);
-
     int CacheVectorBatchForMixed(int32_t partition_id, bool reset_buffers);
-
-    void SerializingFixedColumnsForMixed(int32_t partitionId,
-                                         spark::Vec& vec,
-                                         int fixColIndexTmp,
-                                         SplitRowInfo* splitRowInfoTmp);
-
-    void SerializingBinaryColumnsForMixed(int32_t partitionId, spark::Vec& vec, int colIndex, int curBatch);
-
+    void SerializingFixedColumnsForMixed(int32_t partitionId, spark::Vec& vec,
+                                         int fixColIndexTmp, SplitRowInfo* splitRowInfoTmp);
+    void SerializingBinaryColumnsForMixed(int32_t partitionId, spark::Vec& vec,
+                                          int colIndex, int curBatch);
     int DoSplitByMixed(MixedVectorBatch* mixedBatch);
 
     void InitVecType(spark::VecType *vt, DataTypePtr dataType);
@@ -246,17 +276,31 @@ class Splitter {
 
     /*
      * complex type protobuf vecs:
-     *  partition_complex_type_proto_vecs_[partition_id][col_id][protoBatch_id]
-     *
-     * Chunked at spill_batch_row_num rows, the same granularity the write path
-     * uses to slice the fixed width and binary columns into VecBatches.
+     *  partition_complex_type_proto_vecs_[partition_id][col_id][output_batch_id]
+     *  Each chunk already has the final wire batch's row boundaries.
      */
-    std::vector<std::vector<std::vector<spark::Vec *>>> partition_complex_type_proto_vecs_;
+    std::vector<std::vector<std::vector<std::unique_ptr<spark::Vec>>>> partition_complex_type_proto_vecs_;
 
     spark::VecBatch *vecBatchProto = new VecBatch(); // protobuf 序列化对象结构
 
     // Data structures required to handle row formats
     std::vector<std::vector<std::unique_ptr<RowInfo>>> partition_rows; // pid : std::vector<row>
+    // Non-owning descriptors; row bytes remain owned by partition_arena_.
+    struct CachedRowView { uint8_t *row; int32_t length; };
+    std::vector<std::vector<CachedRowView>> partition_row_views_;
+    bool row_info_pool_enabled_ = false;
+    size_t CachedRowCount(int32_t pid) const {
+        return row_info_pool_enabled_ ? partition_row_views_[pid].size() : partition_rows[pid].size();
+    }
+    CachedRowView CachedRowAt(int32_t pid, size_t index) const {
+        if (row_info_pool_enabled_) { return partition_row_views_[pid][index]; }
+        const auto &info = partition_rows[pid][index];
+        return {info->row, info->length};
+    }
+    void ClearCachedRows(int32_t pid) {
+        partition_rows[pid].clear();
+        partition_row_views_[pid].clear();
+    }
     RowBatch *array_partition_rows;
     std::vector<std::vector<RowBatch *>> partition_row_batch;
     std::vector<uint32_t> partition_row_batch_count;
@@ -264,30 +308,23 @@ class Splitter {
     uint32_t expansion = 2; // expansion coefficient
     spark::ProtoRowBatch *protoRowBatch = new ProtoRowBatch();
 
-    // Mixed shuffle data structures
-    // 立即拷贝 row segment 到 partition buffer，不再持有 batch 引用
-
     struct PartitionRowData {
-        std::string rowBytes;          // 所有行的 row segment 数据（连续 append）
-        std::vector<int32_t> offsets;  // 每行在 rowBytes 中的起始偏移
+        std::string rowBytes;
+        std::vector<int32_t> offsets;
         std::vector<int32_t> keyLengths;
         std::vector<int32_t> stateOffsets;
     };
     std::vector<PartitionRowData> partition_row_data_;
     MixedBatchMode mixedBatchMode_ = MixedBatchMode::HYBRID_ROW_COLUMN;
-
     spark::ProtoMixedBatch *protoMixedBatch = new ProtoMixedBatch();
     int32_t mixed_vector_count_ = 0;
     int32_t mixed_column_count_ = 0;
-
     std::vector<int32_t> mixed_fixed_width_array_idx_;
     std::vector<int32_t> mixed_binary_array_idx_;
     std::vector<int32_t> mixed_complex_type_array_idx_;
-    
     std::vector<std::vector<std::vector<std::shared_ptr<Buffer>>>> partition_mixed_fixed_width_buffers_;
     std::vector<std::vector<uint8_t*>> partition_mixed_fixed_width_value_addrs_;
     std::vector<std::vector<uint8_t*>> partition_mixed_fixed_width_validity_addrs_;
-    
     std::vector<std::vector<std::vector<std::vector<std::shared_ptr<Buffer>>>>> partition_mixed_cached_vectorbatch_;
     std::vector<std::vector<std::vector<VCBatchInfo>>> vc_partition_mixed_array_buffers_;
     std::vector<std::vector<std::vector<spark::Vec *>>> partition_mixed_complex_type_proto_vecs_;
@@ -364,11 +401,8 @@ public:
 
     int SpillToTmpFileByRow();
 
-    // Mixed shuffle public interface
     virtual int SplitByMixed(MixedVectorBatch* vb);
-
     int StopByMixed();
-
     int SpillToTmpFileByMixed();
 
     Splitter(InputDataTypes inputDataTypes,

@@ -49,6 +49,7 @@ const std::string kMemoryReservationBlockSize = "spark.gluten.memory.reservation
 const uint64_t kMemoryReservationBlockSizeDefault = 8 << 20;
 
 const std::string kSparkBatchSize = "spark.gluten.sql.columnar.maxBatchSize";
+const std::string kSparkMaxBatchRowCount = "spark.gluten.sql.columnar.maxBatchRowCount";
 
 const std::string kParquetBlockSize = "parquet.block.size";
 
@@ -198,6 +199,9 @@ const std::string KAdaptivePartialAggregationRatio = "spark.gluten.sql.columnar.
 const std::string KPreferVectorizationExpression = "spark.gluten.sql.columnar.backend.omni.preferVectorizationExpression";
 const std::string kHashAggNormalizedKeyEnabled =
     "spark.gluten.sql.columnar.backend.omni.hashAgg.normalizedKey.enabled";
+const std::string kTaperEnabled = "spark.gluten.sql.columnar.backend.omni.taper.enabled";
+const std::string kSveJoinEnabled = "spark.gluten.sql.columnar.backend.omni.sveJoin.enabled";
+const std::string kSveHashAggEnabled = "spark.gluten.sql.columnar.backend.omni.sveHashAgg.enabled";
 
 const std::string KEnableMixedStorage = "spark.gluten.sql.columnar.backend.omni.mixedStorage.enabled";
 

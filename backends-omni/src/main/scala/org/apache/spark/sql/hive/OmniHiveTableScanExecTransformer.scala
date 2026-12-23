@@ -21,6 +21,7 @@ import com.huawei.boostkit.spark.jni.{OrcPushFilterBuilder, ParquetPushFilterBui
 import io.substrait.proto.NamedStruct
 import org.apache.gluten.backendsapi.BackendsApiManager
 import org.apache.gluten.config.GlutenConfig.COLUMNAR_OMNI_ENABLE_VEC_PREDICATE_FILTER
+import org.apache.gluten.datasources.text.OmniTextOptionsAdapter
 import org.apache.gluten.execution.{BasicScanExecTransformer, TransformContext}
 import org.apache.gluten.expression.{ConverterUtils, ExpressionConverter}
 import org.apache.gluten.metrics.MetricsUpdater
@@ -85,6 +86,16 @@ case class OmniHiveTableScanExecTransformer(
 
   override def getPartitions: Seq[InputPartition] = partitions
 
+  override protected def getPartitionsForValidation: Seq[InputPartition] = {
+    val staticFilters = partitionPruningPred.filterNot(
+      org.apache.spark.sql.execution.ExecSubqueryExpression.hasSubquery)
+    if (staticFilters.size == partitionPruningPred.size) {
+      getPartitions
+    } else {
+      copy(partitionPruningPred = staticFilters)(session).getPartitions
+    }
+  }
+
   override def getPartitionSchema: StructType = relation.tableMeta.partitionSchema
 
   override def getDataSchema: StructType = relation.tableMeta.dataSchema
@@ -147,6 +158,25 @@ case class OmniHiveTableScanExecTransformer(
   }
 
   override def getProperties: Map[String, String] = {
+    if (fileFormat == ReadFileFormat.TextReadFormat &&
+        relation.tableMeta.storage.serde.exists(OmniTextOptionsAdapter.isSupportedHiveSerde)) {
+      val partitionNames = getPartitionSchema.fieldNames.toSet
+      val readDataSchema = attributesToStructType(
+        outputAttributes().filterNot(attribute => partitionNames.contains(attribute.name)))
+      return OmniTextOptionsAdapter
+        .fromHiveText(
+          session.sessionState.newHadoopConf(),
+          tableDesc.getProperties,
+          getDataSchema,
+          readDataSchema)
+        .fold(
+          OmniTextOptionsAdapter.validationFailureProperties,
+          _.toProperties)
+    }
+
+    // Preserve the existing property mapping for all other formats and SerDes. Unsupported Text
+    // SerDes deliberately lack a source/codec pair and therefore fall back instead of selecting
+    // RawLine or LazySimple by mistake.
     var properties: Map[String, String] = Map()
     tableDesc.getProperties
       .entrySet()

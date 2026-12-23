@@ -5,7 +5,6 @@
 package org.apache.gluten.extension
 
 import org.apache.gluten.config.GlutenConfig
-import org.apache.gluten.execution.{OmniAdaptiveHashAggregateExecTransformer, OmniHashAggregateExecTransformer}
 import org.apache.gluten.extension.columnar.FallbackTags
 
 import org.apache.spark.internal.Logging
@@ -34,12 +33,6 @@ case class MixedStorageFallbackGuard(session: SparkSession) extends Rule[SparkPl
           s"Mixed storage will not be enabled: ShuffleExchange fell back to vanilla Spark. " +
             s"Reason: $reason")
         p.transformDown {
-          case agg: OmniAdaptiveHashAggregateExecTransformer if agg.mixedOutputEnabled =>
-            logWarning(s"Disabling mixed output for hash aggregate due to downstream shuffle fallback")
-            agg.copy(mixedOutputEnabled = false)
-          case agg: OmniHashAggregateExecTransformer if agg.mixedOutputEnabled =>
-            logWarning(s"Disabling mixed output for hash aggregate due to downstream shuffle fallback")
-            agg.copy(mixedOutputEnabled = false)
           case other => other
         }
       case other => other

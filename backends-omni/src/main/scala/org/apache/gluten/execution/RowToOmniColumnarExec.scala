@@ -15,15 +15,20 @@
  * limitations under the License.
  */
 package org.apache.gluten.execution
+import org.apache.gluten.columnarbatch.OmniBatch
 import org.apache.gluten.config.GlutenConfig
-import org.apache.gluten.utils.SparkMemoryUtils
+import org.apache.gluten.extension.columnar.transition.{Convention, ConventionReq}
+import org.apache.gluten.utils.{OmniAdaptorUtil, SparkMemoryUtils}
 import org.apache.gluten.vectorized.OmniColumnVector
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.{ColumnarToRowExec, OmniColumnarCachedBatchSerializer, SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.execution.adaptive.QueryStageExec
+import org.apache.spark.sql.execution.columnar.{DefaultCachedBatchSerializer, InMemoryTableScanExec}
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.sql.vectorized.{ColumnVector, ColumnarBatch}
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
 import org.apache.spark.sql.internal.SQLConf
@@ -31,7 +36,8 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable.{ArrayBuffer, ListBuffer}
+import scala.util.control.NonFatal
 
 
 case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase(child = child) {
@@ -41,6 +47,13 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
     val numOutputBatches = longMetric("numOutputBatches")
     val rowToOmniColumnarTime = longMetric("rowToOmniColumnarTime")
     val numRows = GlutenConfig.get.maxBatchSize
+    SparkCacheColumnarInput.source(child) match {
+      case Some(source) =>
+        return SparkCacheColumnarInput.execute(
+          source.plan, source.closeBatches, numRows, numInputRows, numOutputBatches,
+          rowToOmniColumnarTime)
+      case None =>
+    }
     // This avoids calling `schema` in the RDD closure, so that we don't need to include the entire
     // plan (this) in the closure.
     val localSchema = schema
@@ -52,6 +65,145 @@ case class RowToOmniColumnarExec(child: SparkPlan) extends RowToColumnarExecBase
   // For spark 3.2.
   protected def withNewChildInternal(newChild: SparkPlan): RowToOmniColumnarExec =
     copy(child = newChild)
+}
+
+/** Exposes the Spark cache-to-Omni batch conversion while retaining the AQE cache stage. */
+case class InMemoryTableScanTransformer(child: SparkPlan, closeBatches: Boolean)
+  extends UnaryExecNode
+  with GlutenPlan {
+
+  override def output = child.output
+  override def outputPartitioning = child.outputPartitioning
+  override def outputOrdering = child.outputOrdering
+  override def batchType(): Convention.BatchType = OmniBatch
+  override def rowType0(): Convention.RowType = Convention.RowType.None
+  override def requiredChildConvention(): Seq[ConventionReq] = Seq(ConventionReq.vanillaBatch)
+
+  @transient override lazy val metrics: Map[String, SQLMetric] = Map(
+    "numInputRows" -> SQLMetrics.createMetric(sparkContext, "number of cached rows converted"),
+    "numOutputBatches" -> SQLMetrics.createMetric(sparkContext, "number of Omni batches"),
+    "conversionTime" -> SQLMetrics.createTimingMetric(sparkContext, "cache conversion time"))
+
+  override protected def doExecute(): RDD[InternalRow] =
+    throw new UnsupportedOperationException("InMemoryTableScanTransformer requires columnar execution")
+
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    SparkCacheColumnarInput.execute(
+      child,
+      closeBatches,
+      GlutenConfig.get.maxBatchSize,
+      longMetric("numInputRows"),
+      longMetric("numOutputBatches"),
+      longMetric("conversionTime"))
+
+  override protected def withNewChildInternal(newChild: SparkPlan): InMemoryTableScanTransformer =
+    copy(child = newChild)
+}
+
+object RewriteOmniCacheScan extends Rule[SparkPlan] {
+  override def apply(plan: SparkPlan): SparkPlan = plan.transformUp {
+    case rowToOmni: RowToOmniColumnarExec =>
+      SparkCacheColumnarInput.source(rowToOmni.child) match {
+        case Some(source) => InMemoryTableScanTransformer(source.plan, source.closeBatches)
+        case None => rowToOmni
+      }
+  }
+}
+
+private object SparkCacheColumnarInput {
+  case class Source(plan: SparkPlan, closeBatches: Boolean)
+
+  def source(plan: SparkPlan): Option[Source] = {
+    val columnar = plan match {
+      case toRow: ColumnarToRowExec => toRow.child
+      case other => other
+    }
+    val scan = columnar match {
+      case stage: QueryStageExec => stage.plan
+      case other => other
+    }
+    scan match {
+      case cached: InMemoryTableScanExec if columnar.supportsColumnar =>
+        cached.relation.cacheBuilder.serializer match {
+          case serializer if serializer.getClass == classOf[DefaultCachedBatchSerializer] =>
+            Some(Source(columnar, closeBatches = true))
+          // The Omni columnar cache exposes vectors owned by the cached block.
+          case _: OmniColumnarCachedBatchSerializer => Some(Source(columnar, closeBatches = false))
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  def execute(
+      plan: SparkPlan,
+      closeBatches: Boolean,
+      maxRows: Int,
+      numInputRows: SQLMetric,
+      numOutputBatches: SQLMetric,
+      convertTime: SQLMetric): RDD[ColumnarBatch] = {
+    plan.executeColumnar().mapPartitions { batches =>
+      convert(batches, maxRows, numInputRows, numOutputBatches, convertTime, closeBatches)
+    }
+  }
+
+  /** Types that `transFixedWidthColumnVector` can copy for a row range. */
+  private def isFixedWidth(dataType: DataType): Boolean = dataType match {
+    case BooleanType | ByteType | ShortType | IntegerType | DateType | LongType | TimestampType |
+        FloatType | DoubleType =>
+      true
+    case _ => false
+  }
+
+  def convert(
+      batches: Iterator[ColumnarBatch],
+      maxRows: Int,
+      numInputRows: SQLMetric,
+      numOutputBatches: SQLMetric,
+      convertTime: SQLMetric,
+      closeBatches: Boolean): Iterator[ColumnarBatch] = {
+    batches.flatMap { batch =>
+      val rows = batch.numRows()
+      // Spark's default cache reader also closes the input at task completion for partial reads.
+      if (rows == 0 && closeBatches) batch.close()
+      (0 until rows by maxRows).iterator.map { start =>
+        val time = System.nanoTime()
+        val count = math.min(rows - start, maxRows)
+        val columns = new Array[ColumnVector](batch.numCols())
+        try {
+          var col = 0
+          while (col < columns.length) {
+            val source = batch.column(col)
+            val target = new OmniColumnVector(count, source.dataType(), false)
+            columns(col) = target
+            if (isFixedWidth(source.dataType())) {
+              target.setVec(OmniAdaptorUtil.transFixedWidthColumnVector(source, start, count))
+            } else {
+              // transColumnVector always copies the whole column; slice natively afterwards.
+              val full = OmniAdaptorUtil.transColumnVector(source, rows)
+              if (start == 0 && count == rows) {
+                target.setVec(full)
+              } else {
+                target.setVec(full.slice(start, start + count))
+                full.close()
+              }
+            }
+            col += 1
+          }
+          numInputRows += count
+          numOutputBatches += 1
+          convertTime += java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - time)
+          new ColumnarBatch(columns, count)
+        } catch {
+          case NonFatal(error) =>
+            columns.iterator.filter(_ != null).foreach(_.close())
+            throw error
+        } finally {
+          if (closeBatches && start + count == rows) batch.close()
+        }
+      }
+    }
+  }
 }
 
 object InternalRowToColumnarBatch {
@@ -325,14 +477,20 @@ private object OmniRowToColumnConverter {
       column: Int,
       innerArrayCount: Int,
       innerArrayType: ArrayType): OmniColumnVector = {
-    val innerLengths = new ListBuffer[Int]
+    val innerLengths = new ArrayBuffer[Int]
+    val innerNulls = new ArrayBuffer[Byte]
     for (row <- rows) {
       val arrayData = if (row == null) null else row.getArray(column)
       if (arrayData != null) {
         for (i <- 0 until arrayData.numElements) {
-          val inner = arrayData.getArray(i)
-          val len = if (inner == null) 0 else inner.numElements
-          innerLengths += len
+          val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
+          if (inner == null) {
+            innerNulls += 1
+            innerLengths += 0
+          } else {
+            innerNulls += 0
+            innerLengths += inner.numElements
+          }
         }
       }
     }
@@ -351,119 +509,147 @@ private object OmniRowToColumnConverter {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  boolVector.appendBoolean(inner.getBoolean(j))
+                  if (inner.isNullAt(j)) {
+                    boolVector.appendNull
+                  } else {
+                    boolVector.appendBoolean(inner.getBoolean(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, boolVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, boolVector, innerNulls.toArray)
       case ByteType =>
         val byteVector = new OmniColumnVector(totalLeaf, ByteType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  byteVector.appendByte(inner.getByte(j))
+                  if (inner.isNullAt(j)) {
+                    byteVector.appendNull
+                  } else {
+                    byteVector.appendByte(inner.getByte(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, byteVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, byteVector, innerNulls.toArray)
       case LongType | TimestampType =>
         val longVector = new OmniColumnVector(totalLeaf, LongType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  longVector.appendLong(inner.getLong(j))
+                  if (inner.isNullAt(j)) {
+                    longVector.appendNull
+                  } else {
+                    longVector.appendLong(inner.getLong(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, longVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, longVector, innerNulls.toArray)
       case IntegerType | DateType =>
         val intVector = new OmniColumnVector(totalLeaf, IntegerType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  intVector.appendInt(inner.getInt(j))
+                  if (inner.isNullAt(j)) {
+                    intVector.appendNull
+                  } else {
+                    intVector.appendInt(inner.getInt(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, intVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, intVector, innerNulls.toArray)
       case DoubleType =>
         val doubleVector = new OmniColumnVector(totalLeaf, DoubleType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  doubleVector.appendDouble(inner.getDouble(j))
+                  if (inner.isNullAt(j)) {
+                    doubleVector.appendNull
+                  } else {
+                    doubleVector.appendDouble(inner.getDouble(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, doubleVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, doubleVector, innerNulls.toArray)
       case FloatType =>
         val floatVector = new OmniColumnVector(totalLeaf, FloatType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  floatVector.appendFloat(inner.getFloat(j))
+                  if (inner.isNullAt(j)) {
+                    floatVector.appendNull
+                  } else {
+                    floatVector.appendFloat(inner.getFloat(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, floatVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, floatVector, innerNulls.toArray)
       case ShortType =>
         val shortVector = new OmniColumnVector(totalLeaf, ShortType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
-                  shortVector.appendShort(inner.getShort(j))
+                  if (inner.isNullAt(j)) {
+                    shortVector.appendNull
+                  } else {
+                    shortVector.appendShort(inner.getShort(j))
+                  }
                 }
               }
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, shortVector)
+        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, shortVector, innerNulls.toArray)
       case StringType =>
         val stringVector = new OmniColumnVector(totalLeaf, StringType, true)
         for (row <- rows) {
           val arrayData = if (row == null) null else row.getArray(column)
           if (arrayData != null) {
             for (i <- 0 until arrayData.numElements) {
-              val inner = arrayData.getArray(i)
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
               if (inner != null) {
                 for (j <- 0 until inner.numElements) {
                   if (inner.isNullAt(j)) {
@@ -478,7 +664,31 @@ private object OmniRowToColumnConverter {
             }
           }
         }
-        buildInnerArrayVector(innerArrayType, actualInnerCount, innerOffsetsFinal, stringVector)
+        buildInnerArrayVector(
+          innerArrayType, actualInnerCount, innerOffsetsFinal, stringVector, innerNulls.toArray)
+      case _: StructType | _: MapType | _: ArrayType =>
+        // Complex leaf elements cannot be appended one by one. Flatten the
+        // inner arrays into ArrayElementGetter rows and let their converter
+        // build the leaf vector in one pass (for example Array<Array<Struct>>).
+        val leafRows = new ListBuffer[SpecializedGetters]()
+        for (row <- rows) {
+          val arrayData = if (row == null) null else row.getArray(column)
+          if (arrayData != null) {
+            for (i <- 0 until arrayData.numElements) {
+              val inner = if (arrayData.isNullAt(i)) null else arrayData.getArray(i)
+              if (inner != null) {
+                for (j <- 0 until inner.numElements) {
+                  leafRows += new ArrayElementGetter(inner, j)
+                }
+              }
+            }
+          }
+        }
+        val leafConverter = getConverterForType(innerArrayType.elementType, innerArrayType.containsNull)
+        val leafVector = leafConverter.add(leafRows.toSeq, 0, totalLeaf)
+          .asInstanceOf[OmniColumnVector]
+        buildInnerArrayVector(
+          innerArrayType, actualInnerCount, innerOffsetsFinal, leafVector, innerNulls.toArray)
       case _ =>
         throw new UnsupportedOperationException(
           s"buildNestedArrayElementVector only supports Array<Array<Boolean/Byte/Short/Int/Long/Float/Double/String/Date/Timestamp>>, got ${innerArrayType.elementType}")
@@ -489,12 +699,13 @@ private object OmniRowToColumnConverter {
       innerArrayType: ArrayType,
       actualInnerCount: Int,
       innerOffsetsFinal: Array[Int],
-      leafVector: OmniColumnVector): OmniColumnVector = {
+      leafVector: OmniColumnVector,
+      innerNulls: Array[Byte]): OmniColumnVector = {
     val vec = new OmniColumnVector(actualInnerCount, innerArrayType, true)
     vec.setChild(leafVector, 0)
     vec.setOffsets(innerOffsetsFinal)
     vec.updateVec()
-    vec.putNulls(0, new Array[Byte](actualInnerCount), actualInnerCount)
+    vec.putNulls(0, innerNulls, actualInnerCount)
     vec
   }
 

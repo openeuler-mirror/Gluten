@@ -26,7 +26,8 @@ namespace omniruntime {
 class OmniToSubstraitTypeConvertor {
 public:
     /// Convert Omni Type to Substrait Type.
-    const ::substrait::Type &toSubstraitType(google::protobuf::Arena &arena, const DataTypePtr &type);
+    const ::substrait::Type &toSubstraitType(google::protobuf::Arena &arena, const DataTypePtr &type,
+        bool preserveStructNames = false);
 };
 
 using OmniToSubstraitTypeConvertorPtr = std::shared_ptr<OmniToSubstraitTypeConvertor>;

@@ -58,6 +58,10 @@ case class OmniBroadcastHashJoinExecTransformer(
   }
 
   override protected def doValidateInternal(): ValidationResult = {
+    if (OmniJoinUtils.isUnsupportedJoinFilter(condition)) {
+      return ValidationResult.failed(
+        s"Omni broadcast hash join filter does not support complex typed expressions: $condition")
+    }
     if (isNullAwareAntiJoin) {
       return ValidationResult.failed(s"isNullAwareAntiJoin is not supported in OmniBroadcastHashJoinExecTransformer")
     }

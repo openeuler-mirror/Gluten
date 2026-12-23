@@ -134,6 +134,33 @@ object OmniExpressionAdaptor extends Logging {
     rewriteToOmniJsonExpressionLiteralJsonObject(expr, exprsIndexMap, expr.dataType)
   }
 
+  private def rewriteAddOrSubtract(
+      op: String,
+      expr: BinaryExpression,
+      resultType: DataType,
+      exprsIndexMap: Map[ExprId, Int]): JsonObject = {
+    val (left, right) = (expr.left.dataType, expr.right.dataType, resultType) match {
+      // Spark 3.5 can leave Decimal64 and Decimal128 on opposite sides of a shuffle key.
+      // Omni's JSON parser requires matching storage widths. Never round before arithmetic.
+      case (l: DecimalType, r: DecimalType, out: DecimalType)
+          if DecimalType.is64BitDecimalType(l) != DecimalType.is64BitDecimalType(r) =>
+        val integerDigits = math.max(l.precision - l.scale, r.precision - r.scale)
+        if (out.scale < math.max(l.scale, r.scale) || out.precision - out.scale < integerDigits) {
+          throw new UnsupportedOperationException(
+            s"Cannot safely align $l and $r to $out before $op")
+        }
+        def widen(child: Expression): Expression =
+          if (child.dataType == out) child else Cast(child, out)
+        (widen(expr.left), widen(expr.right))
+      case _ => (expr.left, expr.right)
+    }
+    new JsonObject().put("exprType", "BINARY")
+      .addOmniExpJsonType("returnType", resultType)
+      .put("operator", op)
+      .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(left, exprsIndexMap))
+      .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(right, exprsIndexMap))
+  }
+
   private def GenGetStructField(expr: Expression, exprsIndexMap: Map[ExprId, Int])
   : JsonObject = {
     expr match {
@@ -213,18 +240,10 @@ object OmniExpressionAdaptor extends Logging {
         }
 
       case sub: Subtract =>
-        new JsonObject().put("exprType", "BINARY")
-          .addOmniExpJsonType("returnType", returnDatatype)
-          .put("operator", "SUBTRACT")
-          .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(sub.left, exprsIndexMap))
-          .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(sub.right, exprsIndexMap))
+        rewriteAddOrSubtract("SUBTRACT", sub, returnDatatype, exprsIndexMap)
 
       case add: Add =>
-        new JsonObject().put("exprType", "BINARY")
-          .addOmniExpJsonType("returnType", returnDatatype)
-          .put("operator", "ADD")
-          .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(add.left, exprsIndexMap))
-          .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(add.right, exprsIndexMap))
+        rewriteAddOrSubtract("ADD", add, returnDatatype, exprsIndexMap)
 
       case mult: Multiply =>
         new JsonObject().put("exprType", "BINARY")
@@ -246,6 +265,28 @@ object OmniExpressionAdaptor extends Logging {
           .put("operator", "MODULUS")
           .put("left", rewriteToOmniJsonExpressionLiteralJsonObject(mod.left, exprsIndexMap))
           .put("right", rewriteToOmniJsonExpressionLiteralJsonObject(mod.right, exprsIndexMap))
+
+      case bitwiseAnd: BitwiseAnd =>
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", bitwiseAnd.dataType)
+          .put("function_name", "bitwise_and")
+          .put(
+            "arguments",
+            new JsonArray()
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseAnd.left, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseAnd.right, exprsIndexMap)))
+
+      case bitwiseOr: BitwiseOr =>
+        new JsonObject()
+          .put("exprType", "FUNCTION")
+          .addOmniExpJsonType("returnType", bitwiseOr.dataType)
+          .put("function_name", "bitwise_or")
+          .put(
+            "arguments",
+            new JsonArray()
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseOr.left, exprsIndexMap))
+              .put(rewriteToOmniJsonExpressionLiteralJsonObject(bitwiseOr.right, exprsIndexMap)))
 
       case greaterThan: GreaterThan =>
         new JsonObject()

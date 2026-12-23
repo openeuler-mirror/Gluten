@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, AGGREGATE_EXPRESSION}
 
 import scala.reflect.{classTag, ClassTag}
@@ -63,15 +64,28 @@ case class OmniRewriteCollectFuncRule(spark: SparkSession) extends Rule[LogicalP
 object OmniRewriteCollectFuncRule {
   private object ToOmniCollect {
     def unapply(expr: Expression): Option[Expression] = expr match {
-      case aggExpr @ AggregateExpression(s: CollectSet, _, _, _, _) if has[OmniCollectSet] =>
+      case aggExpr @ AggregateExpression(s: CollectSet, _, _, _, _)
+          if has[OmniCollectSet] && !isNestedComplexType(s.child.dataType) =>
         val newAggExpr =
           aggExpr.copy(aggregateFunction = OmniCollectSet(s.child))
         Some(newAggExpr)
-      case aggExpr @ AggregateExpression(l: CollectList, _, _, _, _) if has[OmniCollectList] =>
+      case aggExpr @ AggregateExpression(l: CollectList, _, _, _, _)
+          if has[OmniCollectList] && !isNestedComplexType(l.child.dataType) =>
         val newAggExpr = aggExpr.copy(OmniCollectList(l.child))
         Some(newAggExpr)
       case _ => None
     }
+  }
+
+  /**
+   * The omni collect buffer is a declarative ArrayType buffer that concatenates the collected
+   * values. When the collected value itself is a nested complex type (array/map/struct), the
+   * NULL elements inside the collected value are lost (they come back as the element type
+   * default value, e.g. 0 instead of NULL). Keep Spark's collect implementation in that case.
+   */
+  private def isNestedComplexType(dataType: DataType): Boolean = dataType match {
+    case _: ArrayType | _: MapType | _: StructType => true
+    case _ => false
   }
 
   private def has[T <: Expression: ClassTag]: Boolean =

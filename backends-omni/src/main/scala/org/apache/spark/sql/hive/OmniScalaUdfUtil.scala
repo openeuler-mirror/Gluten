@@ -16,8 +16,8 @@
  */
 package org.apache.spark.sql.hive
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, ScalaUDF}
-import org.apache.spark.sql.expression.UDFResolver
+import org.apache.spark.sql.catalyst.expressions.{Expression, KnownNotNull, ScalaUDF}
+import org.apache.spark.sql.expression.{UDFExpression, UDFResolver}
 
 object OmniScalaUdfUtil {
   private val javaUdfPrefix = "org.apache.spark.sql.api.java.UDF"
@@ -37,8 +37,21 @@ object OmniScalaUdfUtil {
     candidates.find(UDFResolver.UDFNames.contains)
   }
 
-  def isRegisteredNativeScalaUdf(expr: Expression): Boolean =
-    registeredNativeName(expr).isDefined
+  def bindNativeUdf(udf: ScalaUDF, registeredName: String): Option[UDFExpression] = {
+    // KnownNotNull is a Spark optimizer hint, not a native function.
+    val arguments = udf.children.map {
+      case KnownNotNull(child) => child
+      case arg => arg
+    }
+    UDFResolver.bindScalaUdf(
+      registeredName,
+      scalaUdfSqlName(udf).getOrElse(registeredName),
+      arguments,
+      udf.dataType)
+  }
+
+  def hasNativeBinding(udf: ScalaUDF): Boolean =
+    registeredNativeName(udf).exists(name => bindNativeUdf(udf, name).isDefined)
 
   private def javaUdfClassName(function: AnyRef): Option[String] = {
     findJavaUdfClass(function, 0)
@@ -66,10 +79,15 @@ object OmniScalaUdfUtil {
         var cls: Class[_] = cur.getClass
         while (cls != null && cls != classOf[Object]) {
           cls.getDeclaredFields.foreach { field =>
-            field.setAccessible(true)
             val captured =
-              try field.get(cur)
-              catch { case _: Throwable => null }
+              try {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers)) {
+                  null
+                } else {
+                  field.setAccessible(true)
+                  field.get(cur)
+                }
+              } catch { case scala.util.control.NonFatal(_) => null }
             captured match {
               case ref: AnyRef if ref != cur && !seen.containsKey(ref) =>
                 queue.add(ref)
