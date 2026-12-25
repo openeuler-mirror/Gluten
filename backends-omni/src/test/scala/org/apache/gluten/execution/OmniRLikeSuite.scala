@@ -37,7 +37,7 @@ class OmniRLikeSuite extends SharedSparkSession {
     }
   }
 
-  test("RLIKE offloads compatible constants and preserves Spark matching on fallback") {
+  test("RLIKE offloads column patterns and validates constant patterns") {
     withSQLConf(
       "spark.sql.optimizer.excludedRules" -> Seq(
         "org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation",
@@ -52,20 +52,23 @@ class OmniRLikeSuite extends SharedSparkSession {
         (6, "\u000b", "a"),
         (7, "K", "k"),
         (8, "a", "a"),
-        (9, ".", "a")).toDF("id", "text", "pattern")
+        (9, ".", "a"),
+        (12, "123", null),
+        (11, "123 ", "a")).toDF("id", "text", "pattern")
       val cases = Seq(
         "'好'" -> true,
         "concat('好', '|优')" -> true,
         "'[.$]'" -> true,
         "r'\\Q.\\E'" -> true,
+        "r'^\\d+$'" -> true,
+        "'.*'" -> true,
+        "r'a\\s'" -> true,
+        "r'\\ba\\b'" -> true,
+        "'(?i)a'" -> true,
         "'(?<!不)好'" -> false,
-        "'[a&&b]'" -> false,
-        "'a$'" -> false,
-        "'.'" -> false,
-        "r'\\s'" -> false,
-        "r'\\b好\\b'" -> false,
-        "'(?i)k'" -> false,
-        "pattern" -> false)
+        "'[a&&[b]]'" -> false,
+        "pattern" -> true,
+        "id" -> true)
       cases.foreach { case (pattern, shouldOffload) =>
         def query = input.selectExpr("id", s"text rlike $pattern as matched")
         var expected = Seq.empty[Row]
@@ -80,6 +83,12 @@ class OmniRLikeSuite extends SharedSparkSession {
           s"Unexpected plan for $pattern:\n${omni.queryExecution}")
         assert(omni.collect().sortBy(_.getInt(0)).toSeq == expected)
       }
+      val filtered = input.filter("regexp(text, pattern) OR regexp_like(text, id)")
+      assert(filtered.queryExecution.executedPlan.exists {
+        case filter: FilterExecTransformerBase => filter.cond.exists(_.isInstanceOf[RLike])
+        case _ => false
+      })
+      assert(filtered.collect().map(_.getInt(0)).sorted.toSeq == Seq(1, 4, 8, 12))
     }
   }
 }

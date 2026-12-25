@@ -35,6 +35,7 @@ import org.apache.gluten.datasources.parquet.OmniParquetFormatWriterInjects
 import org.apache.gluten.datasources.text.OmniTextFormatWriterInjects
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.vectorized.OmniNativePlanEvaluator.destroyNative
+import org.apache.gluten.vectorized.OmniRLikeMatcher
 import org.apache.spark.sql.execution.datasources.OmniGlutenWriterColumnarRules
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.matching.Regex
@@ -127,6 +128,13 @@ class OmniListenerApi extends ListenerApi with Logging {
     GlutenFormatFactory.injectPostRuleFactory(
       session => OmniGlutenWriterColumnarRules.NativeWritePostRule(session))
     OmniNativeBackendInitializer.forBackend(OmniBackend.BACKEND_NAME).initialize(parsed)
+
+    val enableRLikeFallback =
+      conf.getBoolean("spark.gluten.sql.columnar.backend.omni.rlike.enableJavaFallback", true)
+    if (enableRLikeFallback && !OmniRLikeMatcher.initialize()) {
+      throw new IllegalStateException(
+        "RLIKE Java fallback requires an OmniOperator SDK with OmniSetRLikeFallback")
+    }
 
     if (!shutdownHookAdded) {
       SparkShutdownManagerUtil.addHookForLibUnloading(() => destroyNative())

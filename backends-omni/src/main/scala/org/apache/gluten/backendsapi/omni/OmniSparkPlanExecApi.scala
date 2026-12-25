@@ -288,10 +288,10 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       attributeSeq: Seq[Attribute]): Option[ExpressionTransformer] = expr match {
     case elementAt: ElementAt => convertSplitPart(elementAt, attributeSeq)
     case rlike: RLike =>
-      val pattern = OmniRLikePattern.foldAndValidate(rlike.right)
+      val pattern = OmniRLikePattern.prepare(rlike.right)
       Some(GenericExpressionTransformer(
         substraitExprName,
-        Seq(replaceWithExpressionTransformer(rlike.left, attributeSeq), LiteralTransformer(pattern)),
+        Seq(rlike.left, pattern).map(replaceWithExpressionTransformer(_, attributeSeq)),
         rlike))
     case temporal: TimeZoneAwareExpression if OmniSparkPlanExecApi.hasCustomConverter(temporal) =>
       Some(

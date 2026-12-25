@@ -30,9 +30,13 @@ import java.util.regex.{Pattern, PatternSyntaxException}
 import scala.util.control.NonFatal
 
 private[gluten] object OmniRLikePattern {
-  def foldAndValidate(expr: Expression): Literal = {
-    if (!expr.foldable || expr.dataType != StringType) {
-      throw new GlutenNotSupportException("Omni RLIKE requires a constant string pattern")
+  def prepare(expr: Expression): Expression = {
+    if (expr.dataType != StringType) {
+      throw new GlutenNotSupportException("Omni RLIKE requires a string pattern")
+    }
+    // Only constants can be compiled at planning time. Preserve casts on per-row patterns.
+    if (!expr.foldable) {
+      return expr
     }
     val pattern = try {
       expr.eval(InternalRow.empty)

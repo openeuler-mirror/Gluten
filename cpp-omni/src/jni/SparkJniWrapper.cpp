@@ -508,6 +508,7 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWr
 
 JNIEXPORT void JNICALL Java_org_apache_gluten_vectorized_OmniPlanEvaluatorJniWrapper_nativeDestroyNative(JNIEnv * env, jclass)
 {
+    gluten::finalizeRLikeFallback(env);
     gluten::finalizeOmniJniUDF(env);
 
     env->DeleteGlobalRef(runtimeExceptionClass);

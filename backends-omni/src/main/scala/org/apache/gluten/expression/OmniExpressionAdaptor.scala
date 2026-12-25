@@ -570,7 +570,7 @@ object OmniExpressionAdaptor extends Logging {
           )
 
       case rlike: RLike =>
-        val pattern = OmniRLikePattern.foldAndValidate(rlike.right)
+        val pattern = OmniRLikePattern.prepare(rlike.right)
         new JsonObject()
           .put("exprType", "FUNCTION")
           .addOmniExpJsonType("returnType", rlike.dataType)

@@ -7,7 +7,6 @@
 #include <google/protobuf/wrappers.pb.h>
 #include <re2/re2.h>
 #include <string>
-#include <string_view>
 #include "expression/expr_verifier.h"
 #include "expression/expr_printer.h"
 #include "expression/expressions.h"
@@ -47,63 +46,31 @@ std::unique_ptr<re2::RE2> CompilePattern(const std::string &pattern)
     return std::make_unique<re2::RE2>(re2::StringPiece(pattern), RE2::Quiet);
 }
 
-// Reject constructs that can compile in both Java and RE2 with different meanings.
-// The character class checks build on velox/functions/sparksql/RegexFunctions.cpp.
+// Note: This method is mostly copied from
+// velox/functions/sparksql/RegexFunctions.cpp Blocks patterns that contain
+// character class union, intersection, or difference because these are not
+// understood by RE2 and will be parsed as a different pattern than in
+// java.util.regex.
 bool EnsureRegexIsCompatible(const std::string &pattern, std::string &error)
 {
-    bool inClass = false;
-    bool firstClassChar = false;
-    bool quoted = false;
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        const char current = pattern[i];
-        const char next = i + 1 < pattern.size() ? pattern[i + 1] : '\0';
-        if (quoted) {
-            if (current == '\\' && next == 'E') {
-                quoted = false;
-                ++i;
-            } else {
-                firstClassChar = false;
-            }
-            continue;
-        }
-        if (current == '\\') {
-            ++i;
-            if (next == 'Q') {
-                quoted = true;
-                continue;
-            }
-            // Whitespace, word boundaries and Unicode classes use different character sets.
-            // Numbered escapes can be octal in RE2 and backreferences or different octal in Java.
-            if (std::string_view("sSvVbBpP").find(next) != std::string_view::npos ||
-                (next >= '0' && next <= '9')) {
-                error = "Escape can match differently in Java and RE2";
+    // If in a character class, points to the [ at the beginning of that class.
+    auto charClassStart = pattern.cend();
+    // This minimal regex parser looks just for the class begin/end markers.
+    for (auto c = pattern.cbegin(); c < pattern.cend(); ++c) {
+        if (*c == '\\') {
+            ++c;
+        } else if (*c == '[') {
+            if (charClassStart != pattern.cend()) {
+                error = "Not support character class union, intersection, "
+                        "or difference ([a[b]], [a&&[b]], [a&&[^b]])";
                 return false;
             }
-        } else if (inClass) {
-            if (current == '[' || (current == '&' && next == '&')) {
-                error = "Character class union, intersection or difference is incompatible with RE2";
-                return false;
-            }
-            if (current == ']' && !firstClassChar) {
-                inClass = false;
-            }
-        } else if (current == '[') {
-            inClass = true;
-            firstClassChar = true;
-            if (next == '^') {
-                ++i;
-            }
-            continue;
-        } else if (current == '.' || current == '$') {
-            error = "Line terminators can match differently in Java and RE2";
-            return false;
-        } else if (current == '(' && next == '?' &&
-            pattern.compare(i, 3, "(?:") != 0 && pattern.compare(i, 3, "(?<") != 0) {
-            // Inline flags can change case folding, line handling or character classes.
-            error = "Inline flags can match differently in Java and RE2";
-            return false;
+            charClassStart = c;
+            // A ] immediately after a [ does not end the character class, and is
+            // instead adds the character ].
+        } else if (*c == ']' && charClassStart != pattern.cend() && charClassStart + 1 != c) {
+            charClassStart = pattern.cend();
         }
-        firstClassChar = false;
     }
     return true;
 }
