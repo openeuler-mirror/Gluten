@@ -26,6 +26,10 @@
 #include "compute/Runtime.h"
 
 
+namespace gluten {
+void finalizeRLikeFallback(JNIEnv *env);
+}
+
 class JniColumnarBatchIterator : public omniruntime::ColumnarBatchIterator {
 public:
     explicit JniColumnarBatchIterator(JNIEnv *env, jobject jColumnarBatchItr);
