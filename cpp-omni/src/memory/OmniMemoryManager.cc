@@ -22,10 +22,10 @@
 #include "jni/OmniSparkAllocationListener.h"
 #include "memory/omni_task_telemetry.h"
 #include "operator/reclaim_context.h"
+#include "util/telemetry.h"
 
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -50,47 +50,42 @@ bool IsOmniMemoryManager(gluten::MemoryManager *mm)
 {
     return mm != nullptr && mm->kind() == "omni";
 }
+
+gluten::OmniMemoryManager *RequireOmniMemoryManager(gluten::MemoryManager *mm)
+{
+    if (!IsOmniMemoryManager(mm)) {
+        throw std::invalid_argument("Memory manager is not an OmniMemoryManager");
+    }
+    return static_cast<gluten::OmniMemoryManager *>(mm);
+}
 } // namespace
 
 mem::OmniTaskMemoryPool *ToOmniTaskPoolOrNull(gluten::MemoryManager *mm)
 {
-    if (!IsOmniMemoryManager(mm)) {
-        return nullptr;
-    }
-    return static_cast<gluten::OmniMemoryManager *>(mm)->getTaskMemoryPool();
+    return IsOmniMemoryManager(mm)
+        ? static_cast<gluten::OmniMemoryManager *>(mm)->getTaskMemoryPool()
+        : nullptr;
 }
 
 void BindOmniSparkListener(gluten::MemoryManager* mm, gluten::OmniSparkAllocationListener* listener)
 {
-    if (!IsOmniMemoryManager(mm)) {
-        throw std::invalid_argument("Memory manager is not an OmniMemoryManager");
-    }
-    static_cast<gluten::OmniMemoryManager*>(mm)->setSparkListener(listener);
+    RequireOmniMemoryManager(mm)->setSparkListener(listener);
 }
 
 void SetOmniReservationBlockSize(gluten::MemoryManager* mm, int64_t blockSize)
 {
-    if (!IsOmniMemoryManager(mm)) {
-        throw std::invalid_argument("Memory manager is not an OmniMemoryManager");
-    }
-    static_cast<gluten::OmniMemoryManager*>(mm)->setReservationBlockSize(blockSize);
+    RequireOmniMemoryManager(mm)->setReservationBlockSize(blockSize);
 }
 
 void ReconcileExternalRepay(
     gluten::MemoryManager *mm, int64_t nativeFreed, int64_t repaid)
 {
-    if (!IsOmniMemoryManager(mm)) {
-        throw std::invalid_argument("Memory manager is not an OmniMemoryManager");
-    }
-    static_cast<gluten::OmniMemoryManager *>(mm)->reconcileExternalRepay(nativeFreed, repaid);
+    RequireOmniMemoryManager(mm)->reconcileExternalRepay(nativeFreed, repaid);
 }
 
 int64_t SpillOmniMemory(gluten::MemoryManager *mm, int64_t size)
 {
-    if (!IsOmniMemoryManager(mm)) {
-        throw std::invalid_argument("Memory manager is not an OmniMemoryManager");
-    }
-    return static_cast<gluten::OmniMemoryManager *>(mm)->spill(size);
+    return RequireOmniMemoryManager(mm)->spill(size);
 }
 
 void SetOmniTaskTelemetryContext(
@@ -118,7 +113,13 @@ OmniMemoryManager::OmniMemoryManager(const std::string& kind, std::unique_ptr<Al
 
     // Bridge the two independently owned interfaces without relying on vtable
     // layout. Member order keeps the adapter and block wrapper alive for teardown.
-    poolListener_ = std::make_unique<OmniPoolAllocationListener>(*blockWrap_);
+    poolListener_ = std::make_unique<OmniPoolAllocationListener>(*blockWrap_, [this](int64_t bytes) {
+        if (sparkListener_ == nullptr) return false;
+        // Only the bound Spark listener can advise. Drop the block mutex
+        // before entering the JVM to read Spark's execution pool.
+        const auto needed = blockWrap_->additionalReservation(bytes, sparkListener_->currentBytes());
+        return needed > 0 && sparkListener_->wouldSpill(needed);
+    });
     pool_ = std::make_unique<omniruntime::mem::OmniTaskMemoryPool>(poolListener_.get());
     // Keep up to 8 MiB of freed bytes as headroom instead of repaying Spark on every free.
     // Each repay and borrow takes Spark's global MemoryManager lock; with the broadcast hash
@@ -134,29 +135,7 @@ OmniMemoryManager::OmniMemoryManager(const std::string& kind, std::unique_ptr<Al
     arrowPool_ = arrow::default_memory_pool();
 }
 
-OmniMemoryManager::~OmniMemoryManager()
-{
-#ifdef OMNI_MEM_DEBUG
-    // Reconciliation triangle (per task, at teardown): the three byte counters in the
-    // listener chain that should agree but structurally cannot —
-    //   pool_peak     : requested bytes the per-task pool charged (pre-coalesce)
-    //   block_peak    : tier-coalesced reservation the block layer held
-    //   spark_granted : bytes Spark actually granted (post partial-grant)
-    // block_peak - spark_granted = quantization tax; pool_peak vs spark = partial-grant/drift.
-    // Plus the Arrow default pool: allocations Gluten routes through it are NOT listened
-    // (no Spark visibility) — an unaccounted-by-design bucket, made explicit here.
-    int64_t poolPeak  = (pool_ != nullptr)      ? pool_->peakBytes()           : 0;
-    int64_t blockPeak = (blockWrap_ != nullptr) ? blockWrap_->peakBytes()      : 0;
-    int64_t sparkPeak = (listener_ != nullptr)  ? listener_->peakBytes()       : 0;
-    int64_t arrowCur  = (arrowPool_ != nullptr) ? arrowPool_->bytes_allocated(): 0;
-    int64_t arrowMax  = (arrowPool_ != nullptr) ? arrowPool_->max_memory()     : 0;
-    fprintf(stderr, "[MEMPROBE-TRIANGLE] pool_peak=%lld block_peak=%lld spark_granted_peak=%lld\n",
-            (long long)poolPeak, (long long)blockPeak, (long long)sparkPeak);
-    fprintf(stderr, "[MEMPROBE-ARROW] arrow_current=%lld arrow_max=%lld\n",
-            (long long)arrowCur, (long long)arrowMax);
-    fflush(stderr);
-#endif
-}
+OmniMemoryManager::~OmniMemoryManager() = default;
 
 void OmniMemoryManager::setReservationBlockSize(int64_t blockSize)
 {
@@ -214,12 +193,6 @@ std::atomic<uint64_t> shrinkRequestedBytes{0};
 std::atomic<uint64_t> shrinkSentinelRequests{0};
 std::atomic<uint64_t> shrinkFreedBytes{0};
 
-bool IsEnvironmentSwitchEnabled(const char *name)
-{
-    const char *value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
-}
-
 } // namespace
 
 const int64_t OmniMemoryManager::shrink(int64_t)
@@ -231,9 +204,8 @@ const int64_t OmniMemoryManager::spill(int64_t size)
 {
     // Keep the historical OMNI-SHRINK telemetry tag and field schema while
     // central benchmark parsers migrate to the explicit SPILL API.
-    const bool verboseTelemetry = IsEnvironmentSwitchEnabled("OMNI_RECLAIM_VERBOSE");
-    const bool successTelemetry = verboseTelemetry ||
-        IsEnvironmentSwitchEnabled("OMNI_RECLAIM_VERBOSE_SUCCESS");
+    const bool verboseTelemetry = omniruntime::telemetry::IsReclaimVerboseEnabled();
+    const bool successTelemetry = omniruntime::telemetry::IsReclaimSuccessTelemetryEnabled();
     const auto started = std::chrono::steady_clock::now();
     const uint64_t requestId = shrinkRequests.fetch_add(1, std::memory_order_relaxed) + 1;
     struct ReclaimTraceRestore {
@@ -251,6 +223,18 @@ const int64_t OmniMemoryManager::spill(int64_t size)
     } else if (validRequest) {
         shrinkRequestedBytes.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
     }
+
+    auto logSpillException = [&](const char *errorMsg) {
+        const uint64_t exceptions = shrinkExceptions.fetch_add(1, std::memory_order_relaxed) + 1;
+        const int64_t elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        fprintf(stderr,
+            "[OMNI-SHRINK] event=exception id=%llu class=%s requested=%lld duration_us=%lld "
+            "exceptions=%llu error=%s\n",
+            (unsigned long long)requestId, validRequest ? "positive" : "non_positive",
+            (long long)size, (long long)elapsedUs, (unsigned long long)exceptions, errorMsg);
+        fflush(stderr);
+    };
 
     try {
         const int64_t freed = validRequest && pool_ != nullptr ? pool_->reclaim(size) : 0;
@@ -297,26 +281,10 @@ const int64_t OmniMemoryManager::spill(int64_t size)
         }
         return freed;
     } catch (const std::exception& e) {
-        const uint64_t exceptions = shrinkExceptions.fetch_add(1, std::memory_order_relaxed) + 1;
-        const int64_t elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - started).count();
-        fprintf(stderr,
-            "[OMNI-SHRINK] event=exception id=%llu class=%s requested=%lld duration_us=%lld "
-            "exceptions=%llu error=%s\n",
-            (unsigned long long)requestId, validRequest ? "positive" : "non_positive",
-            (long long)size, (long long)elapsedUs, (unsigned long long)exceptions, e.what());
-        fflush(stderr);
+        logSpillException(e.what());
         throw;
     } catch (...) {
-        const uint64_t exceptions = shrinkExceptions.fetch_add(1, std::memory_order_relaxed) + 1;
-        const int64_t elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - started).count();
-        fprintf(stderr,
-            "[OMNI-SHRINK] event=exception id=%llu class=%s requested=%lld duration_us=%lld "
-            "exceptions=%llu error=unknown\n",
-            (unsigned long long)requestId, validRequest ? "positive" : "non_positive",
-            (long long)size, (long long)elapsedUs, (unsigned long long)exceptions);
-        fflush(stderr);
+        logSpillException("unknown");
         throw;
     }
 }

@@ -162,6 +162,32 @@ std::string ConfValueOr(const gluten::ConfigMap &conf, const char *key, const st
     return (it == conf.configs().end() || it->second.empty()) ? fallback : it->second;
 }
 
+template <typename Ret, typename Fn>
+Ret RunJniCall(JNIEnv *env, Ret fallback, Fn &&fn) noexcept
+{
+    try {
+        return fn();
+    } catch (const std::exception &e) {
+        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
+        return fallback;
+    } catch (...) {
+        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
+        return fallback;
+    }
+}
+
+template <typename Fn>
+void RunJniVoidCall(JNIEnv *env, Fn &&fn) noexcept
+{
+    try {
+        fn();
+    } catch (const std::exception &e) {
+        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
+    } catch (...) {
+        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -192,7 +218,7 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJni
     jbyteArray jSessionConf,
     jlong jTaskAttemptId)
 {
-    try {
+    return RunJniCall(env, static_cast<jlong>(-1L), [&]() -> jlong {
         if (!EnsureReservationListenerInit(env)) {
             return 0L;
         }
@@ -203,17 +229,11 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJni
             return -1L;
         }
 
-        // A null jstring passed to GetStringUTFChars dereferences a null
-        // jstring inside the JNI runtime — a SIGSEGV, not a catchable
-        // std::exception, so the surrounding try/catch cannot protect it.
         if (jBackendType == nullptr) {
             gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "backendType argument must not be null");
             return -1L;
         }
-        // Pass nullptr (not JNI_FALSE) for the jboolean* isCopy parameter.
         const char *backendTypeC = env->GetStringUTFChars(jBackendType, nullptr);
-        // GetStringUTFChars can return nullptr on OOM (pending
-        // OutOfMemoryError); constructing std::string from null is UB.
         if (backendTypeC == nullptr) {
             gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "GetStringUTFChars failed (OOM)");
             return -1L;
@@ -221,18 +241,15 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJni
         std::string backendType(backendTypeC);
         env->ReleaseStringUTFChars(jBackendType, backendTypeC);
 
-        // The JVM sends only the settings NMM construction needs (not the
-        // whole session conf): spark.gluten.memory.reservationBlockSize and the
-        // telemetry labels of the task (omni.telemetry.run_id / qid / round).
         int64_t reservationBlockSize = 0;
         std::string runId = "unknown";
         std::string queryId = "unknown";
         std::string round = "unknown";
+        gluten::ConfigMap conf;
         if (jSessionConf != nullptr) {
             const jsize length = env->GetArrayLength(jSessionConf);
             std::vector<jbyte> bytes(static_cast<size_t>(length));
             env->GetByteArrayRegion(jSessionConf, 0, length, bytes.data());
-            gluten::ConfigMap conf;
             if (length > 0 && !conf.ParseFromArray(bytes.data(), length)) {
                 gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Malformed memory manager conf");
                 return -1L;
@@ -246,15 +263,9 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJni
             round = ConfValueOr(conf, "omni.telemetry.round", round);
         }
 
-        // Use promoted gluten::OmniSparkAllocationListener (ExceptionClear +
-        // GetEnv short-circuit discipline).
         auto listener = std::make_unique<gluten::OmniSparkAllocationListener>(
                 vm, jListener, g_reserveMethod, g_unreserveMethod);
-
-        // Dispatches through the factory registered by OmniMemoryManagerRegistrar
-        // at libspark_columnar_plugin.so load time. Returns a
-        // gluten::MemoryManager* whose dynamic type is gluten::OmniMemoryManager.
-        auto* sparkListener = listener.get();
+        auto *sparkListener = listener.get();
         std::unique_ptr<gluten::MemoryManager, decltype(&gluten::MemoryManager::release)> mm(
             gluten::MemoryManager::create(backendType, std::move(listener)),
             &gluten::MemoryManager::release);
@@ -263,40 +274,24 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJni
             omniruntime::SetOmniReservationBlockSize(mm.get(), reservationBlockSize);
         }
         omniruntime::SetOmniTaskTelemetryContext(
-            mm.get(),
-            runId,
-            queryId,
-            round,
-            static_cast<int64_t>(jTaskAttemptId));
+            mm.get(), runId, queryId, round, static_cast<int64_t>(jTaskAttemptId));
         return reinterpret_cast<jlong>(mm.release());
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-        return -1L;
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-        return -1L;
-    }
+    });
 }
 
 JNIEXPORT jbyteArray JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_collectUsage(
     JNIEnv *env, jclass, jlong nmmHandle)
 {
-    try {
+    return RunJniCall(env, static_cast<jbyteArray>(nullptr), [&]() -> jbyteArray {
         auto *memoryManager = JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle);
         const gluten::MemoryUsageStats &stats = memoryManager->collectMemoryUsageStats();
-        auto size = stats.ByteSizeLong();
-        // ByteSizeLong() is size_t; it is narrowed to jsize (signed 32-bit)
-        // below. The flat-pool stats never overflow, but a future
-        // per-spillable-children proto could — a silent truncation to
-        // a negative jsize would corrupt the byte array. Bound it defensively.
+        const auto size = stats.ByteSizeLong();
         if (size > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
             gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass,
                 "Omni memory usage stats proto exceeds maximum jbyteArray size");
             return nullptr;
         }
         jbyteArray out = env->NewByteArray(static_cast<jsize>(size));
-        // NewByteArray returns nullptr on allocation failure and leaves a
-        // pending OutOfMemoryError; SetByteArrayRegion on a null array is UB.
         if (out == nullptr) {
             return nullptr;   // OutOfMemoryError already pending from NewByteArray
         }
@@ -309,13 +304,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManag
         env->SetByteArrayRegion(out, 0, static_cast<jsize>(size),
             reinterpret_cast<jbyte *>(buffer.data()));
         return out;
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-        return nullptr;
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-        return nullptr;
-    }
+    });
 }
 
 JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_shrink(
@@ -327,81 +316,46 @@ JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJni
 JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_spill(
     JNIEnv *env, jclass, jlong nmmHandle, jlong size)
 {
-    try {
+    return RunJniCall(env, static_cast<jlong>(0), [&]() -> jlong {
         auto *memoryManager = JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle);
         return static_cast<jlong>(omniruntime::SpillOmniMemory(memoryManager, static_cast<int64_t>(size)));
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-        return 0;
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-        return 0;
-    }
+    });
 }
 
 JNIEXPORT void JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_hold(
     JNIEnv *env, jclass, jlong nmmHandle)
 {
-    try {
-        auto *memoryManager = JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle);
-        memoryManager->hold();
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-    }
+    RunJniVoidCall(env, [&]() {
+        JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle)->hold();
+    });
 }
 
 JNIEXPORT void JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_reconcileExternalRepay(
     JNIEnv *env, jclass, jlong nmmHandle, jlong nativeFreed, jlong repaid)
 {
-    try {
+    RunJniVoidCall(env, [&]() {
         auto *memoryManager = JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle);
         omniruntime::ReconcileExternalRepay(
             memoryManager, static_cast<int64_t>(nativeFreed), static_cast<int64_t>(repaid));
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-    }
+    });
 }
 
 JNIEXPORT void JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_release(
     JNIEnv *env, jclass, jlong nmmHandle)
 {
-    try {
-        auto *memoryManager = JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle);
-        gluten::MemoryManager::release(memoryManager);
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-    }
+    RunJniVoidCall(env, [&]() {
+        gluten::MemoryManager::release(JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle));
+    });
 }
 
-// Expose the embedded OmniTaskMemoryPool*
-// as a jlong. Callers in omni/bindings/ (which cannot link against gluten core
-// types) decode this opaque address back to `omniruntime::mem::OmniTaskMemoryPool*`
-// via reinterpret_cast and use it to bind allocations to the per-task pool.
-// Returns 0 if the manager is not a gluten::OmniMemoryManager (test harness /
-// mock); production Spark/Gluten path always returns a non-zero pool address.
+// Expose the embedded OmniTaskMemoryPool* as a jlong; returns 0 for non-Omni managers.
 JNIEXPORT jlong JNICALL Java_org_apache_gluten_memory_OmniNativeMemoryManagerJniWrapper_getPoolAddress(
     JNIEnv *env, jclass, jlong nmmHandle)
 {
-    try {
-        // Reuse the existing free-function bridge (decl in RuntimeMemoryHelper.h,
-        // defn in OmniMemoryManager.cc). Null-tolerant by contract — returns
-        // nullptr when the manager is not a gluten::OmniMemoryManager.
+    return RunJniCall(env, static_cast<jlong>(0), [&]() -> jlong {
         auto *mm = JniCastOrThrowOmni<gluten::MemoryManager>(nmmHandle);
-        omniruntime::mem::OmniTaskMemoryPool *pool = omniruntime::ToOmniTaskPoolOrNull(mm);
-        return reinterpret_cast<jlong>(pool);
-    } catch (const std::exception &e) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, e.what());
-        return 0;
-    } catch (...) {
-        gluten::ThrowJavaExceptionIfNone(env, runtimeExceptionClass, "Unknown native memory manager failure");
-        return 0;
-    }
+        return reinterpret_cast<jlong>(omniruntime::ToOmniTaskPoolOrNull(mm));
+    });
 }
 
 } // extern "C"

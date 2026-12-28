@@ -21,15 +21,15 @@ import org.apache.gluten.exception.GlutenException
 import org.apache.gluten.memory.listener.ReservationListeners
 import org.apache.gluten.memory.memtarget.{MemoryTarget, Spiller, Spillers}
 import org.apache.gluten.proto.MemoryUsageStats
+import org.apache.gluten.runtime.OmniUbConfig
 import org.apache.gluten.utils.ConfigUtil
 import org.apache.gluten.vectorized.OmniPlanEvaluatorJniWrapper
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.memory.OmniReservationListener
 import org.apache.spark.task.{TaskResource, TaskResources}
 
 import org.slf4j.LoggerFactory
-
-import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
@@ -106,9 +106,116 @@ object OmniNativeMemoryManager {
     }
   }
 
-  private def environmentSwitchEnabled(name: String): Boolean = {
-    Option(System.getenv(name)).exists(value => value.nonEmpty && value != "0")
+  private def environmentSwitchEnabled(name: String): Boolean =
+    Option(System.getenv(name)).exists(v => v.nonEmpty && v != "0")
+
+  /**
+   * Coordinates native NMM handle lifetime across memory-tree callbacks, rollback, and release.
+   * Never holds its monitor across JNI or Spark repayment calls.
+   */
+  private[memory] final class NativeHandleLease {
+    private val lock = new Object
+    private var handle: Long = 0L
+    private var closed: Boolean = false
+    private var inFlight: Int = 0
+
+    def activate(nativeHandle: Long): Unit = lock.synchronized {
+      require(nativeHandle > 0L, "Native Omni memory manager creation returned an invalid handle")
+      if (!closed) handle = nativeHandle
+    }
+
+    def isClosed: Boolean = lock.synchronized(closed)
+
+    def withActiveHandle[T](defaultValue: => T)(body: Long => T): T = {
+      val active = lock.synchronized {
+        if (closed || handle <= 0L) 0L
+        else {
+          inFlight += 1
+          handle
+        }
+      }
+      if (active <= 0L) return defaultValue
+      try body(active)
+      finally {
+        lock.synchronized {
+          inFlight -= 1
+          if (closed && inFlight == 0) lock.notifyAll()
+        }
+      }
+    }
+
+    def close(mark: => Unit)(release: Long => Unit): Boolean = {
+      var handleToRelease = 0L
+      var wasInterrupted = false
+      lock.synchronized {
+        if (closed) return false
+        closed = true
+        while (inFlight > 0) {
+          try lock.wait()
+          catch { case _: InterruptedException => wasInterrupted = true }
+        }
+        handleToRelease = handle
+        handle = 0L
+      }
+      try {
+        if (handleToRelease > 0L) {
+          try mark
+          finally release(handleToRelease)
+        }
+      } finally {
+        if (wasInterrupted) Thread.currentThread().interrupt()
+      }
+      true
+    }
   }
+
+  private[memory] def createManagedSpiller(
+      lease: NativeHandleLease,
+      sharedUsage: SimpleMemoryUsageRecorder,
+      taskMemoryLock: Object,
+      reclaimSuccessTelemetryEnabled: Boolean,
+      nativeSpill: (Long, Long) => Long,
+      reconcileRepay: (Long, Long, Long) => Unit): Spiller = new Spiller() {
+    override def spill(self: MemoryTarget, phase: Spiller.Phase, size: Long): Long = {
+      spillInPhase(phase) {
+        lease.withActiveHandle(0L) { activeHandle =>
+          val usedBefore = if (reclaimSuccessTelemetryEnabled) self.usedBytes() else 0L
+          val freed = nativeSpill(activeHandle, size)
+          if (freed <= 0L) {
+            0L
+          } else {
+            // Spark's task memory accounting changes only when the owning
+            // MemoryTarget repays. Native spill has lowered Omni's reservation
+            // marker without listener-unbilling, so this is the matching credit.
+            val repaid = repayAndReconcile(
+              OmniMemoryRepayment.repayAndRecord(self, freed, sharedUsage, taskMemoryLock)) {
+              actual =>
+                // Also restore the marker when repayment throws before returning a credit.
+                reconcileRepay(activeHandle, freed, actual)
+            }
+            if (reclaimSuccessTelemetryEnabled) {
+              System.err.println(
+                s"[OMNI-SPARK-REPAY] manager_handle=$activeHandle recipient_type=${self.getClass.getSimpleName} " +
+                  s"recipient_identity=${System.identityHashCode(self)} thread=${Thread.currentThread.getId} " +
+                  s"requested=$size native_freed=$freed used_before=$usedBefore repaid=$repaid " +
+                  s"repay_gap=${freed - repaid} used_after=${self.usedBytes()}")
+            }
+            repaid
+          }
+        }
+      }
+    }
+  }
+
+  private[memory] def createManagedStatsBuilder(
+      lease: NativeHandleLease,
+      collectNativeUsage: Long => Array[Byte]): MemoryUsageStatsBuilder =
+    new MemoryUsageStatsBuilder {
+      override def toStats: MemoryUsageStats =
+        lease.withActiveHandle(MemoryUsageStats.getDefaultInstance) { activeHandle =>
+          MemoryUsageStats.parseFrom(collectNativeUsage(activeHandle))
+        }
+    }
 
   private class Impl(backendName: String, name: String)
     extends OmniNativeMemoryManager
@@ -127,93 +234,86 @@ object OmniNativeMemoryManager {
       environmentSwitchEnabled("OMNI_RECLAIM_VERBOSE") ||
         environmentSwitchEnabled("OMNI_RECLAIM_VERBOSE_SUCCESS")
     private def taskProperty(key: String): String =
-      Option(taskContext).flatMap(context => Option(context.getLocalProperty(key))).getOrElse("unknown")
-    // Only what native NMM construction reads: the reservation block size and the
-    // telemetry labels of the task. The whole session conf was parsed and serialized
-    // here for every task without being used.
+      Option(taskContext).flatMap(c => Option(c.getLocalProperty(key))).getOrElse("unknown")
+    // Keep the creation map small: reservation settings and telemetry labels.
     private val nativeCreationConf: java.util.Map[String, String] = {
       val conf = new java.util.HashMap[String, String]()
       conf.put(
         GlutenConfig.COLUMNAR_MEMORY_RESERVATION_BLOCK_SIZE.key,
         GlutenConfig.get.memoryReservationBlockSize.toString)
       Seq("omni.telemetry.run_id", "omni.telemetry.qid", "omni.telemetry.round")
-        .foreach(key => conf.put(key, taskProperty(key)))
+        .foreach(k => conf.put(k, taskProperty(k)))
       conf
     }
+    private val handleLease = new NativeHandleLease
+    private def closeLease(): Boolean =
+      handleLease.close(())(OmniNativeMemoryManagerJniWrapper.release)
+
     private val handle = OmniNativeMemoryManagerJniWrapper.create(
       backendName,
-      rl,
+      // The pool size is fixed at startup. The native operator checks the
+      // query's borrow list, even on a shared manager created before the plan.
+      if (Option(SparkEnv.get).exists(_.conf.contains(OmniUbConfig.PoolSize))) {
+        OmniReservationListener.wrap(rl, taskContext)
+      } else rl,
       ConfigUtil.serialize(nativeCreationConf),
       Option(taskContext).map(_.taskAttemptId()).getOrElse(-1L)
     )
-    require(handle > 0L, "Native Omni memory manager creation returned an invalid handle")
     // The embedded pool is immutable for the NMM lifetime. Resolve the native
-    // address once per task instead of crossing JNI for every vector wrapper.
-    private val poolAddress = OmniNativeMemoryManagerJniWrapper.getPoolAddress(handle)
-    // The broadcast hash table cache (buildHashTableOncePerExecutor) holds Spark storage memory
-    // as a reservation Spark cannot evict. Before this task spills its own data, give back
-    // cached tables no task is using, so the retried borrow can take that memory. Nothing of
-    // this task is freed, so the spiller reports 0 and repays nothing.
-    spillers.append(new Spiller() {
-      override def spill(self: MemoryTarget, phase: Spiller.Phase, size: Long): Long = {
-        spillInPhase(phase) {
-          OmniPlanEvaluatorJniWrapper.nativeEvictIdleBroadcastHashTables(size)
-          0L
-        }
-      }
-    })
-    spillers.append(new Spiller() {
-      override def spill(self: MemoryTarget, phase: Spiller.Phase, size: Long): Long = {
-        spillInPhase(phase) {
-          val usedBefore = if (reclaimSuccessTelemetryEnabled) self.usedBytes() else 0L
-          val freed = OmniNativeMemoryManagerJniWrapper.spill(handle, size)
-          if (freed <= 0L) {
-            0L
-          } else {
-            // Spark's task memory accounting changes only when the owning
-            // MemoryTarget repays. Native spill has lowered Omni's reservation
-            // marker without listener-unbilling, so this is the matching credit.
-            val repaid = repayAndReconcile(
-              OmniMemoryRepayment.repayAndRecord(self, freed, sharedUsage, taskMemoryLock)) {
-              actual =>
-                // Also restore the marker when repayment throws before returning a credit.
-                OmniNativeMemoryManagerJniWrapper.reconcileExternalRepay(handle, freed, actual)
+    // address once per task and close the lease if post-creation setup fails.
+    private val poolAddress: Long = {
+      try {
+        handleLease.activate(handle)
+        val resolvedPool = OmniNativeMemoryManagerJniWrapper.getPoolAddress(handle)
+        // The broadcast hash table cache (buildHashTableOncePerExecutor) holds Spark storage memory
+        // as a reservation Spark cannot evict. Before this task spills its own data, give back
+        // cached tables no task is using, so the retried borrow can take that memory. Nothing of
+        // this task is freed, so the spiller reports 0 and repays nothing.
+        spillers.append(new Spiller() {
+          override def spill(self: MemoryTarget, phase: Spiller.Phase, size: Long): Long = {
+            spillInPhase(phase) {
+              handleLease.withActiveHandle(0L) { _ =>
+                OmniPlanEvaluatorJniWrapper.nativeEvictIdleBroadcastHashTables(size)
+                0L
+              }
             }
-            if (reclaimSuccessTelemetryEnabled) {
-              System.err.println(
-                s"[OMNI-SPARK-REPAY] manager_handle=$handle recipient_type=${self.getClass.getSimpleName} " +
-                  s"recipient_identity=${System.identityHashCode(self)} thread=${Thread.currentThread.getId} " +
-                  s"requested=$size native_freed=$freed used_before=$usedBefore repaid=$repaid " +
-                  s"repay_gap=${freed - repaid} used_after=${self.usedBytes()}")
-            }
-            repaid
           }
-        }
+        })
+        spillers.append(createManagedSpiller(
+          handleLease,
+          sharedUsage,
+          taskMemoryLock,
+          reclaimSuccessTelemetryEnabled,
+          OmniNativeMemoryManagerJniWrapper.spill,
+          OmniNativeMemoryManagerJniWrapper.reconcileExternalRepay))
+        mutableStats += "single" -> createManagedStatsBuilder(
+          handleLease,
+          OmniNativeMemoryManagerJniWrapper.collectUsage)
+        resolvedPool
+      } catch {
+        case failure: Throwable =>
+          try closeLease()
+          catch {
+            case cleanup: Throwable =>
+              if (failure ne cleanup) failure.addSuppressed(cleanup)
+          }
+          throw failure
       }
-    })
-    mutableStats += "single" -> new MemoryUsageStatsBuilder {
-      override def toStats: MemoryUsageStats = collectUsage()
     }
-
-    private def collectUsage(): MemoryUsageStats = {
-      MemoryUsageStats.parseFrom(OmniNativeMemoryManagerJniWrapper.collectUsage(handle))
-    }
-
-    private val released: AtomicBoolean = new AtomicBoolean(false)
 
     override def getHandle(): Long = handle
     override def hold(): Unit = OmniNativeMemoryManagerJniWrapper.hold(handle)
     override def getPoolAddress(): Long = poolAddress
 
-    override def isReleased: Boolean = released.get()
+    override def isReleased: Boolean = handleLease.isClosed
 
     override def release(): Unit = {
-      if (!released.compareAndSet(false, true)) {
+      forgetCached(this)
+      val closedNow = closeLease()
+      if (!closedNow) {
         throw new GlutenException(
           s"Memory manager instance already released: $handle, ${resourceName()}, ${priority()}")
       }
-      forgetCached(this)
-      OmniNativeMemoryManagerJniWrapper.release(handle)
       if (rl.getUsedBytes != 0) {
         LOGGER.warn(
           s"$name Reservation listener still reserved non-zero bytes: ${rl.getUsedBytes}")

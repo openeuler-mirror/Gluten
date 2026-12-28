@@ -18,6 +18,7 @@ package org.apache.gluten.execution
 
 import com.google.protobuf.StringValue
 import org.apache.gluten.backendsapi.BackendsApiManager
+import org.apache.gluten.backendsapi.omni.OmniMetricsApi
 import org.apache.gluten.expression.{OmniExpressionAdaptor, OmniRegrMeasureBuilder}
 import org.apache.gluten.expression.OmniExpressionAdaptor.{sparkTypeToOmniTypeWithComplex, toOmniAggFunType}
 import org.apache.gluten.expression.aggregate.{OmniHLLAdapter,OmniCollectSet, OmniCollectList}
@@ -47,6 +48,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.expression.UDFResolver
 import org.apache.spark.sql.hive.HiveUDAFInspector
 import org.apache.spark.sql.types._
@@ -70,6 +72,13 @@ abstract class HashAggregateExecTransformer(
     initialInputBufferOffset,
     resultExpressions,
     child) {
+
+  // Global ungrouped HashAggregate does not participate in UB borrow/spill lists.
+  @transient override lazy val metrics: Map[String, SQLMetric] = {
+    val base =
+      BackendsApiManager.getMetricsApiInstance.genHashAggregateTransformerMetrics(sparkContext)
+    if (groupingExpressions.isEmpty) OmniMetricsApi.withoutUbMetrics(base) else base
+  }
 
   override def output: Seq[Attribute] = {
     // TODO: We should have a check to make sure the returned schema actually matches the output

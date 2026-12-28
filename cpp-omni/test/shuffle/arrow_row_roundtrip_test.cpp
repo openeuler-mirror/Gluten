@@ -27,6 +27,10 @@
 #include <vector>
 
 #include "../utils/test_utils.h"
+#include "jni/OmniBlockAllocationListener.h"
+#include "memory/AllocationListener.h"
+#include "memory/OmniPoolAllocationListener.h"
+#include "memory/omni_task_memory_pool.h"
 #include "shuffle/arrow_frame.h"
 #include "shuffle/splitter.h"
 #include "shuffle/arrow_row_deserializer.h"
@@ -263,3 +267,185 @@ TEST_P(SinglePartitionRowRoundTripTest, PreservesRowsWithAndWithoutReclaim)
 INSTANTIATE_TEST_SUITE_P(ReclaimModes, SinglePartitionRowRoundTripTest, testing::Values(0, 1, 2));
 
 INSTANTIATE_TEST_SUITE_P(ThresholdModes, PartitionedRowRoundTripTest, testing::Bool());
+
+TEST(RowShufflePoolAccountingTest, StopByRowReleasesTaskPoolBeforeDestructor)
+{
+    class TrackingListener final : public gluten::AllocationListener {
+    public:
+        void allocationChanged(int64_t diff) override { current_ += diff; }
+        int64_t currentBytes() override { return current_; }
+    private:
+        int64_t current_{0};
+    };
+
+    constexpr int32_t kPartitions = 32;
+    for (bool withSpill : {false, true}) {
+        const std::string path = withSpill ? "/tmp/shuffleTests/arrow_row_zero_merge"
+                                           : "/tmp/shuffleTests/arrow_row_zero_direct";
+        DeletePathAll(path.c_str());
+
+        // Restore NATIVESQL_SPARK_LOCAL_DIRS and remove the test file even on early ASSERT failure.
+        struct ScopedCleanup {
+            std::string filePath;
+            bool hadPrevEnv{false};
+            std::string prevEnv;
+            explicit ScopedCleanup(std::string p) : filePath(std::move(p))
+            {
+                if (const char *cur = std::getenv("NATIVESQL_SPARK_LOCAL_DIRS")) {
+                    hadPrevEnv = true;
+                    prevEnv = cur;
+                }
+            }
+            ~ScopedCleanup()
+            {
+                DeletePathAll(filePath.c_str());
+                if (hadPrevEnv) {
+                    setenv("NATIVESQL_SPARK_LOCAL_DIRS", prevEnv.c_str(), 1);
+                } else {
+                    unsetenv("NATIVESQL_SPARK_LOCAL_DIRS");
+                }
+            }
+        } cleanup(path);
+
+        TrackingListener delegate;
+        gluten::OmniBlockAllocationListener blockListener(&delegate);
+        gluten::OmniPoolAllocationListener poolBridge(blockListener);
+        omniruntime::mem::OmniTaskMemoryPool pool(&poolBridge);
+
+        static int32_t inputVecTypeIds[] = {OMNI_VARCHAR, OMNI_INT};
+        static uint32_t precisions[2] = {};
+        static uint32_t scales[2] = {};
+        InputDataTypes inputDataTypes{inputVecTypeIds, precisions, scales};
+        setenv("NATIVESQL_SPARK_LOCAL_DIRS", "/tmp/shuffleTests", 1);
+        auto options = SplitOptions::Defaults();
+        options.buffer_size = 1024;
+        options.compression_type = GetCompressionType("uncompressed");
+        options.data_file = path;
+        std::unique_ptr<Splitter> splitter(
+            Splitter::Make("hash", inputDataTypes, 2, kPartitions, std::move(options), &pool));
+
+        // Leave most partitions empty so unused partition_rows capacity is visible.
+        int32_t totalRows = 0;
+        for (int b = 0; b < 4; ++b) {
+            if (withSpill && b == 2) {
+                ASSERT_GT(splitter->reclaim(1), 0);
+                // Reset() keeps only the 4 KiB first arena chunk for each of the 4 active partitions;
+                // all row bookkeeping (including the 28 empty partitions) is drained.
+                EXPECT_EQ(splitter->reclaimableBytes(), 0u);
+                EXPECT_EQ(pool.currentBytes(), int64_t{4} * 4096);
+            }
+            for (int r = 0; r < 8; ++r) {
+                auto *vb = CreateVectorBatch_2column_1row_withPid(
+                    r % 4, "row_" + std::to_string(totalRows), totalRows);
+                ASSERT_EQ(splitter->SplitByRow(vb), 0);
+                ++totalRows;
+            }
+        }
+        ASSERT_GT(pool.currentBytes(), 0);
+        ASSERT_EQ(splitter->StopByRow(), 0);
+        if (withSpill) {
+            EXPECT_GT(splitter->TotalBytesSpilled(), 0);
+        }
+        // Must drain to zero on StopByRow() before ~Splitter() runs.
+        EXPECT_EQ(pool.currentBytes(), 0);
+        EXPECT_EQ(pool.reservedBytes(), 0);
+        EXPECT_EQ(delegate.currentBytes(), 0);
+        EXPECT_EQ(splitter->reclaimableBytes(), 0u);
+        splitter.reset();
+
+        auto fileBytes = ReadFileBytes(path);
+        int64_t offset = 0;
+        int64_t rowsRead = 0;
+        const int64_t fileSize = static_cast<int64_t>(fileBytes.size());
+        while (offset < fileSize) {
+            ASSERT_GE(fileSize - offset, 4);
+            uint32_t payloadSize = 0;
+            std::memcpy(&payloadSize, fileBytes.data() + offset, 4);
+            payloadSize = ((payloadSize & 0xFF) << 24) | ((payloadSize & 0xFF00) << 8) |
+                          ((payloadSize & 0xFF0000) >> 8) | ((payloadSize & 0xFF000000) >> 24);
+            offset += 4;
+            ASSERT_GT(payloadSize, 0u);
+            ASSERT_LE(static_cast<int64_t>(payloadSize), fileSize - offset);
+            auto ctxR = RowShuffleParseInit(fileBytes.data() + offset, static_cast<int64_t>(payloadSize));
+            ASSERT_TRUE(ctxR.ok()) << ctxR.status().ToString();
+            auto ctx = std::move(*ctxR);
+            ASSERT_TRUE(RowShuffleParseNextBatch(*ctx).ok());
+            rowsRead += ctx->rowCnt;
+            RowShuffleParseClose(std::move(ctx));
+            offset += static_cast<int64_t>(payloadSize);
+        }
+        EXPECT_EQ(rowsRead, totalRows);
+    }
+}
+
+TEST(RowShufflePoolAccountingTest, StopByRowTerminalStateGuardsRepeatCallsAndRepaymentRetry)
+{
+    class FlakyRepaymentListener final : public gluten::AllocationListener {
+    public:
+        bool rejectRepayment = false;
+        int64_t current = 0;
+        void allocationChanged(int64_t diff) override
+        {
+            if (diff < 0 && rejectRepayment) {
+                throw std::runtime_error("injected repayment failure");
+            }
+            current += diff;
+        }
+        int64_t currentBytes() override { return current; }
+    } delegate;
+
+    const std::string path = "/tmp/shuffleTests/arrow_row_terminal_state";
+    DeletePathAll(path.c_str());
+    struct ScopedFileCleanup {
+        std::string filePath;
+        ~ScopedFileCleanup() { DeletePathAll(filePath.c_str()); }
+    } cleanup{path};
+
+    gluten::OmniPoolAllocationListener poolBridge(delegate);
+    omniruntime::mem::OmniTaskMemoryPool pool(&poolBridge);
+
+    static int32_t inputVecTypeIds[] = {OMNI_VARCHAR, OMNI_INT};
+    static uint32_t precisions[2] = {};
+    static uint32_t scales[2] = {};
+    InputDataTypes inputDataTypes{inputVecTypeIds, precisions, scales};
+    auto options = SplitOptions::Defaults();
+    options.buffer_size = 1024;
+    options.compression_type = GetCompressionType("uncompressed");
+    options.data_file = path;
+    std::unique_ptr<Splitter> splitter(
+        Splitter::Make("hash", inputDataTypes, 2, 4, std::move(options), &pool));
+
+    constexpr int32_t kRows = 12;
+    for (int32_t i = 0; i < kRows; ++i) {
+        ASSERT_EQ(splitter->SplitByRow(CreateVectorBatch_2column_1row_withPid(
+            i % 4, "term_" + std::to_string(i), i)), 0);
+    }
+
+    // 1) Repayment throws after the output file is written: StopByRow propagates the error,
+    //    and a retry only completes releaseUnusedReservation without rewriting the file.
+    delegate.rejectRepayment = true;
+    EXPECT_THROW(splitter->StopByRow(), std::runtime_error);
+    EXPECT_EQ(pool.currentBytes(), 0);
+    EXPECT_GT(pool.reservedBytes(), 0);
+    const int64_t bytesWrittenFirst = splitter->TotalBytesWritten();
+    const auto fileAfterFirstStop = ReadFileBytes(path);
+    ASSERT_GT(fileAfterFirstStop.size(), 0u);
+
+    delegate.rejectRepayment = false;
+    EXPECT_EQ(splitter->StopByRow(), 0);
+    EXPECT_EQ(pool.currentBytes(), 0);
+    EXPECT_EQ(pool.reservedBytes(), 0);
+    EXPECT_EQ(delegate.current, 0);
+    EXPECT_EQ(splitter->TotalBytesWritten(), bytesWrittenFirst);
+    EXPECT_EQ(ReadFileBytes(path), fileAfterFirstStop);
+
+    // 2) Repeated StopByRow after full completion is a no-op; SplitByRow / SpillToTmpFileByRow fail.
+    EXPECT_EQ(splitter->StopByRow(), 0);
+    EXPECT_EQ(splitter->TotalBytesWritten(), bytesWrittenFirst);
+    EXPECT_EQ(ReadFileBytes(path), fileAfterFirstStop);
+
+    std::unique_ptr<VectorBatch> lateBatch(CreateVectorBatch_2column_1row_withPid(0, "late", 99));
+    EXPECT_THROW(splitter->SplitByRow(lateBatch.get()), std::logic_error);
+    EXPECT_THROW(splitter->SpillToTmpFileByRow(true), std::logic_error);
+    splitter.reset();
+}

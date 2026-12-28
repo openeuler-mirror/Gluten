@@ -77,6 +77,11 @@ public:
         CollectMetrics();
         return metrics_.get();
     }
+    bool ubMetricsEnabled() const
+    {
+        return !omniCfg_->Get<std::string>("spark.omni.ub.borrow.operators", "").empty();
+    }
+
     void TryAddSplitsToTask();
     /// Construct partition columns.
     void ConstructPartitionColumns(

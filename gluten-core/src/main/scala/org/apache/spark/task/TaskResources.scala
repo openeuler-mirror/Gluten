@@ -27,11 +27,12 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.{TaskCompletionListener, TaskFailureListener}
 
 import java.util
-import java.util.{Collections, Properties, UUID}
+import java.util.{Properties, UUID}
 import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.JavaConverters._
 import scala.compat.Platform.ConcurrentModificationException
+import scala.util.control.NonFatal
 
 object TaskResources extends TaskListener with Logging {
   // And open java assert mode to get memory stack
@@ -191,6 +192,27 @@ object TaskResources extends TaskListener with Logging {
     getTaskResourceRegistry().getSharedUsage()
   }
 
+  def isFetchFailed(tc: TaskContext): Boolean =
+    tc != null && (try tc.fetchFailed.isDefined catch {
+      case e: Throwable if e.isInstanceOf[NoSuchMethodError] || NonFatal(e) => false
+    })
+
+  def hasReleaseFailure(): Boolean = {
+    if (!inSparkTask()) return false
+    val tc = getLocalTaskContext()
+    val registry = RESOURCE_REGISTRIES.synchronized(RESOURCE_REGISTRIES.get(tc))
+    registry != null && registry.hasReleaseFailure()
+  }
+
+  /** Capture a task-scoped lock-free failure reader at creation time to avoid lock inversion. */
+  def captureReleaseFailureFlag(): () => Boolean = {
+    if (!inSparkTask()) () => false
+    else {
+      val registry = getTaskResourceRegistry()
+      () => registry.hasReleaseFailure()
+    }
+  }
+
   override def onTaskStart(): Unit = {
     if (!inSparkTask()) {
       throw new IllegalStateException("Not in a Spark task")
@@ -225,9 +247,15 @@ object TaskResources extends TaskListener with Logging {
             }
             // We should first call `releaseAll` then remove the registries, because
             // the functions inside registries may register new resource to registries.
-            currentTaskRegistries.releaseAll()
-            context.taskMetrics().incPeakExecutionMemory(registry.getSharedUsage().peak())
-            RESOURCE_REGISTRIES.remove(context)
+            try {
+              currentTaskRegistries.releaseAll()
+            } finally {
+              try {
+                context.taskMetrics().incPeakExecutionMemory(registry.getSharedUsage().peak())
+              } finally {
+                RESOURCE_REGISTRIES.remove(context)
+              }
+            }
           }
         }
       })
@@ -253,6 +281,10 @@ class TaskResourceRegistry extends Logging {
   private val resources = new util.HashMap[String, TaskResource]()
   private val priorityToResourcesMapping: util.HashMap[Int, util.LinkedHashSet[TaskResource]] =
     new util.HashMap[Int, util.LinkedHashSet[TaskResource]]()
+  // Read lock-free during exclusiveLock release callbacks to avoid ConcurrentModificationException.
+  @volatile private var releaseFailed: Boolean = false
+
+  private[task] def hasReleaseFailure(): Boolean = releaseFailed
 
   private var exclusiveLockAcquired: Boolean = false
   private def lock[T](body: => T): T = {
@@ -279,9 +311,15 @@ class TaskResourceRegistry extends Logging {
 
   private def addResource0(id: String, resource: TaskResource): Unit = lock {
     resources.put(id, resource)
-    priorityToResourcesMapping
-      .computeIfAbsent(resource.priority(), _ => new util.LinkedHashSet[TaskResource]())
-      .add(resource)
+    try {
+      priorityToResourcesMapping
+        .computeIfAbsent(resource.priority(), _ => new util.LinkedHashSet[TaskResource]())
+        .add(resource)
+    } catch {
+      case t: Throwable =>
+        resources.remove(id, resource)
+        throw t
+    }
   }
 
   private def release(resource: TaskResource): Unit = exclusiveLock {
@@ -289,31 +327,40 @@ class TaskResourceRegistry extends Logging {
     resource.release()
   }
 
+  private def appendFailure(primary: Throwable, secondary: Throwable): Throwable = {
+    if (primary == null) return secondary
+    if (secondary != null && (primary ne secondary)) primary.addSuppressed(secondary)
+    primary
+  }
+
   /** Release all managed resources according to priority and reversed order */
   private[task] def releaseAll(): Unit = lock {
-    val table = new util.ArrayList(priorityToResourcesMapping.entrySet())
-    Collections.sort(
-      table,
-      (
-          o1: util.Map.Entry[Int, util.LinkedHashSet[TaskResource]],
-          o2: util.Map.Entry[Int, util.LinkedHashSet[TaskResource]]) => {
-        val diff = o2.getKey - o1.getKey // descending by priority
-        if (diff > 0) {
-          1
-        } else if (diff < 0) {
-          -1
-        } else {
-          throw new IllegalStateException(
-            "Unreachable code from org.apache.spark.task.TaskResourceRegistry.releaseAll")
+    var firstError: Throwable = null
+    try {
+      val priorities = priorityToResourcesMapping.keySet().asScala.toSeq.sorted(Ordering[Int].reverse)
+      priorities.foreach { prio =>
+        // lifo for all resources within the same priority
+        priorityToResourcesMapping.get(prio).asScala.toSeq.reverse.foreach { resource =>
+          try {
+            release(resource)
+          } catch {
+            case e: Throwable
+                if NonFatal(e) || e.isInstanceOf[InterruptedException] || e.isInstanceOf[LinkageError] =>
+              if (e.isInstanceOf[InterruptedException]) Thread.currentThread().interrupt()
+              releaseFailed = true
+              firstError = appendFailure(firstError, e)
+            case fatal: Throwable =>
+              releaseFailed = true
+              appendFailure(fatal, firstError)
+              throw fatal
+          }
         }
       }
-    )
-    table.forEach {
-      _.getValue.asScala.toSeq.reverse
-        .foreach(release(_)) // lifo for all resources within the same priority
+    } finally {
+      priorityToResourcesMapping.clear()
+      resources.clear()
     }
-    priorityToResourcesMapping.clear()
-    resources.clear()
+    if (firstError != null) throw firstError
   }
 
   /** Release single resource by ID */
@@ -341,7 +388,17 @@ class TaskResourceRegistry extends Logging {
         return resources.get(id).asInstanceOf[T]
       }
       val resource = factory.apply()
-      addResource0(id, resource)
+      try {
+        addResource0(id, resource)
+      } catch {
+        case t: Throwable =>
+          try {
+            release(resource)
+          } catch {
+            case cleanup: Throwable => appendFailure(t, cleanup)
+          }
+          throw t
+      }
       resource
     }
 

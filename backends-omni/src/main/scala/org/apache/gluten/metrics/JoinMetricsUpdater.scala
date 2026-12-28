@@ -3,33 +3,31 @@ package org.apache.gluten.metrics
 import org.apache.gluten.metrics.Metrics.SingleMetric
 import org.apache.gluten.substrait.JoinParams
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.utils.SparkMetricsUtil
-import org.apache.spark.task.TaskResources
 
 import java.util
 
 trait JoinMetricsUpdater extends MetricsUpdater {
   def updateJoinMetrics(
-    joinMetrics: java.util.ArrayList[OperatorMetrics], 
-    singleMetrics: SingleMetric, 
+    joinMetrics: java.util.ArrayList[OperatorMetrics],
+    singleMetrics: SingleMetric,
     joinParams: JoinParams): Unit
 }
 
-abstract class JoinMetricsUpdaterBase(val metrics: Map[String, SQLMetric]) 
+abstract class JoinMetricsUpdaterBase(val metrics: Map[String, SQLMetric])
   extends JoinMetricsUpdater {
   val numOutputRows: SQLMetric = metrics("numOutputRows")
   val numOutputBytes: SQLMetric = metrics("numOutputBytes")
 
   final override def updateJoinMetrics(
-    joinMetrics: util.ArrayList[OperatorMetrics], 
-    singleMetrics: SingleMetric, 
+    joinMetrics: util.ArrayList[OperatorMetrics],
+    singleMetrics: SingleMetric,
     joinParams: JoinParams): Unit = {
 
     updateJoinMetricsInternal(joinMetrics, joinParams)
   }
 
   protected def updateJoinMetricsInternal(
-    joinMetrics: util.ArrayList[OperatorMetrics], 
+    joinMetrics: util.ArrayList[OperatorMetrics],
     joinParams: JoinParams): Unit
 }
 
@@ -97,6 +95,7 @@ class HashJoinMetricsUpdater(override val metrics: Map[String, SQLMetric])
       buildAddInputTime += m.getBuildAddInputTime
       buildGetOutputTime += m.getBuildGetOutputTime
       spilledBytes += m.getSpilledBytes
+      OmniUbMetrics.update(metrics, m)
       spilledRows += m.getSpilledRows
       spilledFiles += m.getSpilledFiles
       spilledInputBytes += m.getSpilledInputBytes
@@ -139,14 +138,7 @@ class HashJoinMetricsUpdater(override val metrics: Map[String, SQLMetric])
     numSpilledRows += spilledRows
     numSpilledFiles += spilledFiles
 
-    if (TaskResources.inSparkTask()) {
-      SparkMetricsUtil.incMemoryBytesSpilled(
-        TaskResources.getLocalTaskContext().taskMetrics(),
-        spilledInputBytes)
-      SparkMetricsUtil.incDiskBytesSpilled(
-        TaskResources.getLocalTaskContext().taskMetrics(),
-        spilledBytes)
-    }
+    OmniUbMetrics.incTaskSpillMetrics(spilledInputBytes, spilledBytes)
   }
 }
 

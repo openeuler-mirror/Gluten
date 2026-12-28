@@ -81,6 +81,9 @@ public class OperatorMetrics implements IOperatorMetrics {
     /** bytes written for spilling */
     private long spilledBytes;
 
+    private long ubBorrowedBytes;
+    private long ubBeforeReclaimBytes;
+
     /** total rows written for spilling */
     private long spilledRows;
 
@@ -443,6 +446,23 @@ public class OperatorMetrics implements IOperatorMetrics {
 
     public void setSpilledBytes(long spilledBytes) {
         this.spilledBytes = spilledBytes;
+    }
+
+    void addUbMetrics(long borrowed, long beforeReclaim) {
+        ubBorrowedBytes += borrowed;
+        ubBeforeReclaimBytes += beforeReclaim;
+    }
+
+    void addUbMetrics(OperatorMetrics other) {
+        addUbMetrics(other.ubBorrowedBytes, other.ubBeforeReclaimBytes);
+    }
+
+    public long getUbBorrowedBytes() {
+        return ubBorrowedBytes;
+    }
+
+    public long getUbBeforeReclaimBytes() {
+        return ubBeforeReclaimBytes;
     }
 
     public long getSpilledRows() {

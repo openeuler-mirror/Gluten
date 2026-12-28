@@ -16,11 +16,13 @@
  */
 package org.apache.gluten.backendsapi.omni
 
+import nova.hetu.omniruntime.memory.RemoteMemoryManager
 import org.apache.commons.lang3.StringUtils
 import org.apache.gluten.backendsapi.ListenerApi
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.expression.UDFMappings
 import org.apache.gluten.init.OmniNativeBackendInitializer
+import org.apache.gluten.runtime.{OmniRuntime, OmniUbConfig}
 import org.apache.spark.memory.OmniBroadcastStorageTarget
 import org.apache.gluten.jni.JniLibLoader
 import org.apache.gluten.udf.UdfJniWrapper
@@ -36,6 +38,7 @@ import org.apache.gluten.datasources.text.OmniTextFormatWriterInjects
 import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.vectorized.OmniNativePlanEvaluator.destroyNative
 import org.apache.spark.sql.execution.datasources.OmniGlutenWriterColumnarRules
+import org.apache.spark.sql.execution.OmniSharedBroadcastManager
 import org.apache.spark.sql.execution.omni.OmniBroadcastCacheRpc
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.NonFatal
@@ -62,6 +65,7 @@ class OmniListenerApi extends ListenerApi with Logging {
     if (buildHashTableOncePerExecutor(conf)) {
       OmniBroadcastCacheRpc.startDriver(sc)
     }
+    if (conf.contains(OmniUbConfig.PoolSize)) OmniSharedBroadcastManager.onPluginStart()
   }
 
   override def onExecutorStart(pc: PluginContext): Unit = {
@@ -84,6 +88,7 @@ class OmniListenerApi extends ListenerApi with Logging {
     }
     // Cache storage and RPC endpoint are SparkContext-scoped, also in local mode.
     startBroadcastCache(conf, pc)
+    if (conf.contains(OmniUbConfig.PoolSize)) OmniSharedBroadcastManager.onPluginStart()
   }
 
   override def onDriverMessage(message: AnyRef): Option[AnyRef] = {
@@ -128,19 +133,24 @@ class OmniListenerApi extends ListenerApi with Logging {
       .initializeBroadcastCache(target)
   }
 
-  override def onExecutorShutdown(): Unit = {
+  private def drainBroadcasts(): Boolean = {
+    // Stop new mappings first. Releasing the cache drops its native vector pins before
+    // the shared manager attempts unmap/ACK. Keep the Spark storage listener alive until then.
+    OmniSharedBroadcastManager.stopAdmission()
     OmniNativeBackendInitializer.forBackend(OmniBackend.BACKEND_NAME)
       .shutdownBroadcastCache()
+    OmniSharedBroadcastManager.shutdown()
+  }
+
+  override def onExecutorShutdown(): Unit = {
+    if (!drainBroadcasts()) logWarning("Shared BHJ cleanup pending, retaining native resources")
     OmniBroadcastCacheRpc.stopExecutor()
     OmniBroadcastStorageTarget.clearCurrent()
   }
 
   override def onDriverShutdown(): Unit = {
     // The same JVM owns both plugins in local mode; shutdown is idempotent.
-    OmniNativeBackendInitializer.forBackend(OmniBackend.BACKEND_NAME)
-      .shutdownBroadcastCache()
-    OmniBroadcastCacheRpc.stopExecutor()
-    OmniBroadcastStorageTarget.clearCurrent()
+    onExecutorShutdown()
     OmniBroadcastCacheRpc.stopDriver()
   }
 
@@ -184,20 +194,88 @@ class OmniListenerApi extends ListenerApi with Logging {
     OmniNativeBackendInitializer.forBackend(OmniBackend.BACKEND_NAME).initialize(parsed)
   }
 
-  if (!shutdownHookAdded) {
-    SparkShutdownManagerUtil.addHookForLibUnloading(() => destroyNative())
-    shutdownHookAdded = true
+  private def shutdownUb(): Boolean = OmniListenerApi.shutdownUbWith(
+    () => RemoteMemoryManager.getRemoteMemoryStatsSummary(),
+    () => RemoteMemoryManager.needsShutdownOnExit(),
+    () => RemoteMemoryManager.shutdownUbsMemForExit())
+
+  private def shutdownNative(): Unit = OmniListenerApi.shutdownNativeWith(
+    () => OmniSharedBroadcastManager.stopAdmission(),
+    () => OmniSharedBroadcastManager.wasStarted,
+    () => drainBroadcasts(),
+    () => OmniRuntime.mayHaveUsedUb,
+    () => shutdownUb(),
+    () => destroyNative())
+
+  if (shutdownHookAdded.compareAndSet(false, true)) {
+    try SparkShutdownManagerUtil.addHookForLibUnloading(() => shutdownNative())
+    catch {
+      case failure: Throwable =>
+        shutdownHookAdded.set(false)
+        throw failure
+    }
   }
 }
 
-object OmniListenerApi {
+object OmniListenerApi extends Logging {
   // TODO: Implement graceful shutdown and remove these flags.
   //  As spark conf may change when active Spark session is recreated.
   private val driverInitialized: AtomicBoolean = new AtomicBoolean(false)
   private val executorInitialized: AtomicBoolean = new AtomicBoolean(false)
-  private var shutdownHookAdded: Boolean = false
+  private val shutdownHookAdded = new AtomicBoolean(false)
 
   private def inLocalMode(conf: SparkConf): Boolean = {
     SparkResourceUtil.isLocalMaster(conf)
+  }
+
+  private[gluten] def shutdownUbWith(
+      statsSummary: () => String,
+      needsShutdown: () => Boolean,
+      shutdownForExit: () => Boolean): Boolean = {
+    def stats(): String = try statsSummary() catch {
+      case error: Throwable if error.isInstanceOf[LinkageError] || NonFatal(error) =>
+        logWarning("UB stats unavailable during shutdown", error)
+        val detail = if (error.isInstanceOf[LinkageError]) {
+          s"${error.getClass.getSimpleName}: ${Option(error.getMessage).getOrElse("")}"
+        } else {
+          String.valueOf(error.getMessage)
+        }
+        s"stats unavailable: $detail"
+    }
+    val before = stats()
+    val clean = try !needsShutdown() || shutdownForExit() catch {
+      case error: Throwable if error.isInstanceOf[LinkageError] || NonFatal(error) =>
+        val reason = if (error.isInstanceOf[LinkageError]) {
+          "UB shutdown capability unavailable"
+        } else "UB shutdown failed"
+        logWarning(s"$reason, retaining JNI resources", error)
+        false
+    }
+    logInfo(s"OmniRemoteMemory shutdown clean=$clean before=[$before] after=[${stats()}]")
+    clean
+  }
+
+  private[gluten] def shutdownNativeWith(
+      stopAdmission: () => Unit,
+      sharedStarted: () => Boolean,
+      drainBroadcasts: () => Boolean,
+      mayHaveUsedUb: () => Boolean,
+      shutdownUb: () => Boolean,
+      destroy: () => Unit): Unit = try {
+    // Avoid SDK class initialization on the OFF path, and never finalize over live owners.
+    stopAdmission()
+    val shared = sharedStarted()
+    if (shared && !drainBroadcasts()) {
+      logWarning("Shared BHJ shutdown pending, retaining JNI resources")
+    } else if ((!shared && !mayHaveUsedUb()) || shutdownUb()) {
+      destroy()
+    } else {
+      logWarning("UB shutdown pending, retaining JNI resources")
+    }
+  } catch {
+    case error: LinkageError =>
+      logWarning("Omni native shutdown capability unavailable, retaining JNI resources", error)
+    case NonFatal(error) =>
+      logWarning("Omni native shutdown did not complete", error)
   }
 }
