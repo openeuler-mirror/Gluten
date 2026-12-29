@@ -28,6 +28,9 @@
 #include "gtest/gtest.h"
 #include "jni/OmniBlockAllocationListener.h"
 #include "memory/AllocationListener.h"
+#include "memory/OmniPoolAllocationListener.h"
+#include <unistd.h>
+#include <limits>
 #include <stdexcept>
 #include <functional>
 
@@ -52,6 +55,48 @@ class ThrowingListener final : public gluten::AllocationListener {
 };
 
 constexpr int64_t MiB(int64_t value) { return value << 20; }
+
+TEST(OmniBlockAllocationListener, PreviewMatchesBlockGrowthAfterExactRepayment) {
+    CountingListener delegate;
+    gluten::OmniBlockAllocationListener block(&delegate);
+    block.setBlockSize(MiB(2));
+    gluten::OmniPoolAllocationListener plain(block);
+    EXPECT_FALSE(plain.wouldSpill(1));
+    int probes = 0;
+    int64_t requested = 0;
+    gluten::OmniPoolAllocationListener pool(block, [&](int64_t bytes) {
+        const auto needed = block.additionalReservation(bytes, delegate.total);
+        if (needed == 0) return false;
+        ++probes;
+        requested = needed;
+        return true;
+    });
+    pool.allocationChanged(MiB(3)); // 4 MiB granted
+    EXPECT_FALSE(pool.wouldSpill(0));
+    EXPECT_FALSE(pool.wouldSpill(-1));
+    EXPECT_FALSE(pool.wouldSpill(MiB(1)));
+    EXPECT_FALSE(pool.wouldSpill(std::numeric_limits<int64_t>::max()));
+    EXPECT_EQ(probes, 0);
+    EXPECT_TRUE(pool.wouldSpill(MiB(1) + 1));
+    EXPECT_EQ(requested, MiB(2));
+    delegate.total -= MiB(1);
+    EXPECT_FALSE(pool.wouldSpill(MiB(2))); // ledgers disagree
+    block.reconcileExternalRepay(MiB(1)); // used 2 MiB, granted 3 MiB
+    EXPECT_TRUE(pool.wouldSpill(MiB(1) + 1));
+    EXPECT_EQ(requested, MiB(1));
+    EXPECT_TRUE(pool.wouldSpill(MiB(1))); // raw slack fits, rounded 4 MiB exceeds the grant
+    EXPECT_EQ(requested, MiB(1));
+    EXPECT_EQ(probes, 3);
+    EXPECT_EQ(pool.currentBytes(), MiB(3));
+    EXPECT_EQ(pool.peakBytes(), MiB(3));
+    EXPECT_EQ(delegate.calls, 1);
+    pool.allocationChanged(MiB(1)); // UB failed, normal Spark request
+    EXPECT_EQ(delegate.total, MiB(3) + requested);
+    EXPECT_EQ(delegate.calls, 2);
+    EXPECT_FALSE(pool.wouldSpill(MiB(1))); // now block-aligned
+    pool.allocationChanged(-MiB(3));
+    EXPECT_EQ(delegate.total, 0);
+}
 
 TEST(OmniBlockAllocationListener, ReservesWholeBlocksLikeVeloxArbitrator) {
     CountingListener delegate;
@@ -205,6 +250,26 @@ class ReentrantCountingListener final : public gluten::AllocationListener {
     }
 };
 } // namespace
+
+TEST(OmniSpillPreviewDeathTest, PendingSixGiBGrantCannotTriggerProbeOrDeadlock) {
+    ASSERT_EXIT({
+        alarm(5);
+        ReentrantCountingListener delegate;
+        gluten::OmniBlockAllocationListener block(&delegate);
+        constexpr int64_t cap = MiB(6 * 1024);
+        delegate.onBorrow = [&] {
+            if (block.additionalReservation(1, cap) != 0) _exit(1);
+        };
+        block.allocationChanged(cap);
+        gluten::OmniPoolAllocationListener pool(block, [&](int64_t bytes) {
+            const auto needed = block.additionalReservation(bytes, delegate.total);
+            // Model a synchronous callback reading the ledger after the preview.
+            return block.currentBytes() == cap && needed == MiB(8);
+        });
+        if (!pool.wouldSpill(1) || delegate.total != cap || block.peakBytes() != cap) _exit(2);
+        _exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+}
 
 TEST(OmniBlockAllocationListener, ReentrantExternalRepaySurvivesDeniedBorrow) {
     for (int64_t repaid : {MiB(8), MiB(4), MiB(1) / 2}) {

@@ -19,8 +19,6 @@ package org.apache.gluten.metrics
 
 import org.apache.gluten.substrait.AggregationParams
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.utils.SparkMetricsUtil
-import org.apache.spark.task.TaskResources
 
 trait OmniHashAggregateMetricsUpdater extends MetricsUpdater {
   def updateAggregationMetrics(
@@ -50,33 +48,44 @@ class OmniHashAggregateMetricsUpdaterImpl(val metrics: Map[String, SQLMetric])
   override def updateAggregationMetrics(
     aggregationMetrics: java.util.ArrayList[OperatorMetrics],
     aggParams: AggregationParams): Unit = {
-    var idx = 0
+    if (aggregationMetrics == null || aggregationMetrics.isEmpty) {
+      return
+    }
 
-    val aggMetrics = aggregationMetrics.get(idx)
+    // A plan node can contain more than one native suite. Keep boundary I/O counts on the
+    // primary suite while summing spill and UB metrics across every independent suite.
+    var spilledBytes = 0L
+    var spilledInputBytes = 0L
+    var spilledRows = 0L
+    var spilledFiles = 0L
+    var i = 0
+    while (i < aggregationMetrics.size()) {
+      val m = aggregationMetrics.get(i)
+      OmniUbMetrics.update(metrics, m)
+      spilledBytes += m.getSpilledBytes
+      spilledInputBytes += m.getSpilledInputBytes
+      spilledRows += m.getSpilledRows
+      spilledFiles += m.getSpilledFiles
+      i += 1
+    }
+
+    val aggMetrics = aggregationMetrics.get(0)
     numOutputRows += aggMetrics.getNumOutputRows
     numOutputVecBatches += aggMetrics.getNumOutputVecBatches
     numOutputBytes += aggMetrics.getNumOutputBytes
     numInputRows += aggMetrics.getNumInputRows
     numInputVecBatches += aggMetrics.getNumInputVecBatches
     numInputBytes += aggMetrics.getNumInputBytes
-    numSpilledBytes += aggMetrics.getSpilledBytes
-    numSpilledRows += aggMetrics.getSpilledRows
-    numSpilledFiles += aggMetrics.getSpilledFiles
+    numSpilledBytes += spilledBytes
+    numSpilledRows += spilledRows
+    numSpilledFiles += spilledFiles
 
     getOutputCount += aggMetrics.getOutputCpuCount
     getOutputTime += aggMetrics.getGetOutputTime
     addInputTime += aggMetrics.getAddInputTime
     addInputCount += aggMetrics.getInputCpuCount
-    idx += 1
 
-    if (TaskResources.inSparkTask()) {
-      SparkMetricsUtil.incMemoryBytesSpilled(
-        TaskResources.getLocalTaskContext().taskMetrics(),
-        aggMetrics.getSpilledInputBytes)
-      SparkMetricsUtil.incDiskBytesSpilled(
-        TaskResources.getLocalTaskContext().taskMetrics(),
-        aggMetrics.getSpilledBytes)
-    }
+    OmniUbMetrics.incTaskSpillMetrics(spilledInputBytes, spilledBytes)
   }
 }
 

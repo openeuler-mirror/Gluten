@@ -29,12 +29,13 @@
 
 #include <jni.h>
 #include <atomic>
+#include <mutex>
 #include "memory/AllocationListener.h"   // gluten::AllocationListener base
 #include "JniGlobalRef.h"  // RAII owner for the Java listener reference
 
 // NOTE: JniCommon.h is deliberately NOT included — transitive arrow/shuffle
 // headers from JniCommon.h break the build under omnioperator-euler:v2.
-// The exception bridge clears pending Java exceptions before C++ unwind.
+// Clear only exceptions raised by our own callbacks. Preserve the caller's pending exception.
 
 namespace gluten {
 
@@ -52,6 +53,9 @@ class OmniSparkAllocationListener final : public AllocationListener {
     // Signed delta: only typed Spark OOM becomes ReservationDenied; other failures propagate.
     void allocationChanged(int64_t size) override;
 
+    // An absent probe is optional. A failed probe is never an admission denial.
+    bool wouldSpill(int64_t size);
+
     // Ledger-only credit for an already completed MemoryTarget.repay().
     void reconcileExternalRepay(int64_t bytes);
 
@@ -60,12 +64,16 @@ class OmniSparkAllocationListener final : public AllocationListener {
 
  private:
     jlong invokeReservation(JNIEnv* env, int64_t size);
+    void handleProbeFailure(JNIEnv* env, bool missingMethodAllowed = false);
+    [[noreturn]] void throwJavaFailure(JNIEnv* env, jthrowable failure, const char* fallback);
     JavaVM* vm_;
     JniGlobalRef listenerRef_;  // RAII replaces bare jobject
     JniGlobalRef reservationDeniedClass_;
     jmethodID throwableToString_{nullptr};
     const jmethodID jReserveMethod_;
     const jmethodID jUnreserveMethod_;
+    std::once_flag spillProbeInit_;
+    jmethodID jWouldSpillMethod_{nullptr};
     std::atomic<int64_t> usedBytes_{0};
     std::atomic<int64_t> peakBytes_{0};
     // Delta deferred when allocationChanged runs on a JVM-detached thread (JIT codegen /

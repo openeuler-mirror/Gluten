@@ -31,15 +31,10 @@
  */
 
 #include "OmniSparkAllocationListener.h"
+#include "ScopedJniResources.h"
 #include "memory/reservation_denied.h"
+#include <memory>
 #include <stdexcept>
-
-#ifdef OMNI_MEM_DEBUG
-#include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <mutex>
-#endif
 
 namespace {
 
@@ -64,42 +59,6 @@ inline void ResolveAttachedEnvOrThrow(JavaVM* vm, JNIEnv** out) {
 } // anonymous namespace
 
 namespace gluten {
-
-#ifdef OMNI_MEM_DEBUG
-// OMNI_MEM_DEBUG-only listener reconciliation counters (REVERTIBLE diagnostic). Process-global
-// (per-query-fresh-process => per-query). Splits the pool->Spark delivery gap into its
-// mechanisms: partial grants (granted<requested, no exception — the silent pool/Spark
-// divergence), hard rejects (MEM_CAP throw), and the detached-thread path. The latter is now
-// "defer" (delta parked in pendingDelta_, NOT dropped) + "replay" (a parked delta later
-// delivered to Spark on an attached thread; replay_reject = that delivery was denied and the
-// delta was re-parked for a future retry). Dumped once at process exit.
-namespace {
-std::atomic<int64_t> g_lsnReserveCalls{0}, g_lsnReserveReq{0}, g_lsnReserveGranted{0};
-std::atomic<int64_t> g_lsnUnreserveCalls{0}, g_lsnUnreserveReq{0}, g_lsnUnreserveDone{0};
-std::atomic<int64_t> g_lsnPartialCount{0}, g_lsnPartialGap{0};
-std::atomic<int64_t> g_lsnRejectCount{0};
-std::atomic<int64_t> g_lsnDetachedDeferCount{0}, g_lsnDetachedDeferReserveBytes{0}, g_lsnDetachedDeferUnreserveBytes{0};
-std::atomic<int64_t> g_lsnDeferReplayCount{0}, g_lsnDeferReplayBytes{0}, g_lsnDeferReplayRejectCount{0};
-std::once_flag g_lsnInitFlag;
-void DumpListener()
-{
-    fprintf(stderr,
-        "[MEMPROBE-LISTENER] reserve_calls=%lld reserve_req=%lld reserve_granted=%lld "
-        "partial_count=%lld partial_gap=%lld reject_count=%lld "
-        "unreserve_calls=%lld unreserve_req=%lld unreserve_done=%lld "
-        "detached_defer_count=%lld detached_defer_reserve_bytes=%lld detached_defer_unreserve_bytes=%lld "
-        "defer_replay_count=%lld defer_replay_bytes=%lld defer_replay_reject_count=%lld\n",
-        (long long)g_lsnReserveCalls.load(), (long long)g_lsnReserveReq.load(), (long long)g_lsnReserveGranted.load(),
-        (long long)g_lsnPartialCount.load(), (long long)g_lsnPartialGap.load(), (long long)g_lsnRejectCount.load(),
-        (long long)g_lsnUnreserveCalls.load(), (long long)g_lsnUnreserveReq.load(), (long long)g_lsnUnreserveDone.load(),
-        (long long)g_lsnDetachedDeferCount.load(), (long long)g_lsnDetachedDeferReserveBytes.load(),
-        (long long)g_lsnDetachedDeferUnreserveBytes.load(),
-        (long long)g_lsnDeferReplayCount.load(), (long long)g_lsnDeferReplayBytes.load(),
-        (long long)g_lsnDeferReplayRejectCount.load());
-    fflush(stderr);
-}
-} // namespace
-#endif
 
 OmniSparkAllocationListener::OmniSparkAllocationListener(
         JavaVM* vm, jobject jListenerLocalRef,
@@ -142,6 +101,11 @@ OmniSparkAllocationListener::OmniSparkAllocationListener(
 // via its own GetEnv-guarded destructor.
 
 jlong OmniSparkAllocationListener::invokeReservation(JNIEnv* env, int64_t size) {
+    // A skipped probe may have observed the caller's pending exception.
+    // Never call Java under it or misclassify it as a denial of this request.
+    if (env->ExceptionCheck()) {
+        throw std::runtime_error("Cannot invoke Spark reservation with a pending Java exception");
+    }
     const jlong granted = size < 0
         ? -env->CallLongMethod(listenerRef_.get(), jUnreserveMethod_, -size)
         : env->CallLongMethod(listenerRef_.get(), jReserveMethod_, size);
@@ -149,35 +113,79 @@ jlong OmniSparkAllocationListener::invokeReservation(JNIEnv* env, int64_t size) 
 
     // Clear before any further JNI call or C++ unwind, while retaining the
     // throwable long enough to classify it and preserve its original message.
-    jthrowable failure = env->ExceptionOccurred();
+    ScopedLocalRef<jthrowable> failure(env, env->ExceptionOccurred());
     env->ExceptionClear();
-    const bool denied = size > 0 && failure != nullptr && env->IsInstanceOf(
-        failure, static_cast<jclass>(reservationDeniedClass_.get()));
-#ifdef OMNI_MEM_DEBUG
-    g_lsnRejectCount.fetch_add(1, std::memory_order_relaxed);
-#endif
+    const bool denied = size > 0 && failure.get() != nullptr && env->IsInstanceOf(
+        failure.get(), static_cast<jclass>(reservationDeniedClass_.get()));
     if (denied) {
         // Admission denial is an expected self-spill signal. Do not format or
         // copy the JVM's potentially large memory-tree diagnostic across JNI.
-        env->DeleteLocalRef(failure);
         throw omniruntime::mem::ReservationDenied(
             "Spark denied reservation of " + std::to_string(size) + " bytes");
     }
-    std::string description = "Java reservation callback failed";
+    throwJavaFailure(env, failure.get(), "Java reservation callback failed");
+}
+
+void OmniSparkAllocationListener::throwJavaFailure(JNIEnv* env, jthrowable failure, const char* fallback) {
+    std::string description = fallback;
     if (failure != nullptr) {
-        auto detail = static_cast<jstring>(env->CallObjectMethod(failure, throwableToString_));
-        if (!env->ExceptionCheck() && detail != nullptr) {
-            const char* utf = env->GetStringUTFChars(detail, nullptr);
-            if (utf != nullptr) {
-                description = utf;
-                env->ReleaseStringUTFChars(detail, utf);
-            }
+        ScopedLocalRef<jstring> detail(env, static_cast<jstring>(env->CallObjectMethod(failure, throwableToString_)));
+        if (!env->ExceptionCheck() && detail.get() != nullptr) {
+            auto release = [&](const char* utf) { env->ReleaseStringUTFChars(detail.get(), utf); };
+            std::unique_ptr<const char, decltype(release)> utf(
+                env->GetStringUTFChars(detail.get(), nullptr), release);
+            if (utf) description = utf.get();
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
-        if (detail != nullptr) env->DeleteLocalRef(detail);
-        env->DeleteLocalRef(failure);
     }
     throw std::runtime_error(description);
+}
+
+void OmniSparkAllocationListener::handleProbeFailure(JNIEnv* env, bool missingMethodAllowed) {
+    ScopedLocalRef<jthrowable> failure(env, env->ExceptionOccurred());
+    env->ExceptionClear();
+    if (missingMethodAllowed && failure.get() != nullptr) {
+        // Only a missing GetMethodID on a legacy listener is optional. The
+        // same error thrown by the body of wouldSpill must reach the caller.
+        ScopedLocalRef<jclass> missing(env, env->FindClass("java/lang/NoSuchMethodError"));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear(); // report the original lookup failure below
+        } else if (missing.get() != nullptr && env->IsInstanceOf(failure.get(), missing.get())) {
+            return;
+        }
+    }
+    throwJavaFailure(env, failure.get(), "Java wouldSpill probe failed");
+}
+
+bool OmniSparkAllocationListener::wouldSpill(int64_t size) {
+    if (size <= 0 || !listenerRef_ || pendingDelta_.load(std::memory_order_acquire) != 0) {
+        return false;
+    }
+    JNIEnv* env = nullptr;
+    const jint status = vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8);
+    if (status == JNI_EDETACHED) return false;
+    if (status != JNI_OK || env == nullptr) {
+        throw std::runtime_error("Cannot obtain JNIEnv for wouldSpill: " + std::to_string(status));
+    }
+    if (env->ExceptionCheck()) return false; // preserve the caller's exception
+    // Resolve only on the first enabled probe, on this listener's actual
+    // class. Plain ReservationListener implementations have no such method.
+    std::call_once(spillProbeInit_, [this, env] {
+        ScopedLocalRef<jclass> cls(env, env->GetObjectClass(listenerRef_.get()));
+        if (cls.get() == nullptr || env->ExceptionCheck()) {
+            handleProbeFailure(env);
+        }
+        const auto method = env->GetMethodID(cls.get(), "wouldSpill", "(J)Z");
+        if (method == nullptr || env->ExceptionCheck()) {
+            handleProbeFailure(env, method == nullptr);
+            return;
+        }
+        jWouldSpillMethod_ = method;
+    });
+    if (jWouldSpillMethod_ == nullptr) return false;
+    const jboolean result = env->CallBooleanMethod(listenerRef_.get(), jWouldSpillMethod_, static_cast<jlong>(size));
+    if (env->ExceptionCheck()) handleProbeFailure(env);
+    return result == JNI_TRUE;
 }
 
 void OmniSparkAllocationListener::reconcileExternalRepay(int64_t bytes) {
@@ -190,10 +198,6 @@ void OmniSparkAllocationListener::reconcileExternalRepay(int64_t bytes) {
 }
 
 void OmniSparkAllocationListener::allocationChanged(int64_t size) {
-#ifdef OMNI_MEM_DEBUG
-    std::call_once(g_lsnInitFlag, []() { std::atexit(DumpListener); });
-#endif
-
     // ── No listener bound: no-op grant ───────────────────────────────────────────────
     // The ctor permits construction with a null jListener (no-pool / test discipline). With
     // no listener there is no Spark TaskMemoryManager to reserve against, so every JNI upcall
@@ -218,14 +222,6 @@ void OmniSparkAllocationListener::allocationChanged(int64_t size) {
     if (vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_8) != JNI_OK) {
         if (size != 0) {
             pendingDelta_.fetch_add(size, std::memory_order_acq_rel);
-#ifdef OMNI_MEM_DEBUG
-            g_lsnDetachedDeferCount.fetch_add(1, std::memory_order_relaxed);
-            if (size > 0) {
-                g_lsnDetachedDeferReserveBytes.fetch_add(size, std::memory_order_relaxed);
-            } else {
-                g_lsnDetachedDeferUnreserveBytes.fetch_add(-size, std::memory_order_relaxed);
-            }
-#endif
         }
         return;
     }
@@ -261,16 +257,9 @@ void OmniSparkAllocationListener::allocationChanged(int64_t size) {
     if (deferred != 0) {
         try {
             const jlong replayGranted = invokeReservation(env, deferred);
-#ifdef OMNI_MEM_DEBUG
-            g_lsnDeferReplayCount.fetch_add(1, std::memory_order_relaxed);
-            g_lsnDeferReplayBytes.fetch_add(replayGranted, std::memory_order_relaxed);
-#endif
             applyGranted(replayGranted);
         } catch (const omniruntime::mem::ReservationDenied&) {
             pendingDelta_.fetch_add(deferred, std::memory_order_acq_rel);
-#ifdef OMNI_MEM_DEBUG
-            g_lsnDeferReplayRejectCount.fetch_add(1, std::memory_order_relaxed);
-#endif
         } catch (...) {
             pendingDelta_.fetch_add(deferred, std::memory_order_acq_rel);
             throw;
@@ -281,22 +270,6 @@ void OmniSparkAllocationListener::allocationChanged(int64_t size) {
     // only ThrowOnOomMemoryTarget.OutOfMemoryException is an advisory denial.
     if (size != 0) {
         const jlong granted = invokeReservation(env, size);
-#ifdef OMNI_MEM_DEBUG
-        // Reserve/unreserve delivery accounting (no exception => granted is final).
-        if (size > 0) {
-            g_lsnReserveCalls.fetch_add(1, std::memory_order_relaxed);
-            g_lsnReserveReq.fetch_add(size, std::memory_order_relaxed);
-            g_lsnReserveGranted.fetch_add(granted, std::memory_order_relaxed);
-            if (granted < size) {   // partial grant: silent native/Spark divergence
-                g_lsnPartialCount.fetch_add(1, std::memory_order_relaxed);
-                g_lsnPartialGap.fetch_add(size - granted, std::memory_order_relaxed);
-            }
-        } else {
-            g_lsnUnreserveCalls.fetch_add(1, std::memory_order_relaxed);
-            g_lsnUnreserveReq.fetch_add(-size, std::memory_order_relaxed);
-            g_lsnUnreserveDone.fetch_add(-granted, std::memory_order_relaxed);   // granted<0 for unreserve
-        }
-#endif
         applyGranted(granted);
     }
 }

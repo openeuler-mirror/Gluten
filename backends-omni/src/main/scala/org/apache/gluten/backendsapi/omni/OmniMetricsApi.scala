@@ -48,6 +48,11 @@ object OmniMetricsApiImpl {
   }
 }
 
+private[gluten] object OmniMetricsApi {
+  def withoutUbMetrics(metrics: Map[String, SQLMetric]): Map[String, SQLMetric] =
+    metrics -- OmniUbMetrics.Keys
+}
+
 class OmniMetricsApiImpl extends MetricsApi with Logging {
   override def metricsUpdatingFunction(
       child: SparkPlan,
@@ -192,7 +197,7 @@ class OmniMetricsApiImpl extends MetricsApi with Logging {
     "numSpilledBytes" -> SQLMetrics.createSizeMetric(sparkContext, "number of spilled bytes"),
     "numSpilledRows" -> SQLMetrics.createMetric(sparkContext, "number of spilled rows"),
     "numSpilledFiles" -> SQLMetrics.createMetric(sparkContext, "number of native spill files"),
-  )
+  ) ++ OmniUbMetrics.create(sparkContext, "hashagg")
 
   override def genHashAggregateTransformerMetricsUpdater(
       metrics: Map[String, SQLMetric]): MetricsUpdater = new OmniHashAggregateMetricsUpdaterImpl(metrics)
@@ -372,7 +377,7 @@ class OmniMetricsApiImpl extends MetricsApi with Logging {
       "numSpilledBytes" -> SQLMetrics.createSizeMetric(sparkContext, "number of spilled bytes"),
       "numSpilledRows" -> SQLMetrics.createMetric(sparkContext, "number of spilled rows"),
       "numSpilledFiles" -> SQLMetrics.createMetric(sparkContext, "number of native spill files")
-    )
+    ) ++ OmniUbMetrics.create(sparkContext, "hashjoin")
 
   override def genHashJoinTransformerMetricsUpdater(
       metrics: Map[String, SQLMetric]): MetricsUpdater = new HashJoinMetricsUpdater(metrics)

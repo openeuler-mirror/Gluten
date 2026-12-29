@@ -28,6 +28,7 @@
 #include <optional>
 #include <list>
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <stdio.h>
 #include <fcntl.h>
@@ -95,19 +96,23 @@ struct ComplexColumnAccumulator {
     int32_t fixedElemSize = 0;      // kind==FIXED 时为元素字节数
 
     // --- 内存池（所有节点共享 splitter 的 arrow_pool_）---
-    OmniMemoryPoolAdapter* pool = nullptr;
+    arrow::MemoryPool* pool = nullptr;
 
     // --- 预分配行容量上限（通常 = options_.buffer_size）---
     int32_t rowCapacity = 0;
 
     // --- 方法 ---
-    void Init(const DataTypePtr& dataType, int32_t bufferSize, OmniMemoryPoolAdapter* arrowPool);
+    void Init(const DataTypePtr& dataType, int32_t bufferSize, arrow::MemoryPool* arrowPool);
     void EnsureOffsetsCapacity(int64_t needEntries);
     void EnsureValidityCapacity(int64_t needBits);
     void EnsureValuesCapacity(int64_t needBytes);
     void AppendValidBit(bool isValid);
-    void CollectBuffers(std::vector<std::shared_ptr<arrow::Buffer>>& out);
-    void CollectEmptyBuffers(std::vector<std::shared_ptr<arrow::Buffer>>& out, int32_t numRows);
+    void CollectBuffers(std::vector<std::shared_ptr<arrow::Buffer>>& out,
+                        arrow::MemoryPool* allocPool = nullptr,
+                        bool shrinkToFit = true);
+    void CollectEmptyBuffers(std::vector<std::shared_ptr<arrow::Buffer>>& out,
+                             int32_t numRows,
+                             arrow::MemoryPool* allocPool = nullptr);
     void Reset();
     void Release();
 };
@@ -136,7 +141,7 @@ class Splitter : public omniruntime::op::SpillableOperator {
     // task pool has no headroom left while it spills.
     int WriteDataFileArrowByRow(OmniMemoryPoolAdapter *scratchPool = nullptr);
 
-    std::shared_ptr<Buffer> CaculateSpilledTmpFilePartitionOffsets();
+    void CaculateSpilledTmpFilePartitionOffsets(std::vector<uint64_t> &offsets);
 
     int SplitComplexColumns(VectorBatch& vb);
 
@@ -156,7 +161,7 @@ class Splitter : public omniruntime::op::SpillableOperator {
 
     // 将 Omni null bytes (byte!=0=null) 转为 Arrow validity bitmap (bit=1=valid, 取反)
     std::shared_ptr<arrow::Buffer> OmniNullsToArrowBitmap(
-        const uint8_t* nullBytes, int32_t numRows);
+        const uint8_t* nullBytes, int32_t numRows, arrow::MemoryPool *pool = nullptr);
 
     int ComputeAndCountPartitionId(VectorBatch& vb, bool updateCachedCounts = true);
 
@@ -199,19 +204,15 @@ class Splitter : public omniruntime::op::SpillableOperator {
 
     void CastOmniToShuffleType(DataTypeId omniType, ShuffleTypeId shuffleType);
 
-    void MergeSpilled();
+    void WriteFinalColumnar(bool mergeSpilled);
 
-    void MergeSpilledByRow();
+    void WriteFinalRow(bool mergeSpilled);
 
     // Task 15: mmap 零拷贝透传临时文件段（行/列共用），消除 C8 拷贝
     uint64_t TransferSpilledSegments(ArrowOutputStream& out,
                                  const std::string& tmpDataFilePath,
                                  uint64_t partitionOffset,
                                  uint64_t partitionSize);
-
-    void WriteSplit();
-
-    void WriteSplitByRow();
 
     void WriteSplitRss();
 
@@ -225,9 +226,22 @@ class Splitter : public omniruntime::op::SpillableOperator {
 
     int32_t PushRowPartitionToRss(int32_t pid);
 
-    ArrowFileHeader BuildColumnarHeader();
-
-    ArrowFileHeader BuildRowHeader();
+    ArrowFileHeader BuildArrowHeader(ShuffleLayout layout) const;
+    std::shared_ptr<ArrowOutputStream> MakeArrowOutputStream(
+        std::unique_ptr<spark::OutputStream> outStream) const;
+    std::shared_ptr<ArrowOutputStream> MakeArrowOutputStream(spark::OutputStream &outStream) const;
+    void TransferSpilledTmpFilesForPartition(ArrowOutputStream &out, int32_t pid);
+    void ResetColumnarBuffers(bool clearBatches = false);
+    void ClearRowPartition(int32_t pid);
+    int32_t FindComplexColIndex(int schemaColIdx) const;
+    void WriteAndRegisterSpillTmpFile(bool byRow);
+    void FinishRssPartitionPush(
+        int32_t pid,
+        ArrowOutputStream &arrowOut,
+        const spark::MemoryOutputStream &memOut,
+        int32_t written,
+        std::chrono::steady_clock::time_point pushStart,
+        const char *ctx);
 
     // Common structures for row formats and col formats
     bool isSpill = false;
@@ -244,9 +258,6 @@ class Splitter : public omniruntime::op::SpillableOperator {
     int32_t dir_selection_ = 0;
     std::vector<int32_t> sub_dir_selection_;
     std::vector<std::string> configured_dirs_;
-
-    // Task 15: 临时文件头部大小（用于修正 CaculateSpilledTmpFilePartitionOffsets 的起始偏移）
-    int64_t spill_file_header_size_ = 0;
 
     // Data structures required to handle col formats
     int64_t total_compute_pid_time_ = 0;
@@ -281,7 +292,6 @@ class Splitter : public omniruntime::op::SpillableOperator {
     // column number
     uint32_t num_row_splited_; // cached row number
     uint64_t cached_vectorbatch_size_; // cache total vectorbatch size in bytes
-    uint64_t current_fixed_alloc_buffer_size_ = 0;
     uint32_t *fixed_valueBuffer_size_; // 当前定长omniAlloc已经分配value内存大小byte
     uint32_t *fixed_nullBuffer_size_; // 当前定长omniAlloc已分配null内存大小byte
     // int32_t num_cache_vector_;
@@ -320,7 +330,7 @@ class Splitter : public omniruntime::op::SpillableOperator {
     /*
      * varchar buffers:
      *  partition_array_buffers_[partition_id][col_id][varcharBatch_id]
-     * 
+     *
      */
     std::vector<std::vector<std::vector<VCBatchInfo>>> vc_partition_array_buffers_;
 
@@ -391,6 +401,10 @@ private:
     // Pointer slots partition `pid` needs to take `incomingRows` more rows.
     uint64_t RowSlotCapacity(int32_t pid, uint64_t incomingRows) const;
     void TrimRowBookkeeping();
+    struct RowBookkeepingTrimmer {
+        Splitter *self;
+        ~RowBookkeepingTrimmer() { self->TrimRowBookkeeping(); }
+    };
     void ReserveForSplit(VectorBatch& vb, const char *site);
 
     // JNI supplies the full logical schema before the first batch. Direct C++
@@ -436,12 +450,17 @@ private:
 
     // Data structures required to handle col formats
     std::set<BaseVector *> varcharVectorCache;
-    bool splitEntrypointProbeLogged_ = false;
     mutable std::recursive_mutex reclaimMutex_;
     std::atomic<int32_t> nonReclaimableDepth_{0};
     std::atomic_flag reclaimInProgress_ = ATOMIC_FLAG_INIT;
     bool registeredWithTaskPool_ = false;
     bool columnarMode_ = false;
+    bool row_stopped_ = false;
+    bool row_reservation_released_ = false;
+    using SpillFileOpener = std::function<std::unique_ptr<spark::OutputStream>(const std::string &)>;
+    SpillFileOpener spillFileOpener_;
+    std::unique_ptr<spark::OutputStream> OpenSpillFile(const std::string &path) const;
+    void CleanupSpilledTmpFilesNoexcept() noexcept;
 public:
     // Common structures for row formats and col formats
     bool singlePartitionFlag = false;
@@ -451,7 +470,7 @@ public:
     int32_t num_fields_;
     InputDataTypes input_col_types;
     omniruntime::vec::VectorBatch *inputVecBatch = nullptr;
-    std::map<std::string, std::shared_ptr<Buffer>> spilled_tmp_files_info_;
+    std::map<std::string, std::vector<uint64_t>> spilled_tmp_files_info_;
 
     virtual int Split_Init();
 
@@ -497,7 +516,7 @@ public:
     // by TransRowBatchFromVectorBatch and other splitter-internal allocators
     // to bind to the same pool as the rest of the task.
     omniruntime::mem::OmniTaskMemoryPool *GetTaskMemoryPool() const { return taskMemoryPool_; }
-    
+
     std::string NextSpilledFileDir();
 
     int DeleteSpilledTmpFile();
@@ -513,6 +532,7 @@ public:
 
     // Testing helper: force spill and set isSpill flag so Stop() calls MergeSpilled()
     void TestForceSpill();
+    void TestSetSpillFileOpener(SpillFileOpener opener) { spillFileOpener_ = std::move(opener); }
 
     int64_t TotalWriteTime() const { return total_write_time_; }
 
@@ -569,6 +589,7 @@ private:
 	delete[] fixed_nullBuffer_size_;
 	partition_fixed_width_buffers_.clear();
 	partition_binary_builders_.clear();
+	CleanupSpilledTmpFilesNoexcept();
 	spilled_tmp_files_info_.clear();
 	memory_spills_.clear();
 	evicted_spill_files_.clear();

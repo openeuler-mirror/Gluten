@@ -29,6 +29,7 @@
 
 #include "gtest/gtest.h"
 #include "../utils/test_utils.h"
+#include "arrow_columnar_test_util.h"
 #include <string>
 #include <memory>
 
@@ -50,8 +51,9 @@ TEST(ArrowColumnarComplex, ComplexArrayBuildsArrowBuffers)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_array";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_array", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // Task 11: 必须为复杂类型设置完整的 DataType 描述符（inputDataTypes_ 在测试路径默认为空）
     {
@@ -65,10 +67,11 @@ TEST(ArrowColumnarComplex, ComplexArrayBuildsArrowBuffers)
     Test_splitter_split(splitterAddr, vb);
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
 
     // ARRAY<INT> NumBuffers = 2(validity+offsets) + 2(child INT validity+values) = 4
     bool foundComplexBuffer = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             if (b.rowCount > 0 && b.buffers.size() >= 4u) {
                 foundComplexBuffer = true;
@@ -102,8 +105,9 @@ TEST(ArrowColumnarComplex, ComplexMapBuildsArrowBuffers)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_map";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_map", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // Task 11: 必须为复杂类型设置完整的 DataType 描述符
     {
@@ -116,10 +120,11 @@ TEST(ArrowColumnarComplex, ComplexMapBuildsArrowBuffers)
     Test_splitter_split(splitterAddr, vb);
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
 
     // MAP<INT,INT> NumBuffers = 2(validity+offsets) + 2(key validity+values) + 2(value validity+values) = 6
     bool foundComplexBuffer = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             if (b.rowCount > 0 && b.buffers.size() >= 4u) {
                 foundComplexBuffer = true;
@@ -151,8 +156,9 @@ TEST(ArrowColumnarComplex, ComplexRowBuildsArrowBuffers)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_row";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_row", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // Task 11: 必须为复杂类型设置完整的 DataType 描述符
     {
@@ -168,10 +174,11 @@ TEST(ArrowColumnarComplex, ComplexRowBuildsArrowBuffers)
     Test_splitter_split(splitterAddr, vb);
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
 
     // ROW<INT,VARCHAR> NumBuffers = 1(validity) + child INT(validity+values) + child VARCHAR(validity+offsets+values)
     bool foundComplexBuffer = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             if (b.rowCount > 0 && b.buffers.size() >= 3u) {
                 foundComplexBuffer = true;
@@ -200,8 +207,9 @@ TEST(ArrowColumnarComplex, MultiBatchArrayOffsetsNaturalRebase) {
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_multi_array_offsets";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_multi_array_offsets", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     {
         std::vector<DataTypePtr> inputDataTypesVec;
@@ -222,11 +230,12 @@ TEST(ArrowColumnarComplex, MultiBatchArrayOffsetsNaturalRebase) {
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
 
-    // pid=1 should have exactly 1 cached batch with rowCount=2
-    const auto& batches = splitter->ArrowCachedBatches();
+    // pid=1 should have exactly 1 written batch with rowCount=2
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
+    const auto& batches = parsed.batches;
     ASSERT_GT(batches.size(), 1u);  // at least pid=1 has data
     int dataBatchCount = 0;
-    const ArrowColumnarCachedBatch* dataBatch = nullptr;
+    const ColumnarBatchBody* dataBatch = nullptr;
     for (const auto& b : batches[1]) {  // pid=1
         if (b.rowCount > 0) {
             dataBatchCount++;
@@ -271,8 +280,9 @@ TEST(ArrowColumnarComplex, ThreeBatchesArrayOffsetsChain) {
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_three_batch_offsets";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_three_batch_offsets", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     {
         std::vector<DataTypePtr> inputDataTypesVec;
@@ -295,8 +305,9 @@ TEST(ArrowColumnarComplex, ThreeBatchesArrayOffsetsChain) {
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
 
-    const auto& batches = splitter->ArrowCachedBatches();
-    const ArrowColumnarCachedBatch* dataBatch = nullptr;
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
+    const auto& batches = parsed.batches;
+    const ColumnarBatchBody* dataBatch = nullptr;
     for (const auto& b : batches[1]) {
         if (b.rowCount > 0) { dataBatch = &b; break; }
     }
@@ -331,8 +342,9 @@ TEST(ArrowColumnarComplex, SingleBatchArrayPlanCRegression) {
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_single_batch_planc";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_single_batch_planc", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     {
         std::vector<DataTypePtr> inputDataTypesVec;
@@ -345,10 +357,11 @@ TEST(ArrowColumnarComplex, SingleBatchArrayPlanCRegression) {
     Test_splitter_split(splitterAddr, vb);
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
 
     // Same assertions as original TEST 1
     bool foundComplexBuffer = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             if (b.rowCount > 0 && b.buffers.size() >= 4u) {
                 foundComplexBuffer = true;
@@ -380,8 +393,9 @@ TEST(ArrowColumnarComplex, MultiBatchArrayMultiPartitionIsolation) {
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_multi_partition_iso";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_multi_partition_iso", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     {
         std::vector<DataTypePtr> inputDataTypesVec;
@@ -407,10 +421,11 @@ TEST(ArrowColumnarComplex, MultiBatchArrayMultiPartitionIsolation) {
     Test_splitter_stop(splitterAddr);
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
 
-    const auto& batches = splitter->ArrowCachedBatches();
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
+    const auto& batches = parsed.batches;
 
     // pid=0 should have 2 rows, offsets [0, 2, 5], child values [100,200,400,500,600]
-    const ArrowColumnarCachedBatch* batch0 = nullptr;
+    const ColumnarBatchBody* batch0 = nullptr;
     for (const auto& b : batches[0]) {
         if (b.rowCount > 0) { batch0 = &b; break; }
     }
@@ -428,7 +443,7 @@ TEST(ArrowColumnarComplex, MultiBatchArrayMultiPartitionIsolation) {
     EXPECT_EQ(vals0[4], 600);
 
     // pid=1 should have 1 row, offsets [0, 1], child values [300]
-    const ArrowColumnarCachedBatch* batch1 = nullptr;
+    const ColumnarBatchBody* batch1 = nullptr;
     for (const auto& b : batches[1]) {
         if (b.rowCount > 0) { batch1 = &b; break; }
     }

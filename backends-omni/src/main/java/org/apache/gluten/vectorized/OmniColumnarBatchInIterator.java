@@ -39,11 +39,29 @@ public class OmniColumnarBatchInIterator extends ColumnarBatchInIterator{
   public long next() {
     // Get ColumnarBatch and transfer to VecBatch, then pass to native.
     final ColumnarBatch next = delegated.next();
-    final nova.hetu.omniruntime.vector.VecBatch batch = VectorTransferUtils.nativeColumnarBatch2VecBatch(next);
+    if (next instanceof OmniSharedColumnarBatch) {
+      final long address = ((OmniSharedColumnarBatch) next).takeNativeBatch();
+      try {
+        if (org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.enabled()) {
+          org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.checkBatch(
+              address, "jni/input/" + System.identityHashCode(this));
+        }
+        return address; // ownership transfers to native
+      } catch (RuntimeException | Error error) {
+        try {
+          nova.hetu.omniruntime.utils.VectorBatchSerDeUtil.freeNativeView(address);
+        } catch (RuntimeException | Error cleanup) {
+          error.addSuppressed(cleanup);
+        }
+        throw error;
+      }
+    }
+    final nova.hetu.omniruntime.vector.VecBatch batch =
+        VectorTransferUtils.nativeColumnarBatch2VecBatch(next);
     try {
       if (org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.enabled()) {
-        org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.checkBatch(batch.getNativeVectorBatch(),
-            "jni/input/" + System.identityHashCode(this));
+        org.apache.gluten.backendsapi.omni.StringViewAudit$.MODULE$.checkBatch(
+            batch.getNativeVectorBatch(), "jni/input/" + System.identityHashCode(this));
       }
       return batch.getNativeVectorBatch(); // ownership transfers to native
     } catch (RuntimeException error) {

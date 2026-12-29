@@ -21,6 +21,8 @@
 #include "utils.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -41,6 +43,7 @@
 #include "memory/omni_task_memory_pool.h"
 #include "operator/reclaim_context.h"
 #include "util/omni_exception.h"
+#include "util/telemetry.h"
 
 namespace {
 // Growable in-memory sink for ArrowOutputStream: the compressed partition
@@ -72,22 +75,206 @@ namespace {
 // First capacity, in rows, of a growable partition buffer.
 constexpr int32_t kInitialGrowableBufferRows = 64;
 
-bool IsEnvironmentSwitchEnabled(const char *name)
+class ScopedTempFileCleanup {
+public:
+    explicit ScopedTempFileCleanup(std::string dataFilePath) : path_(std::move(dataFilePath)) {}
+    ScopedTempFileCleanup(const ScopedTempFileCleanup &) = delete;
+    ScopedTempFileCleanup &operator=(const ScopedTempFileCleanup &) = delete;
+    ~ScopedTempFileCleanup()
+    {
+        if (active_ && !path_.empty()) {
+            std::remove(path_.c_str());
+        }
+    }
+    void Release() noexcept { active_ = false; }
+
+private:
+    std::string path_;
+    bool active_{true};
+};
+
+// Remove `<prefix>.data` without throwing or heap-allocating on normal path lengths.
+// Returns true if unlinked or already absent (ENOENT).
+bool UnlinkSpillDataFile(const std::string &prefix, bool logError) noexcept
 {
-    const char *value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
+    if (prefix.empty()) {
+        return true;
+    }
+    constexpr const char kSuffix[] = ".data";
+    constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+    char stackBuf[4096];
+    const char *pathPtr = nullptr;
+    std::string heapBuf;
+    if (prefix.size() + kSuffixLen < sizeof(stackBuf)) {
+        std::memcpy(stackBuf, prefix.data(), prefix.size());
+        std::memcpy(stackBuf + prefix.size(), kSuffix, kSuffixLen + 1);
+        pathPtr = stackBuf;
+    } else {
+        try {
+            heapBuf.reserve(prefix.size() + kSuffixLen);
+            heapBuf.append(prefix);
+            heapBuf.append(kSuffix, kSuffixLen);
+            pathPtr = heapBuf.c_str();
+        } catch (...) {
+            return false;
+        }
+    }
+    if (::unlink(pathPtr) == 0 || errno == ENOENT) {
+        return true;
+    }
+    if (logError) {
+        try {
+            LogsError("DeleteSpilledTmpFile failed: path=%s errno=%d", pathPtr, errno);
+        } catch (...) {
+        }
+    }
+    return false;
 }
 
-bool IsOperatorVerboseEnabled()
+int32_t FixedElementByteSize(DataTypeId typeId)
 {
-    static const bool enabled = IsEnvironmentSwitchEnabled("OMNI_OPERATOR_VERBOSE");
-    return enabled;
+    switch (typeId) {
+        case OMNI_BYTE:
+        case OMNI_BOOLEAN:    return 1;
+        case OMNI_SHORT:      return 2;
+        case OMNI_INT:
+        case OMNI_DATE32:
+        case OMNI_FLOAT:      return 4;
+        case OMNI_LONG:
+        case OMNI_DOUBLE:
+        case OMNI_TIMESTAMP:
+        case OMNI_DATE64:
+        case OMNI_DECIMAL64:  return 8;
+        case OMNI_DECIMAL128: return 16;
+        default:              return 0;
+    }
 }
 
-bool IsReclaimSuccessTelemetryEnabled()
+std::shared_ptr<arrow::Buffer> AllocateZeroedArrowBuffer(
+    int64_t bytes, arrow::MemoryPool *pool, const char *ctx)
 {
-    return IsEnvironmentSwitchEnabled("OMNI_RECLAIM_VERBOSE") ||
-        IsEnvironmentSwitchEnabled("OMNI_RECLAIM_VERBOSE_SUCCESS");
+    auto r = arrow::AllocateBuffer(bytes, pool);
+    if (!r.ok()) {
+        throw std::runtime_error(std::string(ctx) + " alloc failed: " + r.status().ToString());
+    }
+    auto buf = std::move(*r);
+    if (bytes > 0) {
+        std::memset(buf->mutable_data(), 0, static_cast<size_t>(bytes));
+    }
+    return buf;
+}
+
+std::shared_ptr<arrow::ResizableBuffer> AllocateResizableArrowBuffer(
+    int64_t bytes, arrow::MemoryPool *pool, const char *ctx)
+{
+    auto r = arrow::AllocateResizableBuffer(bytes, pool);
+    if (!r.ok()) {
+        throw std::runtime_error(std::string(ctx) + " alloc failed: " + r.status().ToString());
+    }
+    return std::move(*r);
+}
+
+void ResizeArrowBufferOrThrow(
+    arrow::ResizableBuffer &buf, int64_t byteLen, bool shrinkToFit, const char *ctx)
+{
+    auto st = buf.Resize(byteLen, shrinkToFit);
+    if (!st.ok()) {
+        throw std::runtime_error(std::string(ctx) + " Resize failed: " + st.ToString());
+    }
+}
+
+bool EnsureResizableBufferCapacity(
+    std::shared_ptr<arrow::ResizableBuffer> &buf,
+    int64_t needBytes,
+    int64_t minInitCap,
+    arrow::MemoryPool *pool,
+    const char *ctx)
+{
+    if (!buf || buf->capacity() == 0) {
+        buf = AllocateResizableArrowBuffer(std::max<int64_t>(needBytes, minInitCap), pool, ctx);
+        buf->Resize(std::max<int64_t>(needBytes, 0));
+        return true;
+    }
+    if (buf->capacity() >= needBytes) {
+        if (buf->size() < needBytes) {
+            buf->Resize(needBytes);
+        }
+        return false;
+    }
+    int64_t newCap = buf->capacity();
+    while (newCap < needBytes) {
+        newCap *= 2;
+    }
+    auto st = buf->Reserve(newCap);
+    if (!st.ok()) {
+        throw std::runtime_error(std::string(ctx) + " Reserve failed: " + st.ToString());
+    }
+    buf->Resize(needBytes);
+    return false;
+}
+
+void CloseArrowOutputStream(ArrowOutputStream &out, const char *ctx, int32_t pid = -1)
+{
+    auto st = out.Close();
+    if (!st.ok()) {
+        if (pid >= 0) {
+            LogsError("%s Close failed: pid=%d msg=%s", ctx, pid, st.ToString().c_str());
+        } else {
+            LogsError("%s Close failed: msg=%s", ctx, st.ToString().c_str());
+        }
+        throw std::runtime_error(std::string(ctx) + " close failed: " + st.ToString());
+    }
+}
+
+void AppendEmptyComplexBuffers(
+    const DataTypePtr &dataType,
+    int32_t numRows,
+    arrow::MemoryPool *pool,
+    std::vector<std::shared_ptr<arrow::Buffer>> &out)
+{
+    if (dataType == nullptr) {
+        return;
+    }
+    out.push_back(nullptr); // validity = all-valid sentinel
+    const auto typeId = dataType->GetId();
+    if (const int32_t fixedWidth = FixedElementByteSize(typeId); fixedWidth > 0) {
+        out.push_back(AllocateZeroedArrowBuffer(
+            static_cast<int64_t>(numRows) * fixedWidth, pool, "AppendEmptyComplexBuffers values"));
+        return;
+    }
+    const int64_t offsetsBytes = (static_cast<int64_t>(numRows) + 1) * static_cast<int64_t>(sizeof(int32_t));
+    switch (typeId) {
+        case OMNI_VARCHAR:
+        case OMNI_STRING_VIEW:
+        case OMNI_CHAR:
+        case OMNI_VARBINARY:
+            out.push_back(AllocateZeroedArrowBuffer(offsetsBytes, pool, "AppendEmptyComplexBuffers varlen offsets"));
+            out.push_back(AllocateZeroedArrowBuffer(0, pool, "AppendEmptyComplexBuffers varlen values"));
+            break;
+        case OMNI_ARRAY: {
+            out.push_back(AllocateZeroedArrowBuffer(offsetsBytes, pool, "AppendEmptyComplexBuffers offsets"));
+            auto arrayType = std::dynamic_pointer_cast<ArrayType>(dataType);
+            AppendEmptyComplexBuffers(arrayType->ElementType(), 0, pool, out);
+            break;
+        }
+        case OMNI_MAP: {
+            out.push_back(AllocateZeroedArrowBuffer(offsetsBytes, pool, "AppendEmptyComplexBuffers offsets"));
+            auto mapType = std::dynamic_pointer_cast<MapType>(dataType);
+            AppendEmptyComplexBuffers(mapType->Key(), 0, pool, out);
+            AppendEmptyComplexBuffers(mapType->Value(), 0, pool, out);
+            break;
+        }
+        case OMNI_ROW: {
+            auto rowType = std::dynamic_pointer_cast<RowType>(dataType);
+            for (uint32_t c = 0; c < rowType->size(); ++c) {
+                AppendEmptyComplexBuffers(rowType->childAt(c), numRows, pool, out);
+            }
+            break;
+        }
+        default:
+            throw std::runtime_error("AppendEmptyComplexBuffers: unsupported typeId " +
+                                     std::to_string(typeId));
+    }
 }
 } // namespace
 
@@ -977,29 +1164,28 @@ void Splitter::SplitBinaryVector(BaseVector *varcharVector, int col_schema) {
 // ================================================================================================
 // Task 11: Arrow 化复杂类型序列化 —— 将 Omni null bytes 转为 Arrow validity bitmap（取反）
 // ================================================================================================
-std::shared_ptr<arrow::Buffer> Splitter::OmniNullsToArrowBitmap(const uint8_t* nullBytes, int32_t numRows)
+std::shared_ptr<arrow::Buffer> Splitter::OmniNullsToArrowBitmap(
+    const uint8_t* nullBytes, int32_t numRows, arrow::MemoryPool *pool)
 {
-    // 检查是否有 null
     bool hasNull = false;
     for (int32_t i = 0; i < numRows; ++i) {
         if (nullBytes[i] != 0) { hasNull = true; break; }
     }
     if (!hasNull) return nullptr;  // 全有效 → nullptr 哨兵
 
-    int32_t byteCount = (numRows + 7) / 8;
-    auto vr = arrow::AllocateResizableBuffer(byteCount, arrow_pool_.get());
-    if (!vr.ok()) {
-        throw std::runtime_error("OmniNullsToArrowBitmap alloc failed: " + vr.status().ToString());
-    }
-    auto buf = std::move(*vr);
-    memset(buf->mutable_data(), 0, byteCount);
+    const int32_t byteCount = (numRows + 7) / 8;
+    auto buf = AllocateResizableArrowBuffer(
+        byteCount, pool != nullptr ? pool : arrow_pool_.get(), "OmniNullsToArrowBitmap");
+    uint8_t* bitmap = buf->mutable_data();
+    std::memset(bitmap, 0, static_cast<size_t>(byteCount));
 
     // 取反：Omni byte!=0 = null → Arrow bit=1 = valid
     for (int32_t i = 0; i < numRows; ++i) {
         if (nullBytes[i] == 0) {
-            buf->mutable_data()[i / 8] |= (1u << (i % 8));
+            bitmap[i / 8] |= (1u << (i % 8));
         }
     }
+    buf->Resize(byteCount);
     return buf;
 }
 
@@ -1007,7 +1193,7 @@ std::shared_ptr<arrow::Buffer> Splitter::OmniNullsToArrowBitmap(const uint8_t* n
 // 方案 C: ComplexColumnAccumulator 方法实现
 // ================================================================================================
 
-void ComplexColumnAccumulator::Init(const DataTypePtr& dataType, int32_t bufferSize, OmniMemoryPoolAdapter* arrowPool)
+void ComplexColumnAccumulator::Init(const DataTypePtr& dataType, int32_t bufferSize, arrow::MemoryPool* arrowPool)
 {
     pool = arrowPool;
     rowCapacity = bufferSize;
@@ -1018,63 +1204,40 @@ void ComplexColumnAccumulator::Init(const DataTypePtr& dataType, int32_t bufferS
     }
 
     auto typeId = dataType->GetId();
-    switch (typeId) {
-        case OMNI_BYTE:
-        case OMNI_BOOLEAN:   kind = Kind::FIXED; fixedElemSize = 1; break;
-        case OMNI_SHORT:     kind = Kind::FIXED; fixedElemSize = 2; break;
-        case OMNI_INT:
-        case OMNI_DATE32:
-        case OMNI_FLOAT:     kind = Kind::FIXED; fixedElemSize = 4; break;
-        case OMNI_LONG:
-        case OMNI_DOUBLE:
-        case OMNI_TIMESTAMP:
-        case OMNI_DATE64:
-        case OMNI_DECIMAL64: kind = Kind::FIXED; fixedElemSize = 8; break;
-        case OMNI_DECIMAL128: kind = Kind::FIXED; fixedElemSize = 16; break;
-        case OMNI_VARCHAR:
-        case OMNI_STRING_VIEW:
-        case OMNI_CHAR:
-        case OMNI_VARBINARY: kind = Kind::VARLEN; break;
-        case OMNI_ARRAY:     kind = Kind::LIST; break;
-        case OMNI_MAP:       kind = Kind::MAP; break;
-        case OMNI_ROW:       kind = Kind::STRUCT; break;
-        default:
-            throw std::runtime_error("ComplexColumnAccumulator::Init: unsupported typeId " + std::to_string(typeId));
+    if (const int32_t fixedWidth = FixedElementByteSize(typeId); fixedWidth > 0) {
+        kind = Kind::FIXED;
+        fixedElemSize = fixedWidth;
+    } else {
+        switch (typeId) {
+            case OMNI_VARCHAR:
+            case OMNI_STRING_VIEW:
+            case OMNI_CHAR:
+            case OMNI_VARBINARY: kind = Kind::VARLEN; break;
+            case OMNI_ARRAY:     kind = Kind::LIST; break;
+            case OMNI_MAP:       kind = Kind::MAP; break;
+            case OMNI_ROW:       kind = Kind::STRUCT; break;
+            default:
+                throw std::runtime_error("ComplexColumnAccumulator::Init: unsupported typeId " +
+                                         std::to_string(typeId));
+        }
     }
 
     // Allocate offsets for LIST/MAP/VARLEN (they have offsets)
     if (kind == Kind::LIST || kind == Kind::MAP || kind == Kind::VARLEN) {
-        int64_t offsetsSize = static_cast<int64_t>(bufferSize + 1) * sizeof(int32_t);
-        auto r = arrow::AllocateResizableBuffer(offsetsSize, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("ComplexColumnAccumulator::Init offsets alloc failed: " + r.status().ToString());
-        }
-        offsets = std::move(*r);
+        const int64_t offsetsSize = (static_cast<int64_t>(bufferSize) + 1) * static_cast<int64_t>(sizeof(int32_t));
+        offsets = AllocateResizableArrowBuffer(offsetsSize, pool, "ComplexColumnAccumulator::Init offsets");
         offsets->Resize(offsetsSize);
-        // Write initial offsets[0] = 0
-        int32_t* p = reinterpret_cast<int32_t*>(offsets->mutable_data());
-        p[0] = 0;
+        reinterpret_cast<int32_t*>(offsets->mutable_data())[0] = 0;
     }
 
-    // Allocate values for FIXED (pre-allocate conservative size)
+    // Allocate values for FIXED/VARLEN leaves
     if (kind == Kind::FIXED) {
-        int64_t valuesSize = static_cast<int64_t>(bufferSize) * fixedElemSize;
-        auto r = arrow::AllocateResizableBuffer(valuesSize, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("ComplexColumnAccumulator::Init values alloc failed: " + r.status().ToString());
-        }
-        values = std::move(*r);
+        const int64_t valuesSize = static_cast<int64_t>(bufferSize) * fixedElemSize;
+        values = AllocateResizableArrowBuffer(valuesSize, pool, "ComplexColumnAccumulator::Init values");
         values->Resize(valuesSize);
-    }
-
-    // Allocate values for VARLEN (start small, grow on demand)
-    if (kind == Kind::VARLEN) {
-        int64_t initialValuesSize = 256;  // small initial, grow as needed
-        auto r = arrow::AllocateResizableBuffer(initialValuesSize, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("ComplexColumnAccumulator::Init varlen values alloc failed: " + r.status().ToString());
-        }
-        values = std::move(*r);
+    } else if (kind == Kind::VARLEN) {
+        constexpr int64_t initialValuesSize = 256;
+        values = AllocateResizableArrowBuffer(initialValuesSize, pool, "ComplexColumnAccumulator::Init varlen values");
         values->Resize(initialValuesSize);
     }
 
@@ -1101,87 +1264,22 @@ void ComplexColumnAccumulator::Init(const DataTypePtr& dataType, int32_t bufferS
 void ComplexColumnAccumulator::EnsureOffsetsCapacity(int64_t needEntries)
 {
     if (!offsets) return;
-    int64_t needBytes = needEntries * sizeof(int32_t);
-    if (offsets->capacity() == 0) {
-        int64_t initSize = needBytes > 0 ? needBytes : 4;
-        auto r = arrow::AllocateResizableBuffer(initSize, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("EnsureOffsetsCapacity alloc failed: " + r.status().ToString());
-        }
-        offsets = std::move(*r);
-        offsets->Resize(needBytes);
-        int32_t* p = reinterpret_cast<int32_t*>(offsets->mutable_data());
-        p[0] = 0;
-        return;
+    const int64_t needBytes = needEntries * static_cast<int64_t>(sizeof(int32_t));
+    if (EnsureResizableBufferCapacity(offsets, needBytes, 4, pool, "EnsureOffsetsCapacity")) {
+        reinterpret_cast<int32_t*>(offsets->mutable_data())[0] = 0;
     }
-    if (offsets->capacity() >= needBytes) {
-        if (offsets->size() < needBytes) offsets->Resize(needBytes);
-        return;
-    }
-    int64_t newCap = offsets->capacity();
-    if (newCap == 0) newCap = needBytes;
-    while (newCap < needBytes) newCap *= 2;
-    auto st = offsets->Reserve(newCap);
-    if (!st.ok()) {
-        throw std::runtime_error("EnsureOffsetsCapacity Reserve failed: " + st.ToString());
-    }
-    offsets->Resize(needBytes);
 }
 
 void ComplexColumnAccumulator::EnsureValidityCapacity(int64_t needBits)
 {
-    int64_t needBytes = (needBits + 7) / 8;
-    if (!validity || validity->capacity() == 0) {
-        int64_t cap = (rowCapacity + 7) / 8;
-        if (cap < needBytes) cap = needBytes;
-        if (cap < 1) cap = 1;
-        auto r = arrow::AllocateResizableBuffer(cap, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("EnsureValidityCapacity alloc failed: " + r.status().ToString());
-        }
-        validity = std::move(*r);
-        validity->Resize(needBytes);
-        return;
-    }
-    if (validity->capacity() >= needBytes) {
-        if (validity->size() < needBytes) validity->Resize(needBytes);
-        return;
-    }
-    int64_t newCap = validity->capacity();
-    if (newCap == 0) newCap = needBytes;
-    while (newCap < needBytes) newCap *= 2;
-    auto st = validity->Reserve(newCap);
-    if (!st.ok()) {
-        throw std::runtime_error("EnsureValidityCapacity Reserve failed: " + st.ToString());
-    }
-    validity->Resize(needBytes);
+    const int64_t needBytes = (needBits + 7) / 8;
+    const int64_t minCap = std::max<int64_t>((rowCapacity + 7) / 8, 1);
+    EnsureResizableBufferCapacity(validity, needBytes, minCap, pool, "EnsureValidityCapacity");
 }
 
 void ComplexColumnAccumulator::EnsureValuesCapacity(int64_t needBytes)
 {
-    if (!values || values->capacity() == 0) {
-        int64_t initSize = needBytes > 0 ? needBytes : 1;
-        if (initSize < 256) initSize = 256;
-        auto r = arrow::AllocateResizableBuffer(initSize, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("EnsureValuesCapacity alloc failed: " + r.status().ToString());
-        }
-        values = std::move(*r);
-        values->Resize(needBytes > 0 ? needBytes : 0);
-        return;
-    }
-    if (values->capacity() >= needBytes) {
-        if (values->size() < needBytes) values->Resize(needBytes);
-        return;
-    }
-    int64_t newCap = values->capacity();
-    if (newCap == 0) newCap = needBytes;
-    while (newCap < needBytes) newCap *= 2;
-    auto st = values->Reserve(newCap);
-    if (!st.ok()) {
-        throw std::runtime_error("EnsureValuesCapacity Reserve failed: " + st.ToString());
-    }
-    values->Resize(needBytes);
+    EnsureResizableBufferCapacity(values, needBytes, 256, pool, "EnsureValuesCapacity");
 }
 
 void ComplexColumnAccumulator::AppendValidBit(bool isValid)
@@ -1193,29 +1291,16 @@ void ComplexColumnAccumulator::AppendValidBit(bool isValid)
     // First null encountered: lazy-allocate validity and backfill all previous bits as 1 (valid)
     if (validity == nullptr) {
         // Backfill must cover ALL previous rows (0..rowCursor-1), not just rowCapacity rows.
-        // rowCursor can exceed rowCapacity when partition_buffer_size > buffer_size
-        // (DoSplit sets new_size = max(partition_id_cnt_cur, buffer_size)).
-        // If we only backfill rowCapacity bytes, rows beyond that have uninitialized garbage bits.
-        int64_t needBackfillBytes = (rowCursor + 7) / 8;
-        if (needBackfillBytes < 1) needBackfillBytes = 1;
-        // Allocate with enough capacity for rowCursor bits + room for growth
-        int64_t allocCap = needBackfillBytes;
-        if (allocCap < (int64_t)((rowCapacity + 7) / 8)) allocCap = (rowCapacity + 7) / 8;
-        if (allocCap < 1) allocCap = 1;
-        auto r = arrow::AllocateResizableBuffer(allocCap, pool);
-        if (!r.ok()) {
-            throw std::runtime_error("AppendValidBit alloc failed: " + r.status().ToString());
-        }
-        validity = std::move(*r);
-        // Backfill ALL previous rows as valid (bit=1) — covers 0..rowCursor-1
-        memset(validity->mutable_data(), 0xFF, needBackfillBytes);
-        // Set logical size (avoid Resize(0))
+        const int64_t needBackfillBytes = std::max<int64_t>((rowCursor + 7) / 8, 1);
+        const int64_t allocCap = std::max<int64_t>(needBackfillBytes, (rowCapacity + 7) / 8);
+        validity = AllocateResizableArrowBuffer(allocCap, pool, "AppendValidBit");
+        std::memset(validity->mutable_data(), 0xFF, static_cast<size_t>(needBackfillBytes));
         validity->Resize(needBackfillBytes);
     }
-    int64_t bit = rowCursor;
+    const int64_t bit = rowCursor;
     EnsureValidityCapacity(bit + 1);
-    int64_t byteIdx = bit / 8;
-    int32_t bitIdx = static_cast<int32_t>(bit % 8);
+    const int64_t byteIdx = bit / 8;
+    const int32_t bitIdx = static_cast<int32_t>(bit % 8);
     if (isValid) {
         validity->mutable_data()[byteIdx] |= (1u << bitIdx);
     } else {
@@ -1223,98 +1308,68 @@ void ComplexColumnAccumulator::AppendValidBit(bool isValid)
     }
 }
 
-void ComplexColumnAccumulator::CollectBuffers(std::vector<std::shared_ptr<arrow::Buffer>>& out)
+void ComplexColumnAccumulator::CollectBuffers(
+    std::vector<std::shared_ptr<arrow::Buffer>>& out,
+    arrow::MemoryPool* allocPool,
+    bool shrinkToFit)
 {
+    arrow::MemoryPool* targetPool = allocPool != nullptr ? allocPool : pool;
     if (rowCursor == 0) {
         // No data written for this accumulator node. Delegate to CollectEmptyBuffers
-        // which allocates real (non-null) 0-byte / all-zero buffers. The read side
-        // (DeserializeArrowBufferToOmniVector) rejects nullptr for offsets/values,
-        // so we must NOT push nullptr placeholders here.
-        CollectEmptyBuffers(out, 0);
+        // which allocates real (non-null) 0-byte / all-zero buffers.
+        CollectEmptyBuffers(out, 0, targetPool);
         return;
     }
 
-    // validity
     if (validity) {
-        int64_t byteLen = (rowCursor + 7) / 8;
-        validity->Resize(byteLen);
+        ResizeArrowBufferOrThrow(*validity, (rowCursor + 7) / 8, shrinkToFit, "CollectBuffers validity");
         out.push_back(validity);
     } else {
         out.push_back(nullptr);  // all-valid sentinel
     }
 
-    // offsets (LIST/MAP/VARLEN have offsets)
     if (offsets) {
-        int64_t byteLen = (rowCursor + 1) * sizeof(int32_t);
-        offsets->Resize(byteLen);
+        ResizeArrowBufferOrThrow(*offsets, (rowCursor + 1) * static_cast<int64_t>(sizeof(int32_t)),
+                                 shrinkToFit, "CollectBuffers offsets");
         out.push_back(offsets);
     }
 
-    // values (FIXED/VARLEN leaves have values)
     if (values) {
-        int64_t byteLen;
-        if (kind == Kind::FIXED) {
-            byteLen = rowCursor * fixedElemSize;
-        } else {
-            byteLen = valueBytesCursor;
-        }
-        values->Resize(byteLen);
+        const int64_t byteLen = kind == Kind::FIXED ? rowCursor * fixedElemSize : valueBytesCursor;
+        ResizeArrowBufferOrThrow(*values, byteLen, shrinkToFit, "CollectBuffers values");
         out.push_back(values);
     }
 
-    // Recurse children
     for (auto& child : children) {
-        child->CollectBuffers(out);
+        child->CollectBuffers(out, targetPool, shrinkToFit);
     }
 }
 
-void ComplexColumnAccumulator::CollectEmptyBuffers(std::vector<std::shared_ptr<arrow::Buffer>>& out, int32_t numRows)
+void ComplexColumnAccumulator::CollectEmptyBuffers(
+    std::vector<std::shared_ptr<arrow::Buffer>>& out,
+    int32_t numRows,
+    arrow::MemoryPool* allocPool)
 {
+    arrow::MemoryPool* targetPool = allocPool != nullptr ? allocPool : pool;
     // Emit empty-but-valid placeholders for a column with no accumulated data
     out.push_back(nullptr);  // validity = all-valid sentinel
 
+    const int64_t offsetsLen = (static_cast<int64_t>(numRows) + 1) * static_cast<int64_t>(sizeof(int32_t));
     if (kind == Kind::LIST || kind == Kind::MAP) {
-        // offsets: (numRows+1) * 4 bytes, all zeros
-        int32_t offsetsLen = (numRows + 1) * static_cast<int32_t>(sizeof(int32_t));
-        auto offsetsR = arrow::AllocateBuffer(offsetsLen, pool);
-        if (!offsetsR.ok()) {
-            throw std::runtime_error("CollectEmptyBuffers offsets alloc failed: " + offsetsR.status().ToString());
-        }
-        auto emptyOffsetsBuf = std::move(*offsetsR);
-        std::memset(emptyOffsetsBuf->mutable_data(), 0, static_cast<size_t>(offsetsLen));
-        out.push_back(std::move(emptyOffsetsBuf));
-
-        // Recurse children with 0 child rows
+        out.push_back(AllocateZeroedArrowBuffer(offsetsLen, targetPool, "CollectEmptyBuffers offsets"));
         for (auto& child : children) {
-            child->CollectEmptyBuffers(out, 0);
+            child->CollectEmptyBuffers(out, 0, targetPool);
         }
     } else if (kind == Kind::STRUCT) {
         for (auto& child : children) {
-            child->CollectEmptyBuffers(out, numRows);
+            child->CollectEmptyBuffers(out, numRows, targetPool);
         }
     } else if (kind == Kind::FIXED) {
-        // values: empty
-        auto valuesR = arrow::AllocateBuffer(0, pool);
-        if (!valuesR.ok()) {
-            throw std::runtime_error("CollectEmptyBuffers values alloc failed: " + valuesR.status().ToString());
-        }
-        out.push_back(std::move(*valuesR));
+        out.push_back(AllocateZeroedArrowBuffer(
+            static_cast<int64_t>(numRows) * fixedElemSize, targetPool, "CollectEmptyBuffers values"));
     } else if (kind == Kind::VARLEN) {
-        // offsets: (numRows+1) * 4 bytes, all zeros
-        int32_t offsetsLen = (numRows + 1) * static_cast<int32_t>(sizeof(int32_t));
-        auto offsetsR = arrow::AllocateBuffer(offsetsLen, pool);
-        if (!offsetsR.ok()) {
-            throw std::runtime_error("CollectEmptyBuffers varlen offsets alloc failed: " + offsetsR.status().ToString());
-        }
-        auto emptyOffsetsBuf = std::move(*offsetsR);
-        std::memset(emptyOffsetsBuf->mutable_data(), 0, static_cast<size_t>(offsetsLen));
-        out.push_back(std::move(emptyOffsetsBuf));
-        // values: empty
-        auto valuesR = arrow::AllocateBuffer(0, pool);
-        if (!valuesR.ok()) {
-            throw std::runtime_error("CollectEmptyBuffers varlen values alloc failed: " + valuesR.status().ToString());
-        }
-        out.push_back(std::move(*valuesR));
+        out.push_back(AllocateZeroedArrowBuffer(offsetsLen, targetPool, "CollectEmptyBuffers varlen offsets"));
+        out.push_back(AllocateZeroedArrowBuffer(0, targetPool, "CollectEmptyBuffers varlen values"));
     }
 }
 
@@ -1927,7 +1982,11 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                         }
 
                         if (actualValuesSize < totalValuesSize) {
-                            valuesBuf->Resize(actualValuesSize);
+                            auto resizeSt = valuesBuf->Resize(actualValuesSize, /*shrink_to_fit=*/bufferPool == nullptr);
+                            if (!resizeSt.ok()) {
+                                throw std::runtime_error(
+                                    "CacheVectorBatch Arrow varchar values Resize failed: " + resizeSt.ToString());
+                            }
                         }
 
                         // Arrow 变长列 buffer 顺序：[validity][offsets][values]
@@ -1935,29 +1994,14 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                         arrow_batch.buffers.push_back(std::move(offsetsBuf));
                         arrow_batch.buffers.push_back(std::move(valuesBuf));
                     } else {
-                        // 该列无变长数据：构造全空串的有效 buffer。
-                        // 读侧要求变长列 offsets/values 非空（Arrow 约定），
-                        // offsets = (num_rows+1)×4 全 0 表示所有字符串长度为 0（空串），
-                        // values = 长度 0 的空 buffer。
-                        // validity = nullptr 哨兵表示全有效（空串 = 有效值）。
-                        arrow_batch.buffers.push_back(nullptr);  // validity 全有效
-
-                        int32_t offsetsLen = (num_rows + 1) * static_cast<int32_t>(sizeof(int32_t));
-                        auto offsetsR = arrow::AllocateBuffer(offsetsLen, pool);
-                        if (!offsetsR.ok()) {
-                            throw std::runtime_error("CacheVectorBatch empty offsets alloc failed: "
-                                                     + offsetsR.status().ToString());
-                        }
-                        auto emptyOffsetsBuf = std::move(*offsetsR);
-                        std::memset(emptyOffsetsBuf->mutable_data(), 0, static_cast<size_t>(offsetsLen));
-                        arrow_batch.buffers.push_back(std::move(emptyOffsetsBuf));  // offsets 全 0
-
-                        auto valuesR = arrow::AllocateBuffer(0, pool);
-                        if (!valuesR.ok()) {
-                            throw std::runtime_error("CacheVectorBatch empty values alloc failed: "
-                                                     + valuesR.status().ToString());
-                        }
-                        arrow_batch.buffers.push_back(std::move(*valuesR));  // values 空
+                        // 该列无变长数据：构造全空串的有效 buffer（validity=nullptr 全有效哨兵）。
+                        const int64_t offsetsLen =
+                            (static_cast<int64_t>(num_rows) + 1) * static_cast<int64_t>(sizeof(int32_t));
+                        arrow_batch.buffers.push_back(nullptr);
+                        arrow_batch.buffers.push_back(
+                            AllocateZeroedArrowBuffer(offsetsLen, pool, "CacheVectorBatch empty offsets"));
+                        arrow_batch.buffers.push_back(
+                            AllocateZeroedArrowBuffer(0, pool, "CacheVectorBatch empty values"));
                     }
                     break;
                 }
@@ -1965,40 +2009,26 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                 case SHUFFLE_MAP:
                 case SHUFFLE_ROW:
                 case SHUFFLE_NULL: {
-                    // Task 11: 复杂类型——从 Arrow 缓冲累积列表合并后推入缓存批
-                    int complexColIdx = -1;
-                    for (uint k = 0; k < complex_type_array_idx_.size(); ++k) {
-                        int expectedVbIdx = singlePartitionFlag ? i : (i + 1);
-                        if (static_cast<int>(complex_type_array_idx_[k]) == expectedVbIdx) {
-                            complexColIdx = static_cast<int>(k);
-                            break;
-                        }
-                    }
+                    const int32_t complexColIdx = FindComplexColIndex(i);
                     if (complexColIdx >= 0) {
                         auto& acc = partition_complex_accumulators_[partition_id][complexColIdx];
                         LogsInfo("CacheVectorBatch complex: pid=%d col=%d accExist=%d rowCursor=%lld num_rows=%d",
                                  partition_id, complexColIdx, acc ? 1 : 0,
                                  acc ? (long long)acc->rowCursor : -1, num_rows);
                         if (acc && acc->rowCursor > 0) {
-                            // 方案 C: 直接从 accumulator 取出 buffer（零拷贝引用）
                             size_t bufCountBefore = arrow_batch.buffers.size();
-                            acc->CollectBuffers(arrow_batch.buffers);
+                            acc->CollectBuffers(arrow_batch.buffers, pool, /*shrinkToFit=*/bufferPool == nullptr);
                             LogsInfo("CacheVectorBatch complex: CollectBuffers pushed %zu buffers (before=%zu after=%zu)",
                                      arrow_batch.buffers.size() - bufCountBefore, bufCountBefore, arrow_batch.buffers.size());
                         } else if (acc) {
-                            // 该列本批无数据（rowCursor==0）：构造空 buffer 占位
-                            acc->CollectEmptyBuffers(arrow_batch.buffers, num_rows);
+                            acc->CollectEmptyBuffers(arrow_batch.buffers, num_rows, pool);
                         } else {
-                            // acc 未初始化（该列从未收到数据）。
-                            // 按 dataType 临时创建一个 accumulator 来调用 CollectEmptyBuffers，
-                            // 确保递归产出正确数量的 buffer（与 NumBuffers 一致），
-                            // 而非硬编码 3 个 buffer（对嵌套类型数量不足，会导致读侧 buffer 错位）。
+                            // acc 未初始化（该列从未收到数据）：按类型直接递归产出空占位 buffer，
+                            // 避免临时 Init(buffer_size) 的无谓预分配。
                             int32_t col_idx_vb = complex_type_array_idx_[complexColIdx];
                             int32_t col_idx_schema = singlePartitionFlag ? col_idx_vb : (col_idx_vb - 1);
-                            DataTypePtr dt = inputDataTypes_[col_idx_schema];
-                            auto tmpAcc = std::make_unique<ComplexColumnAccumulator>();
-                            tmpAcc->Init(dt, options_.buffer_size, arrow_pool_.get());
-                            tmpAcc->CollectEmptyBuffers(arrow_batch.buffers, num_rows);
+                            AppendEmptyComplexBuffers(
+                                inputDataTypes_[col_idx_schema], num_rows, pool, arrow_batch.buffers);
                         }
                     }
                     break;
@@ -2006,64 +2036,25 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                 default: {
                     int32_t type_size = (1 << column_type_id_[i]);
 
-                    // --- validity: Omni 逐字节缓冲 → Arrow bitmap（写侧取反：Omni 置位=null → Arrow 置位=valid）---
+                    // --- validity: Omni 逐字节缓冲 → Arrow bitmap（写侧取反）---
                     auto& omni_validity = partition_fixed_width_buffers_[fixed_width_idx][partition_id][0];
                     std::shared_ptr<arrow::Buffer> arrow_validity = nullptr;
-
                     if (omni_validity != nullptr) {
-                        uint8_t* null_bytes = omni_validity->data_;
-                        // 检查是否有 null（全有效则 validity 置 nullptr 哨兵）
-                        bool has_null = false;
-                        for (int32_t r = 0; r < num_rows; ++r) {
-                            if (null_bytes[r] != 0) {
-                                has_null = true;
-                                break;
-                            }
-                        }
-
-                        if (has_null) {
-                            int32_t byte_count = (num_rows + 7) / 8;
-                            auto vr = arrow::AllocateResizableBuffer(byte_count, pool);
-                            if (!vr.ok()) {
-                                throw std::runtime_error(
-                                    "CacheVectorBatch Arrow validity alloc failed: " + vr.status().ToString());
-                            }
-                            auto bitmap_buf = std::move(*vr);
-                            uint8_t* bitmap = bitmap_buf->mutable_data();
-                            memset(bitmap, 0, byte_count);
-
-                            // 取反映射：Omni null_byte != 0 → Arrow bit = 0; null_byte == 0 → Arrow bit = 1
-                            for (int32_t row = 0; row < num_rows; ++row) {
-                                if (null_bytes[row] == 0) {  // Omni: not null → Arrow: valid
-                                    int32_t byte_idx = row / 8;
-                                    int32_t bit_idx = row % 8;
-                                    bitmap[byte_idx] |= (1u << bit_idx);
-                                }
-                            }
-                            bitmap_buf->Resize(byte_count);
-                            arrow_validity = std::move(bitmap_buf);
-                        }
-                        // else: 全有效 → arrow_validity 保持 nullptr (哨兵)
-
-                        omni_validity.reset();  // 释放 Omni validity buffer
+                        arrow_validity = OmniNullsToArrowBitmap(omni_validity->data_, num_rows, pool);
+                        omni_validity.reset();
                     }
-                    // else: 该列无 null → arrow_validity 保持 nullptr
-
                     arrow_batch.buffers.push_back(std::move(arrow_validity));
 
                     // --- values: 快照 Arrow ResizableBuffer（零拷贝引用，缓存批 = 写出帧）---
                     auto& arrow_values = partition_fixed_width_arrow_buffers_[fixed_width_idx][partition_id];
                     if (arrow_values) {
-                        int64_t actual_data_size = static_cast<int64_t>(num_rows) * type_size;
-                        // 无条件精确设置逻辑大小为实际数据大小。
-                        // AllocatePartitionBuffers 时 Resize(needed_size) 保留了完整容量，
-                        // 这里 Resize(actual_data_size) 确保 size() = 实际写入字节数，
-                        // 使 WriteColumnarBatch 用 b->size() 写出正确的字节数（不多写垃圾）。
-                        // actual_data_size <= capacity（由 CheckCapacityAndAllocate 保证）。
+                        const int64_t actual_data_size = static_cast<int64_t>(num_rows) * type_size;
                         // Shrinking to fit reallocates, which takes the smaller buffer before freeing
                         // the old one. A reclaim spill writes and releases this batch right away and
                         // has no headroom in the task pool, so it keeps the capacity.
-                        arrow_values->Resize(actual_data_size, /*shrink_to_fit=*/bufferPool == nullptr);
+                        ResizeArrowBufferOrThrow(
+                            *arrow_values, actual_data_size, /*shrinkToFit=*/bufferPool == nullptr,
+                            "CacheVectorBatch Arrow values");
                         arrow_batch.buffers.push_back(arrow_values);
                     } else {
                         arrow_batch.buffers.push_back(nullptr);
@@ -2075,7 +2066,6 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
             }
         }
 
-        size_t cachedBufferNum = arrow_batch.buffers.size();
         partition_arrow_batch_[partition_id].push_back(std::move(arrow_batch));
 
         // 缓存大小统计改用 arrow_pool_ 统一记账（含 values + validity bitmap）
@@ -2088,8 +2078,6 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                 switch (column_type_id_[i]) {
                     case SHUFFLE_BINARY:
                     case SHUFFLE_LARGE_BINARY: {
-                        // Arrow 路径已在上方将 VCBatchInfo 中的数据 gather 到 Arrow buffer。
-                        // 不再有其他路径需要访问这些条目。
                         // 必须清除，否则下次 CacheVectorBatch 会重复 gather 旧数据，
                         // 导致变长列数据与定宽列数据错位（分区数据量 > buffer_size 时触发）。
                         vc_partition_array_buffers_[partition_id][i].clear();
@@ -2099,20 +2087,12 @@ int Splitter::CacheVectorBatch(int32_t partition_id, bool reset_buffers, arrow::
                     case SHUFFLE_MAP:
                     case SHUFFLE_ROW:
                     case SHUFFLE_NULL: {
-                        // 方案 C: Reset accumulator（清游标，复用 buffer）
-                        int complexColIdx = -1;
-                        for (uint k = 0; k < complex_type_array_idx_.size(); ++k) {
-                            int expectedVbIdx = singlePartitionFlag ? i : (i + 1);
-                            if (static_cast<int>(complex_type_array_idx_[k]) == expectedVbIdx) {
-                                complexColIdx = static_cast<int>(k);
-                                break;
-                            }
-                        }
+                        const int32_t complexColIdx = FindComplexColIndex(i);
                         if (complexColIdx >= 0) {
                             auto& acc = partition_complex_accumulators_[partition_id][complexColIdx];
                             if (acc) {
                                 acc->Reset();
-                                acc.reset();  // release unique_ptr so lazy-init recreates it
+                                acc.reset();
                             }
                         }
                         break;
@@ -2184,21 +2164,6 @@ int Splitter::DoSplit(VectorBatch& vb) {
     // release the fixed width vector and release vectorBatch at the same time
     ReleaseVectorBatch(&vb);
     this->ResetInputVecBatch();
-
-    // spill
-    // process level: If the memory usage of the current executor exceeds the threshold, spill is triggered.
-    // The legacy process-global accounted-memory query no longer exists, so the
-    // executor-level trigger is effectively disabled; the task-level trigger
-    // below still fires from `cached_vectorbatch_size_`.
-    uint64_t usedMemorySize = 0;
-    if (usedMemorySize > options_.executor_spill_mem_threshold) {
-        if (rss_mode_) {
-            TIME_NANO_OR_RAISE(total_spill_time_, SpillToRss());
-        } else {
-            TIME_NANO_OR_RAISE(total_spill_time_, SpillToTmpFile());
-            isSpill = true;
-        }
-    }
 
     // task level: Arrow pool 统一记账（覆盖定宽+变长+复杂+行式全部 Arrow buffer）
     if (arrow_pool_->bytes_allocated() >= options_.task_spill_mem_threshold) {
@@ -2588,6 +2553,8 @@ int64_t Splitter::EstimateSplitReservation(VectorBatch& vb)
     }
 
     uint64_t fixedBufferGrowth = 0;
+    uint64_t cacheBatchGrowth = 0;
+    const bool hasFixedOrComplex = !fixed_width_array_idx_.empty() || !complex_type_array_idx_.empty();
     for (int32_t pid = 0; pid < num_partitions_; ++pid) {
         const uint64_t count = static_cast<uint64_t>(partition_id_cnt_cur_[pid]);
         if (count == 0) {
@@ -2603,6 +2570,53 @@ int64_t Splitter::EstimateSplitReservation(VectorBatch& vb)
         if (replacesValueBuffers) {
             fixedBufferGrowth = add(
                 fixedBufferGrowth, multiply(newCapacity, fixedValueWidth));
+            // When DoSplit cannot grow in place and already holds buffered rows,
+            // it calls CacheVectorBatch(pid, true) before AllocatePartitionBuffers.
+            // Account for the gathered binary buffers, validity bitmaps and any
+            // shrink-to-fit copy made inside DoSplit's NonReclaimableSection.
+            if (hasFixedOrComplex && partition_buffer_size_[pid] > 0 &&
+                !GrowsInPlace(pid, static_cast<int32_t>(count))) {
+                const uint64_t cachedRows = static_cast<uint64_t>(std::max(partition_buffer_idx_base_[pid], 0));
+                if (cachedRows > 0) {
+                    const auto align64 = [&](uint64_t bytes) {
+                        return bytes == 0 ? uint64_t{0} : add(bytes, 63) & ~uint64_t{63};
+                    };
+                    if (cachedRows < static_cast<uint64_t>(partition_buffer_size_[pid])) {
+                        cacheBatchGrowth = add(cacheBatchGrowth,
+                            add(multiply(cachedRows, fixedValueWidth),
+                                multiply(static_cast<uint64_t>(fixed_width_array_idx_.size()), 64)));
+                    }
+                    const uint64_t fixedBitmapBytes = align64((cachedRows + 7) / 8);
+                    for (size_t fixedColumn = 0; fixedColumn < fixed_width_array_idx_.size(); ++fixedColumn) {
+                        if (partition_fixed_width_buffers_[fixedColumn][pid][0] != nullptr) {
+                            cacheBatchGrowth = add(cacheBatchGrowth, fixedBitmapBytes);
+                        }
+                    }
+                    for (const int32_t column : binary_value_column_idx_) {
+                        const auto &vcBatches = vc_partition_array_buffers_[pid][column];
+                        if (!vcBatches.empty()) {
+                            uint64_t vcRows = 0;
+                            uint64_t totalValuesSize = 0;
+                            bool hasNull = false;
+                            for (const auto &vcb : vcBatches) {
+                                vcRows = add(vcRows, static_cast<uint64_t>(vcb.getVcList().size()));
+                                totalValuesSize = add(totalValuesSize, static_cast<uint64_t>(vcb.getVcbTotalLen()));
+                                hasNull = hasNull || vcb.hasNull();
+                            }
+                            const uint64_t gatherRows = std::min(cachedRows, vcRows);
+                            cacheBatchGrowth = add(cacheBatchGrowth, align64(totalValuesSize));
+                            cacheBatchGrowth = add(cacheBatchGrowth,
+                                align64(multiply(add(gatherRows, 1), sizeof(int32_t))));
+                            if (hasNull && gatherRows > 0) {
+                                cacheBatchGrowth = add(cacheBatchGrowth, align64((gatherRows + 7) / 8));
+                            }
+                        } else {
+                            cacheBatchGrowth = add(cacheBatchGrowth,
+                                align64(multiply(add(cachedRows, 1), sizeof(int32_t))));
+                        }
+                    }
+                }
+            }
         }
 
         // Validity storage is allocated lazily, one byte per row. A value-buffer
@@ -2655,7 +2669,7 @@ int64_t Splitter::EstimateSplitReservation(VectorBatch& vb)
     // Input vectors and BuildPartition2Row's std::vector scratch are not new
     // task-pool allocations. Reserving for them here would manufacture an
     // 8 MiB request even when an existing fixed buffer can absorb the batch.
-    const uint64_t incrementalPeak = add(fixedBufferGrowth, binaryLocationGrowth);
+    const uint64_t incrementalPeak = add(add(fixedBufferGrowth, cacheBatchGrowth), binaryLocationGrowth);
     // Match Velox MemoryPoolImpl::maybeReserve(): explicit pre-reservation is
     // rounded once to an 8 MiB growth quantum. The listener then moves whole
     // reservation blocks (8 MiB by default), which an 8 MiB-aligned request
@@ -2734,10 +2748,58 @@ void Splitter::ReserveForSplit(VectorBatch& vb, const char *site)
     if (taskMemoryPool_->maybeReserve(estimate)) {
         return;
     }
+    // Pre-reservation was denied under memory pressure. Before DoSplit locks
+    // this writer in a NonReclaimableSection, flush any remaining raw buffers
+    // and cached memory spills (including segments smaller than reclaim's
+    // worthEvicting threshold) to disk outside the task pool, then retry once.
+    bool spilled = false;
+    const bool hasRowData = !columnarMode_ && reclaimableBytes() > 0;
+    {
+        NonReclaimableSection selfSpillGuard(this);
+        if (columnarMode_) {
+            if (rss_mode_) {
+                if (num_row_splited_ > 0) {
+                    TIME_NANO_OR_RAISE(total_spill_time_, SpillToRss());
+                    spilled = true;
+                }
+            } else if (num_row_splited_ > 0 || !memory_spills_.empty()) {
+                if (!memory_spills_.empty()) {
+                    TIME_NANO_OR_RAISE(total_spill_time_, EvictMemorySpills());
+                    isSpill = true;
+                    spilled = true;
+                }
+                if (num_row_splited_ > 0) {
+                    TIME_NANO_OR_RAISE(total_spill_time_, SpillToTmpFile(true));
+                    isSpill = true;
+                    spilled = true;
+                }
+            }
+        } else if (hasRowData) {
+            if (rss_mode_) {
+                TIME_NANO_OR_RAISE(total_spill_time_, SpillToRssByRow());
+            } else {
+                TIME_NANO_OR_RAISE(total_spill_time_, SpillToTmpFileByRow(true));
+                isSpill = true;
+            }
+            total_input_size = 0;
+            spilled = true;
+        }
+    }
+    if (spilled) {
+        const int64_t retryEstimate = EstimateSplitReservation(vb);
+        if (retryEstimate <= 0 || taskMemoryPool_->availableReservation() >= retryEstimate) {
+            return;
+        }
+        omniruntime::op::ReservationRequestSection retryRequest(
+            nullptr, reclaimableName(), site, retryEstimate);
+        if (taskMemoryPool_->maybeReserve(retryEstimate)) {
+            return;
+        }
+    }
     // Keep pre-reservation best effort, just like Velox ensureInputFits. The
     // actual pool-backed buffer growth below remains authoritative and can
     // still arbitrate, reclaim, or report a real allocation failure.
-    if (IsOperatorVerboseEnabled()) {
+    if (omniruntime::telemetry::IsOperatorVerboseEnabled()) {
         std::fprintf(stderr,
             "[OMNI-SHUFFLE] event=ensure_input_fits outcome=reservation_denied path=%s writer_pool=%p target=%ld used=%ld reserved=%ld\n",
             columnarMode_ ? "columnar" : "row",
@@ -2749,6 +2811,9 @@ void Splitter::ReserveForSplit(VectorBatch& vb, const char *site)
 
 int Splitter::SplitByRow(VectorBatch *vecBatch) {
     std::lock_guard<std::recursive_mutex> guard(reclaimMutex_);
+    if (row_stopped_) {
+        throw std::logic_error("SplitByRow called after StopByRow");
+    }
     columnarMode_ = false;
     EnsureInputDataTypes(*vecBatch);
     TIME_NANO_OR_RAISE(total_compute_pid_time_, ComputeAndCountPartitionId(*vecBatch, false));
@@ -2819,22 +2884,6 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
     }
     TrimRowBookkeeping();
 
-    // spill
-    // process level: If the memory usage of the current executor exceeds the threshold, spill is triggered.
-    // The legacy process-global accounted-memory query no longer exists, so the
-    // executor-level trigger is effectively disabled; the task-level trigger
-    // below still fires from `total_input_size`.
-    uint64_t usedMemorySize = 0;
-    if (usedMemorySize > options_.executor_spill_mem_threshold) {
-        if (rss_mode_) {
-            TIME_NANO_OR_RAISE(total_spill_time_, SpillToRssByRow());
-        } else {
-            TIME_NANO_OR_RAISE(total_spill_time_, SpillToTmpFileByRow());
-            isSpill = true;
-        }
-        total_input_size = 0;
-    }
-
     // Row payloads live in RowInfo allocations or partition arenas, not the
     // Arrow pool. Use the accumulated serialized bytes for the row threshold.
     if (total_input_size > options_.task_spill_mem_threshold) {
@@ -2849,107 +2898,151 @@ int Splitter::SplitByRow(VectorBatch *vecBatch) {
     return 0;
 }
 
-std::shared_ptr<Buffer> Splitter::CaculateSpilledTmpFilePartitionOffsets() {
-    void *ptr_tmp = static_cast<void *>(options_.allocator->Alloc((num_partitions_ + 1) * sizeof(uint64_t)));
-    if (nullptr == ptr_tmp) {
-        LogsError("CaculateSpilledTmpFilePartitionOffsets Alloc failed: num_partitions=%d size=%lld",
-                  num_partitions_, static_cast<long long>((num_partitions_ + 1) * sizeof(uint64_t)));
-        throw std::runtime_error("Allocator for partitionOffsets Failed! ");
-    }
-    std::shared_ptr<Buffer> ptrPartitionOffsets (new Buffer((uint8_t*)ptr_tmp, 0, (num_partitions_ + 1) * sizeof(uint64_t), options_.allocator));
+void Splitter::CaculateSpilledTmpFilePartitionOffsets(std::vector<uint64_t> &offsets) {
+    offsets.resize(static_cast<size_t>(num_partitions_) + 1);
     // 每批自带 [4B大端size][文件头][batch帧]，无独立文件头，偏移从 0 开始
     uint64_t pidOffset = 0;
-
-    auto pid = 0;
-    for (pid = 0; pid < num_partitions_; ++pid) {
-        reinterpret_cast<uint64_t *>(ptrPartitionOffsets->data_)[pid] = pidOffset;
+    for (int32_t pid = 0; pid < num_partitions_; ++pid) {
+        offsets[pid] = pidOffset;
         pidOffset += partition_serialization_size_[pid];
         // reset partition_cached_vectorbatch_size_ to 0
         partition_serialization_size_[pid] = 0;
     }
-    reinterpret_cast<uint64_t *>(ptrPartitionOffsets->data_)[pid] = pidOffset;
-    return ptrPartitionOffsets;
+    offsets[num_partitions_] = pidOffset;
 }
 
-int Splitter::WriteDataFileArrow(arrow::MemoryPool *reclaimCachePool) {
-    std::unique_ptr<OutputStream> outStream = writeLocalFile(options_.next_spilled_file_dir + ".data");
+std::unique_ptr<spark::OutputStream> Splitter::OpenSpillFile(const std::string &path) const
+{
+    return spillFileOpener_ ? spillFileOpener_(path) : writeLocalFile(path);
+}
 
-    // Spill files use the final shuffle codec. Each partition ends on a block boundary
-    // (ArrowWriteColumnarPartition flushes), so MergeSpilled appends the compressed segments
-    // to the final file as they are, instead of reading raw bytes back and compressing them
-    // then. partition_serialization_size_ and total_bytes_spilled_ are on-disk (compressed) bytes.
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::COLUMNAR;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
+void Splitter::CleanupSpilledTmpFilesNoexcept() noexcept
+{
+    for (const auto &pair : spilled_tmp_files_info_) {
+        (void)UnlinkSpillDataFile(pair.first, /*logError=*/false);
     }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
+    for (const auto &file : evicted_spill_files_) {
+        (void)UnlinkSpillDataFile(file.path, /*logError=*/false);
     }
+}
 
-    auto arrowOut = ArrowOutputStream::Make(
+int32_t Splitter::FindComplexColIndex(int schemaColIdx) const
+{
+    const int expectedVbIdx = singlePartitionFlag ? schemaColIdx : (schemaColIdx + 1);
+    for (size_t k = 0; k < complex_type_array_idx_.size(); ++k) {
+        if (static_cast<int>(complex_type_array_idx_[k]) == expectedVbIdx) {
+            return static_cast<int32_t>(k);
+        }
+    }
+    return -1;
+}
+
+std::shared_ptr<ArrowOutputStream> Splitter::MakeArrowOutputStream(
+    std::unique_ptr<spark::OutputStream> outStream) const
+{
+    return ArrowOutputStream::Make(
         std::move(outStream),
         options_.compression_type,
         spark::CompressionStrategy_COMPRESSION,
         static_cast<uint64_t>(options_.buffer_size),
         options_.compress_block_size,
         *spark::getDefaultPool());
+}
 
-    // 顺序写入每个partition（每批自带 [4B大端size][文件头][batch帧]，
-    // headerAlreadyWritten 参数不再控制文件头写出——serializer 内部每批都写文件头）
+std::shared_ptr<ArrowOutputStream> Splitter::MakeArrowOutputStream(
+    spark::OutputStream &outStream) const
+{
+    return ArrowOutputStream::Make(
+        outStream,
+        options_.compression_type,
+        spark::CompressionStrategy_COMPRESSION,
+        static_cast<uint64_t>(options_.buffer_size),
+        options_.compress_block_size,
+        *spark::getDefaultPool());
+}
+
+void Splitter::ResetColumnarBuffers(bool clearBatches)
+{
+    std::memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
+    ReleaseVarcharVector();
+    num_row_splited_ = 0;
+    cached_vectorbatch_size_ = 0;
+    if (clearBatches) {
+        for (auto &batches : partition_arrow_batch_) {
+            batches.clear();
+        }
+    }
+}
+
+void Splitter::ClearRowPartition(int32_t pid)
+{
+    partition_arena_[pid].Reset();
+    std::vector<std::unique_ptr<RowInfo>>().swap(partition_rows[pid]);
+}
+
+void Splitter::TransferSpilledTmpFilesForPartition(ArrowOutputStream &out, int32_t pid)
+{
+    for (const auto &pair : spilled_tmp_files_info_) {
+        const auto tmpDataFilePath = pair.first + ".data";
+        const auto tmpPartitionOffset = pair.second[pid];
+        const auto tmpPartitionSize = pair.second[pid + 1] - pair.second[pid];
+        LogsDebug(" TransferSpilledSegments pid=%d offset=%d size=%d path=%s",
+                  pid, tmpPartitionOffset, tmpPartitionSize, tmpDataFilePath.c_str());
+        const uint64_t added = TransferSpilledSegments(
+            out, tmpDataFilePath, tmpPartitionOffset, tmpPartitionSize);
+        partition_lengths_[pid] += static_cast<int64_t>(added);
+        total_bytes_written_ += static_cast<int64_t>(added);
+    }
+}
+
+void Splitter::WriteAndRegisterSpillTmpFile(bool byRow)
+{
+    std::vector<uint64_t> offsets;
+    offsets.reserve(static_cast<size_t>(num_partitions_) + 1);
+    const std::string tmpFilePrefix = CreateTempShuffleFile(NextSpilledFileDir());
+    options_.next_spilled_file_dir = tmpFilePrefix;
+    ScopedTempFileCleanup cleanup(tmpFilePrefix + ".data");
+    if (byRow) {
+        WriteDataFileArrowByRow(reclaim_spill_pool_.get());
+    } else {
+        WriteDataFileArrow(reclaim_spill_pool_.get());
+    }
+    CaculateSpilledTmpFilePartitionOffsets(offsets);
+    spilled_tmp_files_info_.emplace(tmpFilePrefix, std::move(offsets));
+    cleanup.Release();
+}
+
+int Splitter::WriteDataFileArrow(arrow::MemoryPool *reclaimCachePool) {
+    // Spill files use the final shuffle codec. Each partition ends on a block boundary
+    // (ArrowWriteColumnarPartition flushes), so MergeSpilled appends compressed segments directly.
+    auto outStream = OpenSpillFile(options_.next_spilled_file_dir + ".data");
+    auto header = BuildArrowHeader(ShuffleLayout::COLUMNAR);
+    auto arrowOut = MakeArrowOutputStream(std::move(outStream));
+
     for (auto pid = 0; pid < num_partitions_; ++pid) {
         if (reclaimCachePool != nullptr) {
             CacheVectorBatch(pid, true, reclaimCachePool);
             partition_buffer_size_[pid] = 0; // 溢写之后将其清零，条件溢写需要重新分配内存
         }
         auto written = ArrowWriteColumnarPartition(
-            pid, *arrowOut, header, partition_arrow_batch_,
-            /*headerAlreadyWritten=*/true);
+            pid, *arrowOut, header, partition_arrow_batch_, /*headerAlreadyWritten=*/true);
         total_bytes_spilled_ += written;
         partition_serialization_size_[pid] = written;
         if (reclaimCachePool != nullptr) {
-            // Release the partition's buffers before building the next one.
             partition_arrow_batch_[pid].clear();
         }
     }
-    auto closeSt = arrowOut->Close();
-    if (!closeSt.ok()) {
-        LogsError("WriteDataFileArrow Close failed: msg=%s", closeSt.ToString().c_str());
-        throw std::runtime_error("WriteDataFileArrow close failed: " + closeSt.ToString());
-    }
-    memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
+    CloseArrowOutputStream(*arrowOut, "WriteDataFileArrow");
+    std::memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
     return 0;
 }
 
 int Splitter::WriteDataFileArrowByRow(OmniMemoryPoolAdapter *scratchPool) {
-    std::unique_ptr<OutputStream> outStream = writeLocalFile(options_.next_spilled_file_dir + ".data");
+    RowBookkeepingTrimmer trimmer{this};
+    auto outStream = OpenSpillFile(options_.next_spilled_file_dir + ".data");
+    auto header = BuildArrowHeader(ShuffleLayout::ROW);
+    auto arrowOut = MakeArrowOutputStream(std::move(outStream));
 
-    // Spill files use the final shuffle codec; see WriteDataFileArrow.
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::ROW;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
-    }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
-    }
-
-    auto arrowOut = ArrowOutputStream::Make(
-        std::move(outStream),
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    // 每批自带 [4B大端size][文件头][row batch帧]，
-    // serializer 内部每批都写文件头，无需单独写。
     for (auto pid = 0; pid < num_partitions_; ++pid) {
         auto written = ArrowWriteRowPartition(
             pid, *arrowOut, header, partition_rows,
@@ -2957,17 +3050,9 @@ int Splitter::WriteDataFileArrowByRow(OmniMemoryPoolAdapter *scratchPool) {
             /*headerAlreadyWritten=*/true);
         total_bytes_spilled_ += written;
         partition_serialization_size_[pid] = written;
-        // 清理该分区的行数据和 arena
-        partition_arena_[pid].Reset();
-        // A spill returns memory: free the pointer array as well, not only its rows.
-        std::vector<std::unique_ptr<RowInfo>>().swap(partition_rows[pid]);
+        ClearRowPartition(pid);
     }
-    TrimRowBookkeeping();
-    auto closeSt = arrowOut->Close();
-    if (!closeSt.ok()) {
-        LogsError("WriteDataFileArrowByRow Close failed: msg=%s", closeSt.ToString().c_str());
-        throw std::runtime_error("WriteDataFileArrowByRow close failed: " + closeSt.ToString());
-    }
+    CloseArrowOutputStream(*arrowOut, "WriteDataFileArrowByRow");
     return 0;
 }
 
@@ -3020,287 +3105,107 @@ uint64_t Splitter::TransferSpilledSegments(ArrowOutputStream& out,
     return flushed + partitionSize;
 }
 
-void Splitter::MergeSpilled() {
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        CacheVectorBatch(pid, true);
-        partition_buffer_size_[pid] = 0; // 溢写之后将其清零，条件溢写需要重新分配内存
-    }
+void Splitter::WriteFinalColumnar(bool mergeSpilled) {
+    auto outStream = writeLocalFile(options_.data_file);
+    auto header = BuildArrowHeader(ShuffleLayout::COLUMNAR);
+    auto arrowOut = MakeArrowOutputStream(std::move(outStream));
 
-    std::unique_ptr<OutputStream> outStream = writeLocalFile(options_.data_file);
-
-    // 构建 Arrow 文件头
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::COLUMNAR;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
-    }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
-    }
-
-    auto arrowOut = ArrowOutputStream::Make(
-        std::move(outStream),
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    for (int pid = 0; pid < num_partitions_; pid++) {
-        // 写出内存中该分区的 Arrow 缓存批
+    for (int pid = 0; pid < num_partitions_; ++pid) {
+        // Stop() runs inside NonReclaimableSection with no guaranteed headroom in the task pool.
+        // Gather one partition at a time in reclaim_spill_pool_ and release right after write.
+        CacheVectorBatch(pid, true, reclaim_spill_pool_.get());
+        partition_buffer_size_[pid] = 0;
         auto written = ArrowWriteColumnarPartition(
-            pid, *arrowOut, header, partition_arrow_batch_,
-            /*headerAlreadyWritten=*/(pid != 0));
+            pid, *arrowOut, header, partition_arrow_batch_, /*headerAlreadyWritten=*/(pid != 0));
+        partition_arrow_batch_[pid].clear();
         total_bytes_written_ += written;
         partition_lengths_[pid] += written;
-        LogsDebug(" MergeSpilled traversal partition( %d ) written: %d", pid, written);
 
-        // 追加该分区各溢写临时文件的对应段（mmap 零拷贝透传，消除 C8）
-        for (auto &pair : spilled_tmp_files_info_) {
-            auto tmpDataFilePath = pair.first + ".data";
-            auto tmpPartitionOffset = reinterpret_cast<uint64_t *>(pair.second->data_)[pid];
-            auto tmpPartitionSize = reinterpret_cast<uint64_t *>(pair.second->data_)[pid + 1]
-                                    - reinterpret_cast<uint64_t *>(pair.second->data_)[pid];
-            LogsDebug(" TransferSpilledSegments pid=%d offset=%d size=%d path=%s",
-                      pid, tmpPartitionOffset, tmpPartitionSize, tmpDataFilePath.c_str());
-            const uint64_t added = TransferSpilledSegments(*arrowOut, tmpDataFilePath, tmpPartitionOffset,
-                tmpPartitionSize);
-            partition_lengths_[pid] += static_cast<int64_t>(added);
-            total_bytes_written_ += static_cast<int64_t>(added);
+        if (!mergeSpilled) {
+            continue;
         }
+        LogsDebug(" MergeSpilled traversal partition( %d ) written: %d", pid, written);
+        TransferSpilledTmpFilesForPartition(*arrowOut, pid);
         // Memory spills evicted to disk, then the ones still in memory (always
         // the newest): compressed segments in this stream's format, passed through.
-        for (auto &file : evicted_spill_files_) {
-            for (auto &offsets : file.segments) {
-                const uint64_t added = TransferSpilledSegments(*arrowOut, file.path + ".data", offsets[pid],
-                    offsets[pid + 1] - offsets[pid]);
+        for (const auto &file : evicted_spill_files_) {
+            for (const auto &offsets : file.segments) {
+                const uint64_t added = TransferSpilledSegments(
+                    *arrowOut, file.path + ".data", offsets[pid], offsets[pid + 1] - offsets[pid]);
                 partition_lengths_[pid] += static_cast<int64_t>(added);
                 total_bytes_written_ += static_cast<int64_t>(added);
             }
         }
-        for (auto &segment : memory_spills_) {
+        for (const auto &segment : memory_spills_) {
             const uint64_t size = segment.offsets[pid + 1] - segment.offsets[pid];
             if (size == 0) {
                 continue;
             }
-            const uint64_t flushed = arrowOut->WriteThrough(segment.data.data() + segment.offsets[pid],
-                static_cast<int64_t>(size));
+            const uint64_t flushed = arrowOut->WriteThrough(
+                segment.data.data() + segment.offsets[pid], static_cast<int64_t>(size));
             partition_lengths_[pid] += static_cast<int64_t>(flushed + size);
             total_bytes_written_ += static_cast<int64_t>(flushed + size);
         }
     }
 
-    auto mergeCloseSt = arrowOut->Close();
-    if (!mergeCloseSt.ok()) {
-        LogsError("MergeSpilled Close failed: msg=%s", mergeCloseSt.ToString().c_str());
-        throw std::runtime_error("MergeSpilled close failed: " + mergeCloseSt.ToString());
+    CloseArrowOutputStream(*arrowOut, mergeSpilled ? "MergeSpilled" : "WriteSplit");
+    ResetColumnarBuffers();
+    if (mergeSpilled) {
+        memory_spills_.clear();
+        UnchargeMemorySpills();
     }
-
-    memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
-    memory_spills_.clear();
-    UnchargeMemorySpills();
 }
 
-void Splitter::MergeSpilledByRow() {
-    std::unique_ptr<OutputStream> outStream = writeLocalFile(options_.data_file);
+void Splitter::WriteFinalRow(bool mergeSpilled) {
+    RowBookkeepingTrimmer trimmer{this};
+    auto outStream = writeLocalFile(options_.data_file);
+    auto header = BuildArrowHeader(ShuffleLayout::ROW);
+    auto arrowOut = MakeArrowOutputStream(std::move(outStream));
 
-    // 构建 Arrow 文件头
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::ROW;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
-    }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
-    }
-
-    auto arrowOut = ArrowOutputStream::Make(
-        std::move(outStream),
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    for (int pid = 0; pid < num_partitions_; pid++) {
-        // 写出内存中该分区的行式数据
+    for (int pid = 0; pid < num_partitions_; ++pid) {
+        // StopByRow 在 NRS 内，使用 reclaim_spill_pool_ 避免任务池分配
         auto written = ArrowWriteRowPartition(
             pid, *arrowOut, header, partition_rows,
-            options_.spill_batch_row_num, *arrow_pool_,
-            /*headerAlreadyWritten=*/(pid != 0));
+            options_.spill_batch_row_num, *reclaim_spill_pool_, /*headerAlreadyWritten=*/(pid != 0));
         total_bytes_written_ += written;
         partition_lengths_[pid] += written;
-        // 清理该分区的行数据和 arena
-        partition_arena_[pid].Reset();
-        partition_rows[pid].clear();
-        LogsDebug(" MergeSpilled traversal partition( %d ) written: %d", pid, written);
-
-        // 追加该分区各溢写临时文件的对应段（mmap 零拷贝透传，消除 C8）
-        for (auto &pair : spilled_tmp_files_info_) {
-            auto tmpDataFilePath = pair.first + ".data";
-            auto tmpPartitionOffset = reinterpret_cast<uint64_t *>(pair.second->data_)[pid];
-            auto tmpPartitionSize = reinterpret_cast<uint64_t *>(pair.second->data_)[pid + 1]
-                                    - reinterpret_cast<uint64_t *>(pair.second->data_)[pid];
-            LogsDebug(" TransferSpilledSegments pid=%d offset=%d size=%d path=%s",
-                      pid, tmpPartitionOffset, tmpPartitionSize, tmpDataFilePath.c_str());
-            const uint64_t added = TransferSpilledSegments(*arrowOut, tmpDataFilePath, tmpPartitionOffset,
-                tmpPartitionSize);
-            partition_lengths_[pid] += static_cast<int64_t>(added);
-            total_bytes_written_ += static_cast<int64_t>(added);
+        ClearRowPartition(pid);
+        if (mergeSpilled) {
+            LogsDebug(" MergeSpilled traversal partition( %d ) written: %d", pid, written);
+            TransferSpilledTmpFilesForPartition(*arrowOut, pid);
         }
     }
 
-    auto mergeRowCloseSt = arrowOut->Close();
-    if (!mergeRowCloseSt.ok()) {
-        LogsError("MergeSpilledByRow Close failed: msg=%s", mergeRowCloseSt.ToString().c_str());
-        throw std::runtime_error("MergeSpilledByRow close failed: " + mergeRowCloseSt.ToString());
-    }
-}
-
-void Splitter::WriteSplit() {
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        CacheVectorBatch(pid, true);
-        partition_buffer_size_[pid] = 0; // 溢写之后将其清零，条件溢写需要重新分配内存
-    }
-
-    // 构建 Arrow 文件头：schema 由 inputDataTypes_（递归 DataType 树）通过 DataTypeToDescriptor 逐列构建
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::COLUMNAR;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
-    }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
-    }
-
-    std::unique_ptr<OutputStream> outStream = writeLocalFile(options_.data_file);
-    auto arrowOut = ArrowOutputStream::Make(
-        std::move(outStream),
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        auto written = ArrowWriteColumnarPartition(
-            pid, *arrowOut, header, partition_arrow_batch_,
-            /*headerAlreadyWritten=*/(pid != 0));
-        total_bytes_written_ += written;
-        partition_lengths_[pid] += written;
-    }
-
-    auto writeSplitCloseSt = arrowOut->Close();
-    if (!writeSplitCloseSt.ok()) {
-        LogsError("WriteSplit Close failed: msg=%s", writeSplitCloseSt.ToString().c_str());
-        throw std::runtime_error("WriteSplit close failed: " + writeSplitCloseSt.ToString());
-    }
-    memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
-}
-
-void Splitter::WriteSplitByRow() {
-    std::unique_ptr<OutputStream> outStream = writeLocalFile(options_.data_file);
-
-    // 构建 Arrow 文件头：layout=ROW
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::ROW;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
-    }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
-    }
-
-    auto arrowOut = ArrowOutputStream::Make(
-        std::move(outStream),
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        auto written = ArrowWriteRowPartition(
-            pid, *arrowOut, header, partition_rows,
-            options_.spill_batch_row_num, *arrow_pool_,
-            /*headerAlreadyWritten=*/(pid != 0));
-        total_bytes_written_ += written;
-        partition_lengths_[pid] += written;
-        // 清理该分区的行数据和 arena
-        partition_arena_[pid].Reset();
-        partition_rows[pid].clear();
-    }
-    TrimRowBookkeeping();
-
-    auto writeRowCloseSt = arrowOut->Close();
-    if (!writeRowCloseSt.ok()) {
-        LogsError("WriteSplitByRow Close failed: msg=%s", writeRowCloseSt.ToString().c_str());
-        throw std::runtime_error("WriteSplitByRow close failed: " + writeRowCloseSt.ToString());
-    }
+    CloseArrowOutputStream(*arrowOut, mergeSpilled ? "MergeSpilledByRow" : "WriteSplitByRow");
 }
 
 int Splitter::DeleteSpilledTmpFile() {
-    for (auto &pair : spilled_tmp_files_info_) {
-        auto tmpDataFilePath = pair.first + ".data";
-        // 释放存储有各个临时文件的偏移数据内存
-        options_.allocator->Free(pair.second->data_, pair.second->capacity_);
-        pair.second->SetReleaseFlag();
-        if (IsFileExist(tmpDataFilePath)) {
-            remove(tmpDataFilePath.c_str());
+    for (auto it = spilled_tmp_files_info_.begin(); it != spilled_tmp_files_info_.end();) {
+        if (UnlinkSpillDataFile(it->first, /*logError=*/true)) {
+            it = spilled_tmp_files_info_.erase(it);
+        } else {
+            ++it;
         }
     }
-    // 释放内存空间，Reset spilled_tmp_files_info_, 这个地方是否有内存泄漏的风险？？？
-    spilled_tmp_files_info_.clear();
-    for (auto &file : evicted_spill_files_) {
-        auto dataFilePath = file.path + ".data";
-        if (IsFileExist(dataFilePath)) {
-            remove(dataFilePath.c_str());
+    auto keep = evicted_spill_files_.begin();
+    for (auto it = evicted_spill_files_.begin(); it != evicted_spill_files_.end(); ++it) {
+        if (!UnlinkSpillDataFile(it->path, /*logError=*/true)) {
+            if (keep != it) {
+                *keep = std::move(*it);
+            }
+            ++keep;
         }
     }
-    evicted_spill_files_.clear();
+    evicted_spill_files_.erase(keep, evicted_spill_files_.end());
     return 0;
 }
 
-int Splitter::SpillToTmpFile(bool inReclaim) {
-    if (!inReclaim) {
-        for (auto pid = 0; pid < num_partitions_; ++pid) {
-            CacheVectorBatch(pid, true);
-            partition_buffer_size_[pid] = 0; // 溢写之后将其清零，条件溢写需要重新分配内存
-        }
-    }
-
-    options_.next_spilled_file_dir = CreateTempShuffleFile(NextSpilledFileDir());
-    // Inside reclaim the task pool has no headroom left: build each partition's buffers outside
-    // it, right before that partition is written.
-    WriteDataFileArrow(inReclaim ? reclaim_spill_pool_.get() : nullptr);
-    std::shared_ptr<Buffer> ptrTmp = CaculateSpilledTmpFilePartitionOffsets();
-    spilled_tmp_files_info_[options_.next_spilled_file_dir] = ptrTmp;
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
-    // 清除已溢写到临时文件的缓存批，防止 MergeSpilled 时重复写出
-    for (auto &batches : partition_arrow_batch_) {
-        batches.clear();
-    }
-    return 0;}
+int Splitter::SpillToTmpFile(bool /*inReclaim*/) {
+    // SpillToTmpFile runs inside NonReclaimableSection with no guaranteed task-pool headroom.
+    WriteAndRegisterSpillTmpFile(/*byRow=*/false);
+    ResetColumnarBuffers(/*clearBatches=*/true);
+    return 0;
+}
 
 // Testing helper: force spill + set isSpill so Stop() → MergeSpilled()
 void Splitter::TestForceSpill() {
@@ -3445,6 +3350,7 @@ int64_t Splitter::reclaim(int64_t targetBytes)
             // when tier 1 could not cover the request.
             if (num_row_splited_ > 0) {
                 SpillToMemory();
+                isSpill = true;
             }
             ChargeMemorySpills();
             // Tier 2 only when it is worth a disk write: the cache covers the
@@ -3458,16 +3364,17 @@ int64_t Splitter::reclaim(int64_t targetBytes)
             if (shortfall > 0 && !memory_spills_.empty() &&
                 memory_spill_bytes_ + memory_spill_uncharged_ >= worthEvicting) {
                 EvictMemorySpills();
+                isSpill = true;
             }
         } else {
             SpillToTmpFileByRow(true);
+            isSpill = true;
             total_input_size = 0;
         }
-        isSpill = true;
     }
     const int64_t after = taskMemoryPool_->currentBytes();
     const int64_t freed = std::max<int64_t>(0, before - after);
-    if (IsReclaimSuccessTelemetryEnabled()) {
+    if (omniruntime::telemetry::IsReclaimSuccessTelemetryEnabled()) {
         std::fprintf(stderr,
             "[OMNI-SHUFFLE] event=pool_reclaim target=%ld estimated=%lu writer_pool=%p before=%ld after=%ld freed=%ld scratch_peak=%ld cached=%ld cached_total=%ld evicted_total=%ld spilled_total=%ld\n",
             static_cast<long>(targetBytes), static_cast<unsigned long>(estimated),
@@ -3483,14 +3390,8 @@ int64_t Splitter::reclaim(int64_t targetBytes)
 int Splitter::SpillToMemory()
 {
     VectorOutputStream memOut;
-    auto header = BuildColumnarHeader();
-    auto arrowOut = ArrowOutputStream::Make(
-        memOut,
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
+    auto header = BuildArrowHeader(ShuffleLayout::COLUMNAR);
+    auto arrowOut = MakeArrowOutputStream(memOut);
 
     MemorySpillSegment segment;
     segment.offsets.assign(static_cast<size_t>(num_partitions_) + 1, 0);
@@ -3501,8 +3402,7 @@ int Splitter::SpillToMemory()
         CacheVectorBatch(pid, true, reclaim_spill_pool_.get());
         partition_buffer_size_[pid] = 0;
         const auto written = ArrowWriteColumnarPartition(
-            pid, *arrowOut, header, partition_arrow_batch_,
-            /*headerAlreadyWritten=*/true);
+            pid, *arrowOut, header, partition_arrow_batch_, /*headerAlreadyWritten=*/true);
         segment.offsets[pid] = offset;
         offset += static_cast<uint64_t>(written);
         partition_serialization_size_[pid] = 0;
@@ -3524,38 +3424,42 @@ int Splitter::SpillToMemory()
     memory_spill_uncharged_ += bytes;
     memory_spills_.push_back(std::move(segment));
 
-    memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
-    for (auto &batches : partition_arrow_batch_) {
-        batches.clear();
-    }
+    ResetColumnarBuffers(/*clearBatches=*/true);
     return 0;
 }
 
 int64_t Splitter::EvictMemorySpills()
 {
-    // All segments go into one file, back to back; each keeps its partition
-    // boundaries, rebased to the file.
-    EvictedSpillFile file;
-    file.path = CreateTempShuffleFile(NextSpilledFileDir());
-    auto out = writeLocalFile(file.path + ".data");
-    int64_t evicted = 0;
-    uint64_t base = 0;
-    for (auto &segment : memory_spills_) {
-        out->write(segment.data.data(), segment.data.size());
-        for (auto &offset : segment.offsets) {
-            offset += base;
-        }
-        base += segment.data.size();
-        file.segments.push_back(std::move(segment.offsets));
-        evicted += static_cast<int64_t>(segment.data.size());
+    if (memory_spills_.empty()) {
+        return 0;
     }
-    out->close();
+    // All segments go into one file, back to back; compute rebased offsets in a
+    // staging table and only drop memory_spills_ after close and registration.
+    EvictedSpillFile file;
+    file.segments.reserve(memory_spills_.size());
+    file.path = CreateTempShuffleFile(NextSpilledFileDir());
+    ScopedTempFileCleanup cleanup(file.path + ".data");
+    int64_t evicted = 0;
+    {
+        auto out = OpenSpillFile(file.path + ".data");
+        uint64_t base = 0;
+        for (const auto &segment : memory_spills_) {
+            out->write(segment.data.data(), segment.data.size());
+            std::vector<uint64_t> rebased;
+            rebased.reserve(segment.offsets.size());
+            for (uint64_t offset : segment.offsets) {
+                rebased.push_back(offset + base);
+            }
+            base += segment.data.size();
+            file.segments.push_back(std::move(rebased));
+            evicted += static_cast<int64_t>(segment.data.size());
+        }
+        out->close();
+    }
+    evicted_spill_files_.push_back(std::move(file));
+    cleanup.Release();
     total_bytes_spilled_ += evicted;
     total_bytes_evicted_ += evicted;
-    evicted_spill_files_.push_back(std::move(file));
     memory_spills_.clear();
     UnchargeMemorySpills();
     return evicted;
@@ -3601,12 +3505,12 @@ void Splitter::UnchargeMemorySpills()
     memory_spill_uncharged_ = 0;
 }
 
-int Splitter::SpillToTmpFileByRow(bool inReclaim) {
-    options_.next_spilled_file_dir = CreateTempShuffleFile(NextSpilledFileDir());
-    // Inside reclaim the task pool has no headroom left: serialize each batch outside it.
-    WriteDataFileArrowByRow(inReclaim ? reclaim_spill_pool_.get() : nullptr);
-    std::shared_ptr<Buffer> ptrTmp = CaculateSpilledTmpFilePartitionOffsets();
-    spilled_tmp_files_info_[options_.next_spilled_file_dir] = ptrTmp;
+int Splitter::SpillToTmpFileByRow(bool /*inReclaim*/) {
+    std::lock_guard<std::recursive_mutex> guard(reclaimMutex_);
+    if (row_stopped_) {
+        throw std::logic_error("SpillToTmpFileByRow called after StopByRow");
+    }
+    WriteAndRegisterSpillTmpFile(/*byRow=*/true);
     return 0;
 }
 
@@ -3730,36 +3634,41 @@ void Splitter::SetRssPushClient(std::shared_ptr<OmniRssPushClient> client)
     rss_push_client_ = std::move(client);
 }
 
-ArrowFileHeader Splitter::BuildColumnarHeader()
+ArrowFileHeader Splitter::BuildArrowHeader(ShuffleLayout layout) const
 {
     ArrowFileHeader header;
     header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::COLUMNAR;
+    header.layout = layout;
     if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
         LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
                   inputDataTypes_.size(), num_fields_);
         throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
     }
+    header.schema.reserve(static_cast<size_t>(num_fields_));
     for (int i = 0; i < num_fields_; ++i) {
         header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
     }
     return header;
 }
 
-ArrowFileHeader Splitter::BuildRowHeader()
+void Splitter::FinishRssPartitionPush(
+    int32_t pid,
+    ArrowOutputStream &arrowOut,
+    const spark::MemoryOutputStream &memOut,
+    int32_t written,
+    std::chrono::steady_clock::time_point pushStart,
+    const char *ctx)
 {
-    ArrowFileHeader header;
-    header.version = kArrowShuffleVersion;
-    header.layout = ShuffleLayout::ROW;
-    if (inputDataTypes_.size() != static_cast<size_t>(num_fields_)) {
-        LogsError("Splitter header build: inputDataTypes_ size mismatch: types=%zu num_fields=%d",
-                  inputDataTypes_.size(), num_fields_);
-        throw std::runtime_error("Splitter: inputDataTypes_ not set before building Arrow header");
+    CloseArrowOutputStream(arrowOut, ctx, pid);
+    const auto &data = memOut.data();
+    if (static_cast<int64_t>(data.size()) < written) {
+        throw std::runtime_error(std::string(ctx) + ": memory buffer size mismatch");
     }
-    for (int i = 0; i < num_fields_; ++i) {
-        header.schema.push_back(DataTypeToDescriptor(inputDataTypes_[i]));
-    }
-    return header;
+    rss_push_client_->pushPartitionData(pid, reinterpret_cast<const char *>(data.data()), written);
+    total_push_time_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - pushStart).count();
+    total_bytes_written_ += written;
+    partition_lengths_[pid] += written;
 }
 
 int32_t Splitter::PushColumnarPartitionToRss(int32_t pid)
@@ -3770,37 +3679,12 @@ int32_t Splitter::PushColumnarPartitionToRss(int32_t pid)
     if (!rss_push_client_) {
         throw std::runtime_error("RSS push client is not set");
     }
-
     spark::MemoryOutputStream memOut;
-    auto arrowOut = ArrowOutputStream::Make(
-        memOut,
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    auto header = BuildColumnarHeader();
+    auto arrowOut = MakeArrowOutputStream(memOut);
+    auto header = BuildArrowHeader(ShuffleLayout::COLUMNAR);
     auto pushStart = std::chrono::steady_clock::now();
-    auto written = ArrowWriteColumnarPartition(
-        pid, *arrowOut, header, partition_arrow_batch_, false);
-    auto closeSt = arrowOut->Close();
-    if (!closeSt.ok()) {
-        LogsError("PushColumnarPartitionToRss Close failed: pid=%d msg=%s", pid, closeSt.ToString().c_str());
-        throw std::runtime_error("PushColumnarPartitionToRss close failed: " + closeSt.ToString());
-    }
-
-    const auto& data = memOut.data();
-    if (static_cast<int64_t>(data.size()) < written) {
-        throw std::runtime_error("PushColumnarPartitionToRss: memory buffer size mismatch");
-    }
-    rss_push_client_->pushPartitionData(
-        pid, reinterpret_cast<const char*>(data.data()), written);
-    auto pushEnd = std::chrono::steady_clock::now();
-    total_push_time_ += std::chrono::duration_cast<std::chrono::nanoseconds>(pushEnd - pushStart).count();
-
-    total_bytes_written_ += written;
-    partition_lengths_[pid] += written;
+    auto written = ArrowWriteColumnarPartition(pid, *arrowOut, header, partition_arrow_batch_, false);
+    FinishRssPartitionPush(pid, *arrowOut, memOut, written, pushStart, "PushColumnarPartitionToRss");
     partition_arrow_batch_[pid].clear();
     return written;
 }
@@ -3808,89 +3692,48 @@ int32_t Splitter::PushColumnarPartitionToRss(int32_t pid)
 int32_t Splitter::PushRowPartitionToRss(int32_t pid)
 {
     if (partition_rows[pid].empty()) {
+        std::vector<std::unique_ptr<RowInfo>>().swap(partition_rows[pid]);
         return 0;
     }
     if (!rss_push_client_) {
         throw std::runtime_error("RSS push client is not set");
     }
-
     spark::MemoryOutputStream memOut;
-    auto arrowOut = ArrowOutputStream::Make(
-        memOut,
-        options_.compression_type,
-        spark::CompressionStrategy_COMPRESSION,
-        static_cast<uint64_t>(options_.buffer_size),
-        options_.compress_block_size,
-        *spark::getDefaultPool());
-
-    auto header = BuildRowHeader();
+    auto arrowOut = MakeArrowOutputStream(memOut);
+    auto header = BuildArrowHeader(ShuffleLayout::ROW);
     auto pushStart = std::chrono::steady_clock::now();
     auto written = ArrowWriteRowPartition(
-        pid, *arrowOut, header, partition_rows,
-        options_.spill_batch_row_num, *arrow_pool_, false);
-    auto closeSt = arrowOut->Close();
-    if (!closeSt.ok()) {
-        LogsError("PushRowPartitionToRss Close failed: pid=%d msg=%s", pid, closeSt.ToString().c_str());
-        throw std::runtime_error("PushRowPartitionToRss close failed: " + closeSt.ToString());
-    }
-
-    const auto& data = memOut.data();
-    if (static_cast<int64_t>(data.size()) < written) {
-        throw std::runtime_error("PushRowPartitionToRss: memory buffer size mismatch");
-    }
-    rss_push_client_->pushPartitionData(
-        pid, reinterpret_cast<const char*>(data.data()), written);
-    auto pushEnd = std::chrono::steady_clock::now();
-    total_push_time_ += std::chrono::duration_cast<std::chrono::nanoseconds>(pushEnd - pushStart).count();
-
-    total_bytes_written_ += written;
-    partition_lengths_[pid] += written;
-    partition_arena_[pid].Reset();
-    partition_rows[pid].clear();
-    TrimRowBookkeeping();
+        pid, *arrowOut, header, partition_rows, options_.spill_batch_row_num, *reclaim_spill_pool_, false);
+    FinishRssPartitionPush(pid, *arrowOut, memOut, written, pushStart, "PushRowPartitionToRss");
+    ClearRowPartition(pid);
     return written;
 }
 
 int Splitter::SpillToRss()
 {
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        CacheVectorBatch(pid, true);
-        partition_buffer_size_[pid] = 0;
-    }
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        PushColumnarPartitionToRss(pid);
-    }
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
+    WriteSplitRss();
     return 0;
 }
 
 void Splitter::WriteSplitRss()
 {
     for (auto pid = 0; pid < num_partitions_; ++pid) {
-        CacheVectorBatch(pid, true);
+        CacheVectorBatch(pid, true, reclaim_spill_pool_.get());
         partition_buffer_size_[pid] = 0;
-    }
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
         PushColumnarPartitionToRss(pid);
     }
-    memset(partition_id_cnt_cache_, 0, num_partitions_ * sizeof(uint64_t));
-    ReleaseVarcharVector();
-    num_row_splited_ = 0;
-    cached_vectorbatch_size_ = 0;
+    ResetColumnarBuffers();
 }
 
 int Splitter::SpillToRssByRow()
 {
-    for (auto pid = 0; pid < num_partitions_; ++pid) {
-        PushRowPartitionToRss(pid);
-    }
+    WriteSplitRssByRow();
     return 0;
 }
 
 void Splitter::WriteSplitRssByRow()
 {
+    RowBookkeepingTrimmer trimmer{this};
     for (auto pid = 0; pid < num_partitions_; ++pid) {
         PushRowPartitionToRss(pid);
     }
@@ -3901,21 +3744,15 @@ int Splitter::Stop() {
     NonReclaimableSection nonReclaimable(this);
     if (rss_mode_) {
         TIME_NANO_OR_RAISE(total_write_time_, WriteSplitRss());
-        if (taskMemoryPool_ != nullptr) {
-            taskMemoryPool_->releaseUnusedReservation();
-        }
-        return 0;
-    }
-    if (isSpill) {
-        TIME_NANO_OR_RAISE(total_write_time_, MergeSpilled());
-        TIME_NANO_OR_RAISE(total_write_time_, DeleteSpilledTmpFile());
-        LogsDebug(" Spill For Splitter Stopped. total_spill_row_num_: %ld ", total_spill_row_num_);
     } else {
-        TIME_NANO_OR_RAISE(total_write_time_, WriteSplit());
+        TIME_NANO_OR_RAISE(total_write_time_, WriteFinalColumnar(isSpill));
+        if (isSpill) {
+            TIME_NANO_OR_RAISE(total_write_time_, DeleteSpilledTmpFile());
+            LogsDebug(" Spill For Splitter Stopped. total_spill_row_num_: %ld ", total_spill_row_num_);
+        }
     }
     // Batch-to-batch headroom is useful only while the writer is accepting
-    // input. Return its unused suffix as soon as native stop completes instead
-    // of waiting for the later Scala ShuffleWriter.close callback.
+    // input. Return its unused suffix as soon as native stop completes.
     if (taskMemoryPool_ != nullptr) {
         taskMemoryPool_->releaseUnusedReservation();
     }
@@ -3925,22 +3762,27 @@ int Splitter::Stop() {
 int Splitter::StopByRow() {
     std::lock_guard<std::recursive_mutex> guard(reclaimMutex_);
     NonReclaimableSection nonReclaimable(this);
-    if (rss_mode_) {
-        TIME_NANO_OR_RAISE(total_write_time_, WriteSplitRssByRow());
-        if (taskMemoryPool_ != nullptr) {
+    if (row_stopped_) {
+        if (!row_reservation_released_ && taskMemoryPool_ != nullptr) {
             taskMemoryPool_->releaseUnusedReservation();
         }
+        row_reservation_released_ = true;
         return 0;
     }
-    if (isSpill) {
-        TIME_NANO_OR_RAISE(total_write_time_, MergeSpilledByRow());
-        TIME_NANO_OR_RAISE(total_write_time_, DeleteSpilledTmpFile());
-        LogsDebug(" Spill For Splitter Stopped. total_spill_row_num_: %ld ", total_spill_row_num_);
+    if (rss_mode_) {
+        TIME_NANO_OR_RAISE(total_write_time_, WriteSplitRssByRow());
     } else {
-        TIME_NANO_OR_RAISE(total_write_time_, WriteSplitByRow());
+        TIME_NANO_OR_RAISE(total_write_time_, WriteFinalRow(isSpill));
+        if (isSpill) {
+            TIME_NANO_OR_RAISE(total_write_time_, DeleteSpilledTmpFile());
+            LogsDebug(" Spill For Splitter Stopped. total_spill_row_num_: %ld ", total_spill_row_num_);
+        }
     }
+    partition_arena_.clear();
+    row_stopped_ = true;
     if (taskMemoryPool_ != nullptr) {
         taskMemoryPool_->releaseUnusedReservation();
     }
+    row_reservation_released_ = true;
     return 0;
 }

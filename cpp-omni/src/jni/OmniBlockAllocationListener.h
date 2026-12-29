@@ -88,6 +88,10 @@ class OmniBlockAllocationListener final : public AllocationListener {
     // reservationBlockSize. Must be set before the first reservation.
     void setBlockSize(int64_t blockSize);
 
+    // Read-only preview. A provisional or unmatched grant is not a reliable
+    // basis for bypassing a normal Spark request.
+    int64_t additionalReservation(int64_t diff, int64_t sparkGranted) const;
+
     // Reconcile bytes already repaid directly by the JVM MemoryTarget. This is
     // deliberately ledger-only: calling the delegate here would credit Spark a
     // second time. Exact repayments may leave a non-block-aligned reservation.
@@ -103,6 +107,7 @@ class OmniBlockAllocationListener final : public AllocationListener {
         int64_t peakCandidate;
     };
 
+    ReservationUpdate planReservationLocked(int64_t diff) const;
     ReservationUpdate updateReservation(int64_t diff);
     void finishReservation(const ReservationUpdate& update, bool succeeded);
 

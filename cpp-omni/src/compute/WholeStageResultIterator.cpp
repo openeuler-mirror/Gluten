@@ -11,8 +11,6 @@
 #include "compute/plannode_stats.h"
 #include "Runtime.h"
 
-#include <cstdlib>
-
 // Per-task pool TLS install at Next() is GONE. Under the Velox per-task pool
 // model, every allocator/buffer/Vector carries its owning pool at construction.
 // Native operator allocations driven by task_->Next() now route via the
@@ -21,19 +19,6 @@
 // pool); metrics come from task_ stats, not from memoryManager_.
 
 namespace omniruntime {
-namespace {
-bool IsEnvironmentSwitchEnabled(const char *name)
-{
-    const char *value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
-}
-
-bool IsReclaimSuccessTelemetryEnabled()
-{
-    return IsEnvironmentSwitchEnabled("OMNI_RECLAIM_VERBOSE") ||
-        IsEnvironmentSwitchEnabled("OMNI_RECLAIM_VERBOSE_SUCCESS");
-}
-} // namespace
 
 std::string BoolToString(const bool value)
 {
@@ -50,7 +35,17 @@ WholeStageResultIterator::WholeStageResultIterator(gluten::MemoryManager *memory
     scanNodeIds_(scanNodeIds), streamIds_(streamIds), scanInfos_(scanSplitInfos)
 {
     // Create task instance.
-    config::QueryConfig queryConfig(GetQueryContextConf(spillDir));
+    auto queryConf = GetQueryContextConf(spillDir);
+    // Preserve exact strings (capacity suffixes and empty CSV overrides) in this kernel only.
+    // QueryConfig resolves the operator policy and owns lazy pool initialization.
+    for (const auto *key : {"spark.omni.ub.pool.size", "spark.omni.ub.borrow.operators",
+                            "spark.omni.ub.sharedBhj.enabled"}) {
+        const auto entry = confMap.find(key);
+        if (entry != confMap.end()) {
+            queryConf.emplace(entry->first, entry->second);
+        }
+    }
+    config::QueryConfig queryConfig(queryConf);
     std::unordered_set<PlanNodeId> emptySet;
     PlanFragment planFragment{planNode, ExecutionStrategy::K_UNGROUPED, 1, emptySet};
     // Decode the per-task OmniTaskMemoryPool from the
@@ -406,12 +401,14 @@ void WholeStageResultIterator::buildMetricsForNative(
         metrics_->get(omniruntime::OmniMetrics::kOutputBytes)[metricIndex] = second->outputBytes;
 
         metrics_->get(omniruntime::OmniMetrics::kSpilledBytes)[metricIndex] = second->spilledBytes;
+        metrics_->get(omniruntime::OmniMetrics::kUbBorrowedBytes)[metricIndex] = second->ubBorrowedBytes;
+        metrics_->get(omniruntime::OmniMetrics::kUbBeforeReclaimBytes)[metricIndex] = second->ubBeforeReclaimBytes;
         metrics_->get(omniruntime::OmniMetrics::kSpilledRows)[metricIndex] = second->spilledRows;
         metrics_->get(omniruntime::OmniMetrics::kSpilledPartitions)[metricIndex] = second->spilledPartitions;
         metrics_->get(omniruntime::OmniMetrics::kCpuCount)[metricIndex] = second->cpuWallTiming.count;
         metrics_->get(omniruntime::OmniMetrics::kSpilledFiles)[metricIndex] = second->spilledFiles;
         if ((second->spilledBytes > 0 || second->spilledFiles > 0) &&
-            IsReclaimSuccessTelemetryEnabled()) {
+            omniruntime::telemetry::IsReclaimSuccessTelemetryEnabled()) {
             std::fprintf(stderr,
                 "[OMNI-METRICS] event=spill_snapshot index=%d operator=%s files=%u bytes=%lu rows=%lu\n",
                 metricIndex, entry.first.c_str(), second->spilledFiles,

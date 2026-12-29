@@ -3,7 +3,9 @@ package org.apache.gluten.execution
 import com.google.protobuf.{Any, StringValue}
 import io.substrait.proto.JoinRel
 import org.apache.gluten.backendsapi.BackendsApiManager
+import org.apache.gluten.backendsapi.omni.OmniMetricsApi
 import org.apache.gluten.extension.ValidationResult
+import org.apache.gluten.runtime.OmniUbConfig
 import org.apache.gluten.substrait.{JoinParams, SubstraitContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
@@ -14,6 +16,7 @@ import org.apache.spark.sql.execution.adaptive.BroadcastQueryStageExec
 import org.apache.spark.sql.execution.omni.OmniBroadcastCacheRpc
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.joins.BuildSideRelation
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 import scala.collection.Seq
@@ -21,24 +24,29 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
 case class OmniBroadcastHashJoinExecTransformer(
-    leftKeys: Seq[Expression], 
-    rightKeys: Seq[Expression], 
-    joinType: JoinType, 
-    buildSide: BuildSide, 
-    condition: Option[Expression], 
-    left: SparkPlan, 
-    right: SparkPlan, 
+    leftKeys: Seq[Expression],
+    rightKeys: Seq[Expression],
+    joinType: JoinType,
+    buildSide: BuildSide,
+    condition: Option[Expression],
+    left: SparkPlan,
+    right: SparkPlan,
     isNullAwareAntiJoin: Boolean,
     projectList: Seq[NamedExpression]              )
   extends BroadcastHashJoinExecTransformerBase(
-    leftKeys, 
-    rightKeys, 
-    joinType, 
-    buildSide, 
-    condition, 
-    left, 
-    right, 
+    leftKeys,
+    rightKeys,
+    joinType,
+    buildSide,
+    condition,
+    left,
+    right,
     isNullAwareAntiJoin) {
+
+  // BHJ does not use SHJ UB borrow/spill lists; omit inapplicable UB metrics on the plan node.
+  @transient override lazy val metrics: Map[String, SQLMetric] =
+    OmniMetricsApi.withoutUbMetrics(
+      BackendsApiManager.getMetricsApiInstance.genHashJoinTransformerMetrics(sparkContext))
 
   private def materializedExchange(plan: SparkPlan): Option[ColumnarBroadcastExchangeExec] = {
     plan match {
@@ -59,12 +67,16 @@ case class OmniBroadcastHashJoinExecTransformer(
     .filter(_.nonEmpty)
     .map { exchangeKey =>
       OmniBroadcastCacheRpc.openExecution(exchangeKey.split(":", 4)(2))
-      val signature = Seq(
+      val sharedKeys = if (OmniUbConfig.current.sharedBhj) {
+        Seq(OmniSharedBroadcastKey.signature(buildKeyExprs, buildPlan.output),
+          OmniSharedBroadcastKey.signature(streamedKeyExprs, streamedPlan.output))
+      } else Seq.empty
+      val signature = (Seq(
         joinType.toString,
         buildSide.toString,
         isNullAwareAntiJoin.toString,
         buildKeyExprs.map(_.canonicalized.sql).mkString("[", ",", "]"),
-        condition.map(_.canonicalized.sql).getOrElse(""))
+        condition.map(_.canonicalized.sql).getOrElse("")) ++ sharedKeys)
         .map(value => value.length + ":" + value)
         .mkString
       val digest = MessageDigest.getInstance("SHA-256")
@@ -79,11 +91,11 @@ case class OmniBroadcastHashJoinExecTransformer(
   // generation asks for the current SQL execution. A reused SparkPlan may run
   // under a later execution ID with the same broadcast materialization.
   override lazy val buildHashTableId: String = currentBuildHashTableId
-    
+
   override protected lazy val substraitJoinType: JoinRel.JoinType = joinType match {
     case _: InnerLike =>
       JoinRel.JoinType.JOIN_TYPE_INNER
-    case FullOuter => 
+    case FullOuter =>
       JoinRel.JoinType.JOIN_TYPE_OUTER
     case LeftOuter =>
       JoinRel.JoinType.JOIN_TYPE_LEFT
@@ -114,7 +126,7 @@ case class OmniBroadcastHashJoinExecTransformer(
     val streamedPlanContext = streamedPlan.asInstanceOf[TransformSupport].transform(context)
     val (inputStreamedRelNode, inputStreamedOutput) =
       (streamedPlanContext.root, streamedPlanContext.outputAttributes)
-    
+
     val buildPlanContext = buildPlan.asInstanceOf[TransformSupport].transform(context)
     val (inputBuildRelNode, inputBuildOutput) =
       (buildPlanContext.root, buildPlanContext.outputAttributes)
@@ -169,40 +181,23 @@ case class OmniBroadcastHashJoinExecTransformer(
 
   override def genJoinParameters(): Any = {
     val (isBHJ, isNullAwareAntiJoin, buildHashTableId) = genJoinParametersInternal()
-    // Start with "JoinParameters:"
-    val joinParametersStr = new StringBuffer("JoinParameters:")
-    // isBHJ: 0 for SHJ, 1 for BHJ
-    // isNullAwareAntiJoin: 0 for false, 1 for true
-    // buildHashTableId: the unique id for the hash table of build plan
-    // isBuildLeft: 0 for BuildLeft, 1 for BuildRight
-    joinParametersStr
-      .append("isBHJ=")
-      .append(isBHJ)
-      .append("\n")
-      .append("isNullAwareAntiJoin=")
-      .append(isNullAwareAntiJoin)
-      .append("\n")
-      .append("buildHashTableId=")
-      .append(buildHashTableId)
-      .append("\n")
-      .append("isBuildLeft=")
-      .append(isBuildLeft)
-      .append("\n")
-      .append("isExistenceJoin=")
-      .append(if (joinType.isInstanceOf[ExistenceJoin]) 1 else 0)
-      .append("\n")
-    val message = StringValue
-      .newBuilder()
-      .setValue(joinParametersStr.toString)
-      .build()
-    BackendsApiManager.getTransformerApiInstance.packPBMessage(message)
+    val isExistenceJoin = if (joinType.isInstanceOf[ExistenceJoin]) 1 else 0
+    // isBHJ: 0 for SHJ, 1 for BHJ; isBuildLeft: 1 for BuildLeft, 0 for BuildRight
+    val params =
+      s"JoinParameters:isBHJ=$isBHJ\n" +
+        s"isNullAwareAntiJoin=$isNullAwareAntiJoin\n" +
+        s"buildHashTableId=$buildHashTableId\n" +
+        s"isBuildLeft=$isBuildLeft\n" +
+        s"isExistenceJoin=$isExistenceJoin\n"
+    BackendsApiManager.getTransformerApiInstance.packPBMessage(
+      StringValue.newBuilder().setValue(params).build())
   }
 
   override def genJoinParametersInternal(): (Int, Int, String) = {
     (1, if (isNullAwareAntiJoin) 1 else 0, currentBuildHashTableId)
   }
 
-  override protected def withNewChildrenInternal(newLeft: SparkPlan, newRight: SparkPlan): SparkPlan = 
+  override protected def withNewChildrenInternal(newLeft: SparkPlan, newRight: SparkPlan): SparkPlan =
     copy(left = newLeft, right = newRight)
 
   /**
@@ -214,7 +209,12 @@ case class OmniBroadcastHashJoinExecTransformer(
   override def columnarInputRDDs: Seq[RDD[ColumnarBatch]] = {
     val streamedRDD = getColumnarInputRDDs(streamedPlan)
     val broadcast = buildPlan.executeBroadcast[BuildSideRelation]()
-    val broadcastRDD = OmniBroadcastBuildSideRDD(sparkContext, broadcast)
+    // A broadcast can outlive its first SQL execution. Pass the same current exchange
+    // prefix as the native plan, not the execution id at initial publication.
+    val cachePrefix = if (OmniUbConfig.current.sharedBhj) {
+      materializedExchange(buildPlan).map(_.broadcastCacheKey).getOrElse("")
+    } else ""
+    val broadcastRDD = OmniBroadcastBuildSideRDD(sparkContext, broadcast, cachePrefix)
     streamedRDD :+ broadcastRDD
   }
 }

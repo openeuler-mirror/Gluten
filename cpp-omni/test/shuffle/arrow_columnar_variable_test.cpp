@@ -35,6 +35,7 @@
 #include "gtest/gtest.h"
 #include "../utils/test_utils.h"
 #include <cstdlib>
+#include "arrow_columnar_test_util.h"
 #include <string>
 #include <memory>
 #include <set>
@@ -57,8 +58,9 @@ TEST(ArrowColumnarVariable, VarcharBuffersBuilt)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_buffers";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_buffers", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // Build VectorBatch: PID + INT + VARCHAR
     using namespace omniruntime::vec;
@@ -84,13 +86,14 @@ TEST(ArrowColumnarVariable, VarcharBuffersBuilt)
     Test_splitter_stop(splitterAddr);
 
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
 
-    // 检查 partition_arrow_batch_ 中每个非空批的变长列 buffer 结构
+    // 检查落盘文件中每个非空批的变长列 buffer 结构
     // Schema: INT(2 buf) + VARCHAR(3 buf)
     // buffers[0]=validity(int), buffers[1]=values(int)
     // buffers[2]=validity(varchar), buffers[3]=offsets(varchar), buffers[4]=values(varchar)
     bool foundVarchar = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             if (b.rowCount > 0) {
                 ASSERT_GE(b.buffers.size(), 5u) << "Expected at least 5 buffers (2 INT + 3 VARCHAR)";
@@ -134,8 +137,9 @@ TEST(ArrowColumnarVariable, VarcharWithNull)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_null";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_null", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // Build VectorBatch: PID + INT + VARCHAR（VARCHAR 含 null）
     using namespace omniruntime::vec;
@@ -165,13 +169,14 @@ TEST(ArrowColumnarVariable, VarcharWithNull)
     Test_splitter_stop(splitterAddr);
 
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
 
     // 含 null 变长列：buffers[2] = validity bitmap 应非空
     // Schema: INT(2 buf) + VARCHAR(3 buf)
     // buffers[0]=validity(int), buffers[1]=values(int)
     // buffers[2]=validity(varchar), buffers[3]=offsets(varchar), buffers[4]=values(varchar)
     bool foundValidity = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             if (b.rowCount > 0 && b.buffers.size() >= 3 && b.buffers[2] != nullptr) {
                 // validity bitmap size 应为 (rowCount + 7) / 8 字节
@@ -222,8 +227,9 @@ TEST(ArrowColumnarVariable, StringViewEncodingsSurviveAcrossBatches)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_string_view_encodings";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_string_view_encodings", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     using namespace omniruntime::vec;
     const std::string dictEntries[] = {"dict_a", "dictionary_entry_longer_than_inline", ""};
@@ -267,8 +273,9 @@ TEST(ArrowColumnarVariable, StringViewEncodingsSurviveAcrossBatches)
     EXPECT_EQ(splitter->RetainedVarcharVectorCount(), static_cast<size_t>(numBatches));
     Test_splitter_stop(splitterAddr);
 
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
     std::multiset<std::tuple<std::string, std::string, std::string>> actual;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& batch : batches) {
             if (batch.rowCount == 0) {
                 continue;
@@ -361,8 +368,9 @@ TEST(ArrowColumnarVariable, SmallStringViewBatchWithLargeBufferIsCopied)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_string_view_small_batch";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_string_view_small_batch", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     using namespace omniruntime::vec;
     std::multiset<std::string> expected;
@@ -389,8 +397,9 @@ TEST(ArrowColumnarVariable, SmallStringViewBatchWithLargeBufferIsCopied)
     EXPECT_EQ(splitter->RetainedVarcharVectorCount(), 0u);
     Test_splitter_stop(splitterAddr);
 
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
     std::multiset<std::string> actual;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& batch : batches) {
             if (batch.rowCount == 0) {
                 continue;
@@ -411,13 +420,19 @@ TEST(ArrowColumnarVariable, SmallStringViewBatchWithLargeBufferIsCopied)
 }
 
 namespace {
-// Every cached row of a three-column variable-width schema, NULL read back as a zero-width slot.
-std::multiset<std::tuple<std::string, std::string, std::string>> CachedRows(Splitter *splitter)
+// Every flushed row of a three-column variable-width schema, NULL read back as a zero-width slot.
+std::multiset<std::tuple<std::string, std::string, std::string>> CachedRows(
+    const std::string &path, Splitter *splitter)
 {
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
     std::multiset<std::tuple<std::string, std::string, std::string>> rows;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& batch : batches) {
             if (batch.rowCount == 0) {
+                continue;
+            }
+            EXPECT_GE(batch.buffers.size(), 9u);
+            if (batch.buffers.size() < 9u) {
                 continue;
             }
             auto column = [&batch](int32_t col, int32_t row) {
@@ -450,8 +465,9 @@ TEST(ArrowColumnarVariable, VarcharDictionaryAndConstEncodingsAcrossBatches)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_varchar_encodings";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_varchar_encodings", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     using namespace omniruntime::vec;
     using VarcharVector = Vector<LargeStringContainer<std::string_view>>;
@@ -495,7 +511,7 @@ TEST(ArrowColumnarVariable, VarcharDictionaryAndConstEncodingsAcrossBatches)
 
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
     Test_splitter_stop(splitterAddr);
-    EXPECT_EQ(CachedRows(splitter), expected);
+    EXPECT_EQ(CachedRows(path, splitter), expected);
 
     Test_splitter_close(splitterAddr);
     delete[] inputDataTypes.inputDataPrecisions;

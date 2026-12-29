@@ -173,7 +173,7 @@ object OmniMetricsUtil extends Logging {
       numWrittenFiles += metrics.getNumWrittenFiles
   }
 
-    new OperatorMetrics(
+    val merged = new OperatorMetrics(
       inputRows,
       inputVectors,
       inputBytes,
@@ -228,6 +228,8 @@ object OmniMetricsUtil extends Logging {
       lookupAddInputTime,
       lookupGetOutputTime
     )
+    operatorMetrics.forEach(m => merged.addUbMetrics(m))
+    merged
   }
 
   // FIXME: Metrics updating code is too magical to maintain. Tree-walking algorithm should be made

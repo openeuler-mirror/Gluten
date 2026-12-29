@@ -34,6 +34,7 @@
 
 #include "gtest/gtest.h"
 #include "jni/OmniSparkAllocationListener.h"
+#include "memory/OmniPoolAllocationListener.h"
 #include "memory/reservation_denied.h"
 #include "memory/OmniMemoryManager.h"
 #include "memory/RuntimeMemoryHelper.h"
@@ -54,6 +55,12 @@ namespace {
 static jmethodID g_callLongMethodId = nullptr;
 static jlong     g_callLongMethodArg = 0;
 static int       g_callLongMethodCalls = 0;
+static int g_probeLookups = 0;
+static bool g_probeMissing = false;
+static bool g_probeLookupThrows = false;
+static bool g_probeThrows = false;
+static bool g_reservationThrows = false;
+static jlong g_probedBytes = 0;
 
 // Controls the bytes the mock reports Spark "granted" (the reserve/unreserve(J)J
 // return). When g_callLongMethodEcho is true the mock echoes the requested amount
@@ -83,6 +90,8 @@ static int       g_exceptionClearCalls = 0;
 // Shared recorder: stores which method/arg was passed and returns the configured
 // grant (echo = full grant; else g_callLongMethodReturn for partial/zero grant).
 static jlong MockCallLongRecord(jmethodID mid, jlong arg) {
+    EXPECT_FALSE(g_exceptionPending);
+    if (g_reservationThrows) g_exceptionPending = JNI_TRUE;
     g_callLongMethodId = mid;
     g_callLongMethodArg = arg;
     g_callLongMethodCalls++;
@@ -129,17 +138,36 @@ static void MockDeleteGlobalRef(JNIEnv*, jobject) {
     // no-op in tests
 }
 
-static jclass MockFindClass(JNIEnv*, const char*) {
+static jclass MockFindClass(JNIEnv*, const char* name) {
+    if (name && std::strcmp(name, "java/lang/NoSuchMethodError") == 0) {
+        return reinterpret_cast<jclass>(uintptr_t{0x11});
+    }
     return reinterpret_cast<jclass>(uintptr_t{0x10});
 }
-static jmethodID MockGetMethodID(JNIEnv*, jclass, const char*, const char*) {
+static jmethodID MockGetMethodID(JNIEnv*, jclass, const char* name, const char* sig) {
+    if (std::strcmp(name, "wouldSpill") == 0) {
+        EXPECT_STREQ(sig, "(J)Z");
+        ++g_probeLookups;
+        if (g_probeMissing || g_probeLookupThrows) {
+            g_exceptionPending = JNI_TRUE;
+            return nullptr;
+        }
+        return reinterpret_cast<jmethodID>(uintptr_t{0x21});
+    }
     return reinterpret_cast<jmethodID>(uintptr_t{0x20});
+}
+static jboolean MockCallBooleanMethodV(JNIEnv*, jobject, jmethodID mid, va_list args) {
+    EXPECT_EQ(mid, reinterpret_cast<jmethodID>(uintptr_t{0x21}));
+    g_probedBytes = va_arg(args, jlong);
+    if (g_probeThrows) g_exceptionPending = JNI_TRUE;
+    return g_probedBytes >= (jlong{6} << 30) ? JNI_TRUE : JNI_FALSE;
 }
 static void MockDeleteLocalRef(JNIEnv*, jobject) {}
 static jthrowable MockExceptionOccurred(JNIEnv*) {
     return reinterpret_cast<jthrowable>(uintptr_t{0x30});
 }
-static jboolean MockIsInstanceOf(JNIEnv*, jobject, jclass) {
+static jboolean MockIsInstanceOf(JNIEnv*, jobject, jclass type) {
+    if (type == reinterpret_cast<jclass>(uintptr_t{0x11})) return g_probeMissing ? JNI_TRUE : JNI_FALSE;
     return g_exceptionIsDenial ? JNI_TRUE : JNI_FALSE;
 }
 static jobject MockCallObjectMethodV(JNIEnv*, jobject, jmethodID, va_list) {
@@ -159,6 +187,8 @@ static JNINativeInterface_* MakeNativeInterface() {
     // Set the function pointers our listener calls.
     // Offsets match JNI 1.8 spec (stable across JDK 8+).
     iface.FindClass = MockFindClass;
+    iface.GetObjectClass = [](JNIEnv* env, jobject) { return MockFindClass(env, nullptr); };
+    iface.CallBooleanMethodV = MockCallBooleanMethodV;
     iface.GetMethodID = MockGetMethodID;
     iface.DeleteLocalRef = MockDeleteLocalRef;
     iface.ExceptionOccurred = MockExceptionOccurred;
@@ -207,6 +237,12 @@ static JNIInvokeInterface_* MakeInvokeInterface() {
 // Helper: reset all per-test state before each test.
 // ============================================================================
 static void ResetState() {
+    g_probeLookups = 0;
+    g_probeMissing = false;
+    g_probeLookupThrows = false;
+    g_probeThrows = false;
+    g_reservationThrows = false;
+    g_probedBytes = 0;
     g_callLongMethodId    = nullptr;
     g_callLongMethodArg   = 0;
     g_callLongMethodCalls = 0;
@@ -369,6 +405,88 @@ TEST(OmniSparkAllocationListener, ManagerShrinkLeavesReservedHeadroomUntouched) 
 // ============================================================================
 // TEST 1 — signed-delta dispatch
 // ============================================================================
+TEST(OmniSparkAllocationListener, ProbeIsReadOnlyAndNeverAttachesOrReplays) {
+    ResetState();
+    MockJni jni;
+    gluten::OmniSparkAllocationListener listener(jni.vm(), kListenerObj, kReserveId, kUnreserveId);
+    constexpr int64_t cap = int64_t{6} << 30;
+    g_callLongMethodEcho = true;
+    EXPECT_FALSE(listener.wouldSpill(0));
+    g_getEnvReturnCode = JNI_EVERSION;
+    EXPECT_THROW(listener.wouldSpill(cap), std::runtime_error);
+    g_getEnvReturnCode = JNI_EDETACHED;
+    EXPECT_FALSE(listener.wouldSpill(cap));
+    listener.allocationChanged(17);
+    g_getEnvReturnCode = JNI_OK;
+    EXPECT_FALSE(listener.wouldSpill(cap));
+    EXPECT_EQ(g_probeLookups, 0);
+    EXPECT_EQ(g_callLongMethodCalls, 0);
+    listener.allocationChanged(0); // existing attached replay
+    EXPECT_EQ(g_callLongMethodCalls, 1);
+    EXPECT_EQ(g_callLongMethodArg, 17);
+    EXPECT_FALSE(listener.wouldSpill(cap - 1));
+    EXPECT_TRUE(listener.wouldSpill(cap));
+    EXPECT_EQ(g_probedBytes, cap);
+    EXPECT_EQ(g_probeLookups, 1);
+    EXPECT_EQ(g_callLongMethodCalls, 1);
+    EXPECT_EQ(listener.currentBytes(), 17);
+    EXPECT_EQ(listener.peakBytes(), 17);
+}
+
+TEST(OmniSparkAllocationListener, PendingExceptionIsPreservedAndMissingProbeIsOptional) {
+    ResetState();
+    MockJni jni;
+    gluten::OmniSparkAllocationListener listener(jni.vm(), kListenerObj, kReserveId, kUnreserveId);
+    g_exceptionPending = JNI_TRUE;
+    EXPECT_FALSE(listener.wouldSpill(1));
+    EXPECT_THROW(listener.allocationChanged(1), std::runtime_error);
+    EXPECT_EQ(g_exceptionPending, JNI_TRUE);
+    EXPECT_EQ(g_exceptionClearCalls, 0);
+    EXPECT_EQ(g_probeLookups, 0);
+    EXPECT_EQ(g_callLongMethodCalls, 0);
+    g_exceptionPending = JNI_FALSE;
+    g_probeMissing = true;
+    EXPECT_FALSE(listener.wouldSpill(int64_t{6} << 30));
+    EXPECT_FALSE(listener.wouldSpill(1));
+    EXPECT_EQ(g_probeLookups, 1);
+    EXPECT_EQ(g_exceptionPending, JNI_FALSE);
+    EXPECT_EQ(g_exceptionClearCalls, 1);
+    EXPECT_EQ(g_probedBytes, 0);
+    g_callLongMethodEcho = true;
+    listener.allocationChanged(11);
+    EXPECT_EQ(listener.currentBytes(), 11);
+    EXPECT_EQ(g_callLongMethodCalls, 1);
+}
+
+TEST(OmniSparkAllocationListener, ProbeFailuresPropagateThroughPoolWithoutGrantOrDenial) {
+    constexpr int64_t cap = int64_t{6} << 30;
+    for (bool lookup : {false, true}) {
+        ResetState();
+        MockJni jni;
+        gluten::OmniSparkAllocationListener listener(jni.vm(), kListenerObj, kReserveId, kUnreserveId);
+        gluten::OmniPoolAllocationListener pool(listener, [&](int64_t bytes) { return listener.wouldSpill(bytes); });
+        g_probeLookupThrows = lookup;
+        g_probeThrows = !lookup; // mock returns JNI_TRUE with an exception
+        g_exceptionIsDenial = !lookup;
+        g_exceptionMessage = lookup ? "java.lang.OutOfMemoryError: probe lookup" : "Spark reservation denied";
+        try {
+            (void)pool.wouldSpill(cap);
+            FAIL() << "a probe exception must abort the request";
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(dynamic_cast<const omniruntime::mem::ReservationDenied*>(&error), nullptr);
+            EXPECT_STREQ(error.what(), g_exceptionMessage);
+        }
+        EXPECT_EQ(g_exceptionPending, JNI_FALSE);
+        EXPECT_EQ(g_exceptionClearCalls, 1);
+        EXPECT_EQ(g_callLongMethodCalls, 0);
+        EXPECT_EQ(pool.currentBytes(), 0);
+        EXPECT_EQ(pool.peakBytes(), 0);
+        g_probeLookupThrows = g_probeThrows = false;
+        EXPECT_TRUE(pool.wouldSpill(cap));
+        EXPECT_EQ(g_probeLookups, lookup ? 2 : 1); // retry failed lookup only
+    }
+}
+
 TEST(OmniSparkAllocationListener, DeltaSignDispatch_ReqList01) {
     ResetState();
     // Spark grants exactly what is requested (full grant). The listener honours the
@@ -401,6 +519,7 @@ TEST(OmniSparkAllocationListener, DeltaSignDispatch_ReqList01) {
     g_callLongMethodCalls = 0;
     listener.allocationChanged(0);
     EXPECT_EQ(g_callLongMethodCalls, 0) << "zero delta must not produce a JNI call";
+    EXPECT_EQ(g_probeLookups, 0) << "normal reservations must never resolve the optional probe";
 }
 
 // ============================================================================
@@ -450,7 +569,7 @@ TEST(OmniSparkAllocationListener, ClearJavaExceptionBeforeThrow_ReqJni02) {
         jni.vm(), kListenerObj, kReserveId, kUnreserveId);
 
     // Simulate Spark TMM denial: CallLongMethod leaves a pending Java exception.
-    g_exceptionPending    = JNI_TRUE;
+    g_reservationThrows = true;
     g_exceptionClearCalls = 0;
 
     EXPECT_THROW(listener.allocationChanged(1024), omniruntime::mem::ReservationDenied);
@@ -509,7 +628,7 @@ TEST(OmniSparkAllocationListener, FatalJavaFailurePreservesCauseAndIsNotDenial) 
     ResetState();
     MockJni jni;
     gluten::OmniSparkAllocationListener listener(jni.vm(), kListenerObj, kReserveId, kUnreserveId);
-    g_exceptionPending = JNI_TRUE;
+    g_reservationThrows = true;
     g_exceptionIsDenial = false;
     g_exceptionMessage = "java.lang.RuntimeException: JOIN_SPILL_WRITE_FAILED";
     try {
@@ -530,7 +649,7 @@ TEST(OmniSparkAllocationListener, DeferredReplayDoesNotSwallowFatalJavaFailure) 
     g_getEnvReturnCode = JNI_EDETACHED;
     listener.allocationChanged(1024);
     g_getEnvReturnCode = JNI_OK;
-    g_exceptionPending = JNI_TRUE;
+    g_reservationThrows = true;
     g_exceptionIsDenial = false;
     g_exceptionMessage = "java.lang.RuntimeException: spill disk failure";
     EXPECT_THROW(listener.allocationChanged(0), std::runtime_error);

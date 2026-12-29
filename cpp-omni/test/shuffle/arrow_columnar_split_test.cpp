@@ -29,6 +29,7 @@
 
 #include "gtest/gtest.h"
 #include "../utils/test_utils.h"
+#include "arrow_columnar_test_util.h"
 #include <string>
 
 static std::string tmpShuffleFilePath = "/tmp/shuffleTests/arrow_split_test";
@@ -46,8 +47,9 @@ TEST(ArrowColumnarSplit, FixedWidthPartitionLengthsCorrect)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_fw_partlen";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "lz4", tmpShuffleFilePath + "_fw_partlen", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // 喂 5 批，每批 100 行
     for (int b = 0; b < 5; ++b) {
@@ -57,10 +59,13 @@ TEST(ArrowColumnarSplit, FixedWidthPartitionLengthsCorrect)
     Test_splitter_stop(splitterAddr);
 
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
-    // partition_arrow_batch_ 各 pid 各批 rowCount 之和 > 0，且分区数 = 4
-    int64_t cachedRows = splitter->TotalCachedArrowRows();
-    EXPECT_GT(cachedRows, 0);
-    EXPECT_EQ(splitter->ArrowCachedBatches().size(), static_cast<size_t>(numPartitions));
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
+    int64_t writtenRows = 0;
+    for (const auto& batches : parsed.batches) {
+        for (const auto& b : batches) writtenRows += b.rowCount;
+    }
+    EXPECT_EQ(writtenRows, 500);
+    EXPECT_EQ(parsed.batches.size(), static_cast<size_t>(numPartitions));
 
     Test_splitter_close(splitterAddr);
     delete[] inputDataTypes.inputDataPrecisions;
@@ -84,8 +89,9 @@ TEST(ArrowColumnarSplit, BatchAlignedRowsSumToInput)
     // 不设置低 spill 阈值（使用默认值），让数据留在内存中，
     // 这样 TotalCachedArrowRows() 才能验证缓存批行数之和 = 输入行数。
     // （低阈值会触发 SpillToTmpFile → 清空 partition_arrow_batch_，导致 cachedRows=0）
+    const std::string path = tmpShuffleFilePath + "_fw_align";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_fw_align", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     int totalRows = 0;
     for (int b = 0; b < 3; ++b) {
@@ -97,8 +103,15 @@ TEST(ArrowColumnarSplit, BatchAlignedRowsSumToInput)
     Test_splitter_stop(splitterAddr);
 
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
-    int64_t cachedRows = splitter->TotalCachedArrowRows();
-    EXPECT_EQ(cachedRows, static_cast<int64_t>(totalRows));
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
+    int64_t writtenRows = 0;
+    for (const auto& batches : parsed.batches) {
+        for (const auto& b : batches) {
+            EXPECT_GT(b.rowCount, 0);
+            writtenRows += b.rowCount;
+        }
+    }
+    EXPECT_EQ(writtenRows, static_cast<int64_t>(totalRows));
 
     Test_splitter_close(splitterAddr);
     delete[] inputDataTypes.inputDataPrecisions;
@@ -120,8 +133,9 @@ TEST(ArrowColumnarSplit, ValidityBitmapPresentForNullColumn)
     inputDataTypes.inputDataPrecisions = new uint32_t[numCols]{};
     inputDataTypes.inputDataScales = new uint32_t[numCols]{};
 
+    const std::string path = tmpShuffleFilePath + "_fw_null";
     long splitterAddr = Test_splitter_nativeMake("hash", numPartitions, inputDataTypes, numCols,
-        1024, "uncompressed", tmpShuffleFilePath + "_fw_null", 0, "/tmp/shuffleTests");
+        1024, "uncompressed", path, 0, "/tmp/shuffleTests");
 
     // 构造含 null 的 VectorBatch：PID 列 + 1 个定宽 INT 列（部分 null）
     using namespace omniruntime::vec;
@@ -144,9 +158,10 @@ TEST(ArrowColumnarSplit, ValidityBitmapPresentForNullColumn)
     Test_splitter_stop(splitterAddr);
 
     auto* splitter = reinterpret_cast<Splitter*>(splitterAddr);
-    // 至少一个缓存批的 validity buffer 非 nullptr（因含 null，定宽 buffers[0] = validity）
+    auto parsed = shuffle_test::ReadColumnarPartitionBatches(path, splitter->PartitionLengths());
+    // 至少一个落盘批的 validity buffer 非 nullptr（因含 null，定宽 buffers[0] = validity）
     bool foundValidity = false;
-    for (const auto& batches : splitter->ArrowCachedBatches()) {
+    for (const auto& batches : parsed.batches) {
         for (const auto& b : batches) {
             // 定宽列 buffers 顺序 = [validity, values]
             if (b.buffers.size() >= 2 && b.buffers[0] != nullptr) {

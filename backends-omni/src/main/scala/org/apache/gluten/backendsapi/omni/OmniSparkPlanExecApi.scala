@@ -19,6 +19,7 @@ package org.apache.gluten.backendsapi.omni
 import org.apache.gluten.backendsapi.SparkPlanExecApi
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution._
+import org.apache.gluten.runtime.OmniUbConfig
 import org.apache.gluten.expression.{ExpressionConverter, ExpressionMappings, ExpressionNames, ExpressionTransformer, GenericExpressionTransformer, LiteralTransformer, OmniAliasTransformer, OmniFromUnixTimeTransformer, OmniGetStructFieldTransformer, OmniHashExpressionTransformer, OmniUnixTimestampTransformer, Sig}
 import org.apache.gluten.expression.aggregate.OmniHLLAdapter
 import org.apache.gluten.extension.columnar.FallbackTags
@@ -37,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{AllTuples, BroadcastMode, P
 import org.apache.spark.sql.execution.{ColumnarWriteFilesExec, FileSourceScanExec, GenerateExec, OmniColumnarShuffleExchangeExec, OmniColumnarWriteFilesExec, OmniExecUtil, SparkPlan}
 import org.apache.spark.sql.execution.datasources.{FileFormat, HadoopFsRelation}
 import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.OmniSharedBroadcastManager
 import org.apache.spark.sql.execution.joins.BuildSideRelation
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.window.WindowGroupLimitMode
@@ -386,13 +388,13 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       right: SparkPlan,
       isSkewJoin: Boolean): ShuffledHashJoinExecTransformerBase = {
     OmniShuffledHashJoinExecTransformer(
-      leftKeys, 
-      rightKeys, 
-      joinType, 
-      buildSide, 
-      condition, 
-      left, 
-      right, 
+      leftKeys,
+      rightKeys,
+      joinType,
+      buildSide,
+      condition,
+      left,
+      right,
       isSkewJoin,
       null
     )
@@ -409,10 +411,10 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       right: SparkPlan,
       isNullAwareAntiJoin: Boolean): BroadcastHashJoinExecTransformerBase = {
     OmniBroadcastHashJoinExecTransformer(
-      leftKeys, 
+      leftKeys,
       rightKeys,
       joinType,
-      buildSide, 
+      buildSide,
       condition,
       left,
       right,
@@ -670,19 +672,37 @@ class OmniSparkPlanExecApi extends SparkPlanExecApi {
       dataSize: SQLMetric,
       broadcastCacheKey: String): BuildSideRelation = {
 
-    val input = OmniExecUtil.buildSideRDD(mode, child)
-      .collect()
-    dataSize.add(input.map(_.getBatches.length).sum)
-    numOutputRows.add(input.map(_.getRowNum).sum)
+    val ub = OmniUbConfig.current
+    val build = OmniExecUtil.buildSideRDD(mode, child)
+    val input = if (ub.sharedBhj && OmniSharedBroadcastBuildSideRelation.eligible(
+        mode, child.output)) {
+      // Use the existing collect job. Probe-only and late executors check before Acquire.
+      val domain = OmniSharedBroadcastManager.publisherDomain(child.session.sparkContext)
+      build.mapPartitions { batches =>
+        if (batches.hasNext) OmniSharedBroadcastManager.requireLocalDomain(domain)
+        batches
+      }.collect()
+    } else build.collect()
+    // Accumulate in Long to avoid Int overflow before checking Spark's 8 GiB limit.
+    val bytes = input.foldLeft(0L)(_ + _.getBatches.length)
+    val rows = input.foldLeft(0L)(_ + _.getRowNum)
+    dataSize.add(bytes)
+    numOutputRows.add(rows)
     if (dataSize.value >= BroadcastExchangeExec.MAX_BROADCAST_TABLE_BYTES) {
       throw new SparkException(
         s"Cannot broadcast the table that is larger than 8GB: ${dataSize.value >> 30} GB")
     }
 
-    val relation = OmniColumnarBuildSideRelation(
-      mode, child.output, input.map(_.getBatches), broadcastCacheKey = broadcastCacheKey)
+    if (ub.sharedBhj) {
+      OmniSharedBroadcastBuildSideRelation.tryCreate(
+        mode, child.output, input, rows, child.session.sparkContext, ub) match {
+        case Some(shared) => return shared
+        case None => // The original serialized input is still intact for ordinary broadcast.
+      }
+    }
     // todo: add EmptyHashedRelation & HashedRelationWithAllNullKeys
-    relation
+    OmniColumnarBuildSideRelation(
+      mode, child.output, input.map(_.getBatches), broadcastCacheKey = broadcastCacheKey)
   }
 
   /** Create ColumnarWriteFilesExec */

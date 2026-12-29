@@ -44,6 +44,10 @@ trait OmniRuntime {
 }
 
 object OmniRuntime {
+  // Shutdown hint only. Never read this flag when resolving another task's permissions.
+  @volatile private var ubUsed = false
+  private[gluten] def mayHaveUsedUb: Boolean = ubUsed
+
   private final class CachedConf(
       val context: TaskContext,
       val backendName: String,
@@ -64,14 +68,18 @@ object OmniRuntime {
     }
     // SQLConf in executor task threads may omit application SparkConf entries.
     // Keep SparkConf as the base and let explicit SQL session settings win.
-    val runtimeConf =
-      Option(SparkEnv.get).map(_.conf.getAll.toMap).getOrElse(Map.empty[String, String]) ++
-        SQLConf.get.getAllConfs
-    val values = GlutenConfig.getOmniConf(backendName, GlutenConfigUtil.parseConfig(runtimeConf))
+    val application = Option(SparkEnv.get).map(_.conf.getAll.toMap)
+      .getOrElse(Map.empty[String, String])
+    val session = SQLConf.get.getAllConfs
+    val ub = OmniUbConfig.parse(application.get, session.get)
+    val nativeConf = GlutenConfig.getOmniConf(
+      backendName, GlutenConfigUtil.parseConfig(application ++ session))
+    ub.writeTo(nativeConf)
+    if (ub.enabled && !ubUsed) ubUsed = true
     // Native side resolves the StringView audit mode from the runtime conf (once per task).
-    values.put(org.apache.gluten.backendsapi.omni.StringViewAudit.ModeKey,
+    nativeConf.put(org.apache.gluten.backendsapi.omni.StringViewAudit.ModeKey,
       org.apache.gluten.backendsapi.omni.StringViewAudit.mode)
-    val bytes = ConfigUtil.serialize(values)
+    val bytes = ConfigUtil.serialize(nativeConf)
     if (context != null) {
       cachedConf.set(new CachedConf(context, backendName, bytes))
     }

@@ -89,6 +89,10 @@ public class Metrics implements IMetrics {
     /** bytes written for spilling */
     private long[] spilledBytes;
 
+    // Optional native UB borrow columns.
+    private long[] ubBorrowedBytes;
+    private long[] ubBeforeReclaimBytes;
+
     /** total rows written for spilling */
     private long[] spilledRows;
 
@@ -292,8 +296,7 @@ public class Metrics implements IMetrics {
         long[] lookupOutputRows,
         long[] lookupNumOutputVecBatches,
         long[] lookupAddInputTime,
-        long[] lookupGetOutputTime
-        ) {
+        long[] lookupGetOutputTime) {
         this.inputRows = inputRows;
         this.numInputVecBatches = numInputVecBatches;
         this.inputBytes = inputBytes;
@@ -402,6 +405,15 @@ public class Metrics implements IMetrics {
         return spilledBytes;
     }
 
+    void setUbMetrics(long[] borrowed, long[] beforeReclaim) {
+        int count = inputRows.length;
+        if (borrowed.length != count || beforeReclaim.length != count) {
+            throw new IllegalArgumentException("UB metric columns must match the native operator count");
+        }
+        ubBorrowedBytes = borrowed;
+        ubBeforeReclaimBytes = beforeReclaim;
+    }
+
     public long[] getSpilledRows() {
         return spilledRows;
     }
@@ -501,7 +513,7 @@ public class Metrics implements IMetrics {
             throw new GlutenException("Invalid index.");
         }
 
-        return new OperatorMetrics(
+        OperatorMetrics result = new OperatorMetrics(
             inputRows[index],
             numInputVecBatches[index],
             inputBytes[index],
@@ -555,6 +567,10 @@ public class Metrics implements IMetrics {
             lookupGetOutputTime[index],
             lookupAddInputTime[index]
         );
+        if (ubBorrowedBytes != null) {
+            result.addUbMetrics(ubBorrowedBytes[index], ubBeforeReclaimBytes[index]);
+        }
+        return result;
     }
 
     /**

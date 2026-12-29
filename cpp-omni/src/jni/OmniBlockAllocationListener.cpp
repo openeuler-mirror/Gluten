@@ -54,9 +54,24 @@ void OmniBlockAllocationListener::setBlockSize(int64_t blockSize) {
     blockSize_ = blockSize;
 }
 
-OmniBlockAllocationListener::ReservationUpdate
-OmniBlockAllocationListener::updateReservation(int64_t diff) {
+int64_t OmniBlockAllocationListener::additionalReservation(int64_t diff, int64_t sparkGranted) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (diff <= 0 || pendingUsedBytes_ != 0 || pendingReservationBytes_ != 0 ||
+        reservationBytes_ != sparkGranted) {
+        return 0;
+    }
+    // After an exact repayment even growth within the raw slack can round
+    // up past the grant. Preview the same block target as the real request.
+    try {
+        return planReservationLocked(diff).granted;
+    } catch (const std::overflow_error&) {
+        // Leave validation of an unrepresentable request to allocationChanged.
+        return 0;
+    }
+}
+
+OmniBlockAllocationListener::ReservationUpdate
+OmniBlockAllocationListener::planReservationLocked(int64_t diff) const {
     const int64_t committedUsed = usedBytes_ - pendingUsedBytes_;
     const int64_t committedReservation = reservationBytes_ - pendingReservationBytes_;
     if (diff > 0 && (usedBytes_ > std::numeric_limits<int64_t>::max() - diff ||
@@ -88,15 +103,22 @@ OmniBlockAllocationListener::updateReservation(int64_t diff) {
     if (granted < 0 && reservationBytes_ < -granted) {
         throw std::underflow_error("OmniBlockAllocationListener: reservation underflow");
     }
-    usedBytes_ += diff;
-    reservationBytes_ += granted;
-    if (granted != 0) {
-        pendingUsedBytes_ += diff;
-        pendingReservationBytes_ += granted;
-    } else {
-        peakBytes_ = std::max(peakBytes_, newCommittedUsed);
-    }
     return {diff, granted, newCommittedUsed};
+}
+
+OmniBlockAllocationListener::ReservationUpdate
+OmniBlockAllocationListener::updateReservation(int64_t diff) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto update = planReservationLocked(diff);
+    usedBytes_ += diff;
+    reservationBytes_ += update.granted;
+    if (update.granted != 0) {
+        pendingUsedBytes_ += diff;
+        pendingReservationBytes_ += update.granted;
+    } else {
+        peakBytes_ = std::max(peakBytes_, update.peakCandidate);
+    }
+    return update;
 }
 
 void OmniBlockAllocationListener::finishReservation(

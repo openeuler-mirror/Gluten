@@ -17,7 +17,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.gluten.backendsapi.BackendsApiManager
-import org.apache.gluten.execution.ValidatablePlan
+import org.apache.gluten.execution.{BroadcastResourceLifecycle, ValidatablePlan}
 import org.apache.gluten.extension.columnar.transition.Convention
 import org.apache.gluten.metrics.GlutenTimeMetric
 import org.apache.gluten.sql.shims.SparkShimLoader
@@ -35,7 +35,8 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.SparkFatalException
 
 import java.util.UUID
-import java.util.concurrent.{TimeoutException, TimeUnit}
+import java.util.concurrent.{CancellationException, Future => JFuture, TimeoutException, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.Promise
 import scala.util.control.NonFatal
@@ -58,16 +59,19 @@ case class ColumnarBroadcastExchangeExec(mode: BroadcastMode, child: SparkPlan)
   // Cleanup must not access relationFuture: doing so can start a broadcast on an unused plan
   // or on an executor, where the transient SparkSession is null after task deserialization.
   @transient @volatile
-  private var relationFutureForCleanup: java.util.concurrent.Future[broadcast.Broadcast[Any]] = _
+  private var relationFutureForCleanup: JFuture[broadcast.Broadcast[Any]] = _
 
   @transient
-  override lazy val relationFuture: java.util.concurrent.Future[broadcast.Broadcast[Any]] = {
-    val future = SQLExecution.withThreadLocalCaptured[broadcast.Broadcast[Any]](
-      session,
-      BroadcastExchangeExec.executionContext) {
-      try {
+  override lazy val relationFuture: JFuture[broadcast.Broadcast[Any]] = {
+    val future = ColumnarBroadcastExchangeExec.launchBroadcast(
+      promise,
+      body =>
+        SQLExecution.withThreadLocalCaptured[broadcast.Broadcast[Any]](
+          session,
+          BroadcastExchangeExec.executionContext)(body),
+      () => {
         SparkShimLoader.getSparkShims.setJobDescriptionOrTagForBroadcastExchange(sparkContext, this)
-        val relation = GlutenTimeMetric.millis(longMetric("collectTime")) {
+        GlutenTimeMetric.millis(longMetric("collectTime")) {
           _ =>
             // this created relation ignore HashedRelationBroadcastMode isNullAware, because we
             // cannot get child output rows, then compare the hash key is null, if not null,
@@ -83,44 +87,19 @@ case class ColumnarBroadcastExchangeExec(mode: BroadcastMode, child: SparkPlan)
               longMetric("dataSize"),
               broadcastCacheKey)
         }
-
-        val broadcasted = GlutenTimeMetric.millis(longMetric("broadcastTime")) {
+      },
+      relation =>
+        GlutenTimeMetric.millis(longMetric("broadcastTime")) {
           _ =>
-            // Broadcast the relation
             SparkShimLoader.getSparkShims.broadcastInternal(
               sparkContext,
               relation.asInstanceOf[Any])
-        }
-
-        // Update driver metrics
+        },
+      () => {
         val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
         SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, metrics.values.toSeq)
-
-        promise.success(broadcasted)
-        broadcasted
-      } catch {
-        // SPARK-24294: To bypass scala bug: https://github.com/scala/bug/issues/9554, we throw
-        // SparkFatalException, which is a subclass of Exception. ThreadUtils.awaitResult
-        // will catch this exception and re-throw the wrapped fatal throwable.
-        case oe: OutOfMemoryError =>
-          val ex = new SparkFatalException(
-            new OutOfMemoryError(
-              "Not enough memory to build and broadcast the table to all " +
-                "worker nodes. As a workaround, you can either disable broadcast by setting " +
-                s"${SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key} to -1 or increase the spark " +
-                s"driver memory by setting ${SparkLauncher.DRIVER_MEMORY} to a higher value.")
-              .initCause(oe.getCause))
-          promise.failure(ex)
-          throw ex
-        case e if !NonFatal(e) =>
-          val ex = new SparkFatalException(e)
-          promise.failure(ex)
-          throw ex
-        case e: Throwable =>
-          promise.failure(e)
-          throw e
       }
-    }
+    )
     relationFutureForCleanup = future
     future
   }
@@ -169,9 +148,8 @@ case class ColumnarBroadcastExchangeExec(mode: BroadcastMode, child: SparkPlan)
     } catch {
       case ex: TimeoutException =>
         logError(s"Could not execute broadcast in $timeout secs.", ex)
-        if (!relationFuture.isDone) {
+        if (relationFuture.cancel(true)) {
           SparkShimLoader.getSparkShims.cancelJobGroupForBroadcastExchange(sparkContext, this)
-          relationFuture.cancel(true)
         }
         throw new SparkException(
           s"""
@@ -216,5 +194,138 @@ case class ColumnarBroadcastExchangeExec(mode: BroadcastMode, child: SparkPlan)
     val dataSize = metrics("dataSize").value
     val rowCount = metrics("numOutputRows").value
     Statistics(dataSize, Some(rowCount))
+  }
+}
+
+object ColumnarBroadcastExchangeExec {
+  private val PUBLICATION_ACTIVE = 0
+  private val PUBLICATION_COMMITTED = 1
+  private val PUBLICATION_CANCELLED = 2
+  private val PUBLICATION_FAILED = 3
+
+  private[execution] def launchBroadcast(
+      promise: Promise[broadcast.Broadcast[Any]],
+      submit: (=> broadcast.Broadcast[Any]) => JFuture[broadcast.Broadcast[Any]],
+      createRelation: () => Any,
+      publishBroadcast: Any => broadcast.Broadcast[Any],
+      postMetrics: () => Unit,
+      onBeforeCommit: () => Unit = () => (),
+      onAfterCommit: () => Unit = () => ()): JFuture[broadcast.Broadcast[Any]] = {
+    val state = new AtomicInteger(PUBLICATION_ACTIVE)
+    def cancelledError: CancellationException =
+      new CancellationException("Broadcast creation cancelled")
+    def completeCancellation(): Nothing = {
+      val cancelled = cancelledError
+      promise.tryFailure(cancelled)
+      throw cancelled
+    }
+    def completeFailure(cause: Throwable): Nothing = {
+      if (state.compareAndSet(PUBLICATION_ACTIVE, PUBLICATION_FAILED)) {
+        promise.tryFailure(cause)
+        throw cause
+      } else if (state.get() == PUBLICATION_CANCELLED) {
+        completeCancellation()
+      } else {
+        throw cause
+      }
+    }
+    val worker = try {
+      submit {
+        val cancelledException = new InterruptedException("Shared broadcast creation cancelled")
+        try {
+          if (state.get() == PUBLICATION_CANCELLED) throw cancelledException
+          var lifecycle: BroadcastResourceLifecycle = null
+          var published: broadcast.Broadcast[Any] = null
+          def rejectCancelledPublication(): Unit = {
+            if (state.get() == PUBLICATION_CANCELLED ||
+                (lifecycle != null && Thread.currentThread().isInterrupted)) {
+              throw cancelledException
+            }
+          }
+          val committed = try {
+            val relation = createRelation()
+            relation match {
+              case tracked: BroadcastResourceLifecycle => lifecycle = tracked
+              case _ =>
+            }
+            rejectCancelledPublication()
+            published = publishBroadcast(relation)
+            if (lifecycle != null) lifecycle.onBroadcastCreated(published.id)
+
+            postMetrics()
+            onBeforeCommit()
+            rejectCancelledPublication()
+            if (!state.compareAndSet(PUBLICATION_ACTIVE, PUBLICATION_COMMITTED)) {
+              throw cancelledException
+            }
+            promise.trySuccess(published)
+            published
+          } catch {
+            case failure: Throwable =>
+              if (lifecycle != null) {
+                try lifecycle.onBroadcastCreationFailed()
+                catch { case cleanup: Throwable => failure.addSuppressed(cleanup) }
+                if (published != null) {
+                  try published.destroy()
+                  catch { case cleanup: Throwable => failure.addSuppressed(cleanup) }
+                }
+              }
+              throw failure
+          }
+          onAfterCommit()
+          committed
+        } catch {
+          // SPARK-24294: To bypass scala bug: https://github.com/scala/bug/issues/9554, we throw
+          // SparkFatalException, which is a subclass of Exception. ThreadUtils.awaitResult
+          // will catch this exception and re-throw the wrapped fatal throwable.
+          case oe: OutOfMemoryError =>
+            if (state.get() == PUBLICATION_CANCELLED) completeCancellation()
+            val ex = new SparkFatalException(
+              new OutOfMemoryError(
+                "Not enough memory to build and broadcast the table to all " +
+                  "worker nodes. As a workaround, you can either disable broadcast by setting " +
+                  s"${SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key} to -1 or increase the spark " +
+                  s"driver memory by setting ${SparkLauncher.DRIVER_MEMORY} to a higher value.")
+                .initCause(oe.getCause))
+            completeFailure(ex)
+          case e if !NonFatal(e) =>
+            if (state.get() == PUBLICATION_CANCELLED) completeCancellation()
+            completeFailure(new SparkFatalException(e))
+          case e: Throwable =>
+            completeFailure(e)
+        }
+      }
+    } catch {
+      case failure: Throwable =>
+        state.compareAndSet(PUBLICATION_ACTIVE, PUBLICATION_FAILED)
+        val wrapped = if (NonFatal(failure)) failure else new SparkFatalException(failure)
+        promise.tryFailure(wrapped)
+        throw wrapped
+    }
+    new JFuture[broadcast.Broadcast[Any]] {
+      private def awaitWorker(call: => broadcast.Broadcast[Any]): broadcast.Broadcast[Any] = {
+        if (state.get() == PUBLICATION_CANCELLED) throw cancelledError
+        try call
+        catch {
+          case _: java.util.concurrent.ExecutionException
+              if state.get() == PUBLICATION_CANCELLED =>
+            throw cancelledError
+        }
+      }
+
+      override def cancel(mayInterruptIfRunning: Boolean): Boolean = {
+        if (state.compareAndSet(PUBLICATION_ACTIVE, PUBLICATION_CANCELLED)) {
+          promise.tryFailure(cancelledError)
+          worker.cancel(mayInterruptIfRunning)
+          true
+        } else false
+      }
+
+      override def isCancelled: Boolean = state.get() == PUBLICATION_CANCELLED
+      override def isDone: Boolean = state.get() == PUBLICATION_CANCELLED || worker.isDone
+      override def get(): broadcast.Broadcast[Any] = awaitWorker(worker.get())
+      override def get(timeout: Long, unit: TimeUnit): broadcast.Broadcast[Any] =
+        awaitWorker(worker.get(timeout, unit))
+    }
   }
 }

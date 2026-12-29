@@ -728,15 +728,26 @@ JNIEXPORT jobject JNICALL Java_org_apache_gluten_metrics_OmniIteratorMetricsJniW
             numMetrics = metrics->numMetrics;
         }
 
-        jlongArray longArray[omniruntime::OmniMetrics::kNum];
-        for (auto i = static_cast<int>(omniruntime::OmniMetrics::kBegin);
-            i != static_cast<int>(omniruntime::OmniMetrics::kEnd); ++i) {
-            longArray[i] = env->NewLongArray(numMetrics);
-            if (metrics) {
-                env->SetLongArrayRegion(longArray[i], 0, numMetrics, metrics->get((omniruntime::OmniMetrics::TYPE)i));
+        using Metric = omniruntime::OmniMetrics;
+        // Keep the original constructor and avoid extra JNI work for non-UB queries.
+        const bool includeUb = metrics && iter->ubMetricsEnabled();
+        const int baseEnd = static_cast<int>(Metric::kNumWrittenFiles) + 1;
+        if (env->EnsureLocalCapacity(baseEnd + (includeUb ? 3 : 1)) < 0) return nullptr;
+        auto makeColumn = [&](Metric::TYPE type) -> jlongArray {
+            jlongArray col = env->NewLongArray(numMetrics);
+            if (col == nullptr) return nullptr;
+            if (numMetrics) {
+                env->SetLongArrayRegion(col, 0, numMetrics, metrics->get(type));
+                if (env->ExceptionCheck()) return nullptr;
             }
+            return col;
+        };
+        jlongArray longArray[Metric::kNum];
+        for (int i = Metric::kBegin; i < baseEnd; ++i) {
+            longArray[i] = makeColumn(static_cast<Metric::TYPE>(i));
+            if (longArray[i] == nullptr) return nullptr;
         }
-        return env->NewObject(
+        auto result = env->NewObject(
             metricsBuilderClass, metricsBuilderConstructor,
             longArray[omniruntime::OmniMetrics::kInputRows], longArray[omniruntime::OmniMetrics::kNumInputVecBatches],
             longArray[omniruntime::OmniMetrics::kInputBytes], longArray[omniruntime::OmniMetrics::kRawInputRows],
@@ -770,6 +781,16 @@ JNIEXPORT jobject JNICALL Java_org_apache_gluten_metrics_OmniIteratorMetricsJniW
             longArray[omniruntime::OmniMetrics::kLookupInputRows], longArray[omniruntime::OmniMetrics::kLookupNumInputVecBatches],
             longArray[omniruntime::OmniMetrics::kLookupOutputRows], longArray[omniruntime::OmniMetrics::kLookupNumOutputVecBatches],
             longArray[omniruntime::OmniMetrics::kLookupAddInputTime], longArray[omniruntime::OmniMetrics::kLookupGetOutputTime]);
+        if (!result || env->ExceptionCheck()) return nullptr;
+        if (includeUb) {
+            jlongArray ubBorrowed = makeColumn(Metric::kUbBorrowedBytes);
+            jlongArray ubBeforeReclaim = ubBorrowed ? makeColumn(Metric::kUbBeforeReclaimBytes) : nullptr;
+            const auto setUb = ubBeforeReclaim ? env->GetMethodID(metricsBuilderClass, "setUbMetrics", "([J[J)V") : nullptr;
+            if (!setUb) return nullptr;
+            env->CallVoidMethod(result, setUb, ubBorrowed, ubBeforeReclaim);
+            if (env->ExceptionCheck()) return nullptr;
+        }
+        return result;
     JNI_FUNC_END(runtimeExceptionClass)
 }
 

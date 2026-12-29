@@ -63,8 +63,7 @@ class OmniSparkAllocationListener;
 class OmniMemoryManager final : public MemoryManager {
 public:
     OmniMemoryManager(const std::string& kind, std::unique_ptr<AllocationListener> listener);
-    // Defaulted behaviour in release; under OMNI_MEM_DEBUG the body emits the per-task
-    // reconciliation triangle + Arrow-pool bucket (definition in OmniMemoryManager.cc).
+    // Defined out-of-line in OmniMemoryManager.cc because unique_ptr members use forward declarations.
     ~OmniMemoryManager() override;
 
     OmniMemoryManager(const OmniMemoryManager&) = delete;

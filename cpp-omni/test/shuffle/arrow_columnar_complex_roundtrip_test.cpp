@@ -36,9 +36,14 @@
 #include <vector>
 
 #include "../utils/test_utils.h"
+#include "memory/AllocationListener.h"
+#include "memory/OmniPoolAllocationListener.h"
+#include "memory/omni_task_memory_pool.h"
+#include "memory/reservation_denied.h"
 #include "shuffle/arrow_frame.h"
 #include "shuffle/arrow_type_bridge.h"
 #include "shuffle/arrow_columnar_deserializer.h"
+#include "shuffle/omni_arrow_memory_pool.h"
 #include <vector/vector_common.h>
 
 using namespace omniruntime::vec;
@@ -568,4 +573,226 @@ TEST(ArrowColumnarComplexRoundTrip, MultiBatchAndSpill)
         delete vecs[0];
     }
     DeletePathAll((tmpShuffleFilePath + "_spill").c_str());
+}
+
+// ============================================================================
+// 用例 8: VG-01 回归 —— 空/非空嵌套复杂列在零 headroom 下 Spill / reclaim / Stop 零任务池增长
+// ============================================================================
+TEST(ArrowColumnarComplexRoundTrip, ComplexStopAndSpillZeroTaskPoolGrowth)
+{
+    class ComplexDenyGrowthListener final : public gluten::AllocationListener {
+    public:
+        void DenyGrowth(bool deny)
+        {
+            deny_ = deny;
+            ceiling_ = current_;
+        }
+        void allocationChanged(int64_t diff) override
+        {
+            if (diff > 0 && deny_ && current_ + diff > ceiling_) {
+                throw omniruntime::mem::ReservationDenied("deny task pool growth during complex spill/stop");
+            }
+            current_ += diff;
+        }
+        int64_t currentBytes() override { return current_; }
+    private:
+        bool deny_{false};
+        int64_t ceiling_{0};
+        int64_t current_{0};
+    };
+
+    const std::string path = tmpShuffleFilePath + "_zero_growth";
+    DeletePathAll(path.c_str());
+
+    ComplexDenyGrowthListener delegate;
+    gluten::OmniPoolAllocationListener poolBridge(delegate);
+    omniruntime::mem::OmniTaskMemoryPool pool(&poolBridge);
+
+    auto nestedArrType = std::make_shared<ArrayType>(std::make_shared<ArrayType>(IntType()));
+    auto mapType = std::make_shared<MapType>(IntType(), IntType());
+    std::vector<DataTypePtr> structFields{IntType(), VarcharType()};
+    auto structType = std::make_shared<RowType>(structFields);
+    std::vector<DataTypePtr> realTypes{IntType(), nestedArrType, mapType, structType};
+    static int32_t flatTypeIds[] = {OMNI_INT, OMNI_ARRAY, OMNI_MAP, OMNI_ROW};
+    static uint32_t precisions[4] = {};
+    static uint32_t scales[4] = {};
+    InputDataTypes inputDataTypes{flatTypeIds, precisions, scales};
+
+    setenv("NATIVESQL_SPARK_LOCAL_DIRS", "/tmp/shuffleTests", 1);
+    auto options = SplitOptions::Defaults();
+    options.buffer_size = 1024;
+    options.compression_type = GetCompressionType("uncompressed");
+    options.data_file = path;
+    std::unique_ptr<Splitter> splitter(
+        Splitter::Make("hash", inputDataTypes, 4, 2, std::move(options), &pool));
+    splitter->SetInputDataTypes(realTypes);
+
+    // 4 rows: pid 0 has 2 rows with empty nested array, empty map, null struct;
+    // pid 1 has 2 rows with populated nested array, map and struct (rowCursor << buffer_size).
+    auto makeBatch = [](int32_t tag) {
+        auto *vb = new VectorBatch(4);
+        auto *pids = new Vector<int32_t>(4);
+        auto *ints = new Vector<int32_t>(4);
+        for (int r = 0; r < 4; ++r) {
+            pids->SetValue(r, r < 2 ? 0 : 1);
+            ints->SetValue(r, tag * 10 + r);
+        }
+        vb->Append(pids);
+        vb->Append(ints);
+
+        // ARRAY<ARRAY<INT>>: rows 0,1 empty/null; row 2=[[1,2]], row 3=[[3]]
+        auto *innerElem = new Vector<int32_t>(3);
+        innerElem->SetValue(0, 1);
+        innerElem->SetValue(1, 2);
+        innerElem->SetValue(2, 3);
+        auto *innerArr = new ArrayVector(2, std::shared_ptr<Vector<int32_t>>(innerElem));
+        innerArr->SetOffset(0, 0);
+        innerArr->SetOffset(1, 2);
+        innerArr->SetOffset(2, 3);
+        auto *outerArr = new ArrayVector(4, std::shared_ptr<ArrayVector>(innerArr));
+        outerArr->SetOffset(0, 0);
+        outerArr->SetOffset(1, 0);
+        outerArr->SetOffset(2, 0);
+        outerArr->SetOffset(3, 1);
+        outerArr->SetOffset(4, 2);
+        outerArr->SetNull(1);
+        vb->Append(outerArr);
+
+        // MAP<INT,INT>: rows 0,1 empty; rows 2,3 each 1 entry
+        auto *kVec = new Vector<int32_t>(2);
+        auto *vVec = new Vector<int32_t>(2);
+        kVec->SetValue(0, 7);
+        vVec->SetValue(0, 70);
+        kVec->SetValue(1, 8);
+        vVec->SetValue(1, 80);
+        auto *mapVec = new MapVector(4, std::shared_ptr<Vector<int32_t>>(kVec),
+                                     std::shared_ptr<Vector<int32_t>>(vVec));
+        mapVec->SetOffset(0, 0);
+        mapVec->SetOffset(1, 0);
+        mapVec->SetOffset(2, 0);
+        mapVec->SetOffset(3, 1);
+        mapVec->SetOffset(4, 2);
+        vb->Append(mapVec);
+
+        // STRUCT<INT,VARCHAR>: row 0 null, rows 1..3 populated
+        auto *sInt = new Vector<int32_t>(4);
+        auto *sStr = new Vector<LargeStringContainer<std::string_view>>(4);
+        for (int r = 0; r < 4; ++r) {
+            sInt->SetValue(r, r + 100);
+            std::string s = "s" + std::to_string(r);
+            sStr->SetValue(r, std::string_view(s));
+        }
+        std::vector<std::shared_ptr<BaseVector>> rowChildren{
+            std::shared_ptr<BaseVector>(sInt), std::shared_ptr<BaseVector>(sStr)};
+        auto *rowVec = new RowVector(4, rowChildren);
+        rowVec->SetNull(0);
+        vb->Append(rowVec);
+        return vb;
+    };
+
+    ASSERT_EQ(splitter->Split(*makeBatch(1)), 0);
+    pool.releaseUnusedReservation();
+    int64_t peak = pool.peakBytes();
+    delegate.DenyGrowth(true);
+    EXPECT_NO_THROW(splitter->TestForceSpill());
+    delegate.DenyGrowth(false);
+    EXPECT_EQ(pool.peakBytes(), peak);
+
+    ASSERT_EQ(splitter->Split(*makeBatch(2)), 0);
+    pool.releaseUnusedReservation();
+    peak = pool.peakBytes();
+    delegate.DenyGrowth(true);
+    EXPECT_GT(splitter->reclaim(1), 0);
+    delegate.DenyGrowth(false);
+    EXPECT_EQ(pool.peakBytes(), peak);
+
+    ASSERT_EQ(splitter->Split(*makeBatch(3)), 0);
+    pool.releaseUnusedReservation();
+    peak = pool.peakBytes();
+    delegate.DenyGrowth(true);
+    EXPECT_NO_THROW(splitter->Stop());
+    delegate.DenyGrowth(false);
+    EXPECT_EQ(pool.peakBytes(), peak);
+    EXPECT_GT(splitter->ReclaimSpillScratchPeakBytes(), 0);
+    splitter.reset();
+    EXPECT_EQ(pool.currentBytes(), 0);
+
+    auto parsed = ParseSplitFile(path);
+    int64_t totalRows = 0;
+    int64_t nonEmptyArrayRows = 0;
+    for (const auto &b : parsed.batches) {
+        totalRows += b.rowCount;
+        auto vecs = DeserializeBatch(parsed, b);
+        ASSERT_EQ(vecs.size(), 4u);
+        auto *outer = reinterpret_cast<ArrayVector *>(vecs[1]);
+        for (int r = 0; r < b.rowCount; ++r) {
+            if (!outer->IsNull(r) && outer->GetSize(r) > 0) {
+                ++nonEmptyArrayRows;
+            }
+        }
+        for (auto *v : vecs) delete v;
+    }
+    EXPECT_EQ(totalRows, 12);
+    EXPECT_EQ(nonEmptyArrayRows, 6);
+    DeletePathAll(path.c_str());
+}
+
+// ============================================================================
+// 用例 9: VG-01 回归 —— ComplexColumnAccumulator 基类 MemoryPool* 签名与空占位约定
+// ============================================================================
+TEST(ArrowColumnarComplexRoundTrip, ComplexEmptyBuffersRespectExternalPoolAndRowCounts)
+{
+    class DenyAllListener final : public gluten::AllocationListener {
+    public:
+        bool deny = false;
+        int64_t current = 0;
+        void allocationChanged(int64_t diff) override
+        {
+            if (diff > 0 && deny) throw omniruntime::mem::ReservationDenied("deny task pool");
+            current += diff;
+        }
+        int64_t currentBytes() override { return current; }
+    } listener;
+
+    gluten::OmniPoolAllocationListener poolBridge(listener);
+    omniruntime::mem::OmniTaskMemoryPool taskPool(&poolBridge);
+    OmniMemoryPoolAdapter taskArrowPool(taskPool.getBoundAllocator());
+    omniruntime::mem::Allocator unpooled{nullptr};
+    OmniMemoryPoolAdapter scratchPool(&unpooled);
+
+    std::vector<DataTypePtr> structFields{
+        std::make_shared<ArrayType>(IntType()),
+        std::make_shared<MapType>(IntType(), VarcharType()),
+        IntType()};
+    auto structType = std::make_shared<RowType>(structFields);
+    arrow::MemoryPool *baseTaskPool = &taskArrowPool;
+    ComplexColumnAccumulator acc;
+    acc.Init(structType, 64, baseTaskPool);
+    taskPool.releaseUnusedReservation();
+    const int64_t peakBefore = taskPool.peakBytes();
+
+    listener.deny = true;
+    std::vector<std::shared_ptr<arrow::Buffer>> buffers;
+    EXPECT_NO_THROW(acc.CollectEmptyBuffers(buffers, 3, &scratchPool));
+    listener.deny = false;
+
+    EXPECT_EQ(taskPool.peakBytes(), peakBefore);
+    auto desc = DataTypeToDescriptor(structType);
+    ASSERT_EQ(static_cast<int>(buffers.size()), NumBuffers(desc));
+    // Verify non-null placeholders and deserialize 3 empty struct rows cleanly.
+    auto *vec = MakeOmniVector(desc, 3);
+    size_t idx = 0;
+    EXPECT_NO_THROW(DeserializeArrowBufferToOmniVector(desc, 3, buffers, idx, vec));
+    EXPECT_EQ(idx, buffers.size());
+    auto *rowVec = reinterpret_cast<RowVector *>(vec);
+    auto *arrChild = reinterpret_cast<ArrayVector *>(rowVec->ChildAt(0).get());
+    auto *mapChild = reinterpret_cast<MapVector *>(rowVec->ChildAt(1).get());
+    for (int r = 0; r < 3; ++r) {
+        EXPECT_EQ(arrChild->GetSize(r), 0);
+        EXPECT_EQ(mapChild->GetSize(r), 0);
+    }
+    delete vec;
+    acc.Release();
+    buffers.clear();
+    EXPECT_EQ(taskPool.currentBytes(), 0);
 }
